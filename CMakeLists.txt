@@ -61,10 +61,27 @@ set(VGUI_INSTALL OFF CACHE BOOL "" FORCE)
 add_subdirectory(third_party/vgui EXCLUDE_FROM_ALL)
 
 # ---- 可执行文件 ----
-add_executable(music "src/music.cpp" "src/music.h")
+add_executable(music
+    "src/music.cpp"
+    "src/music.h"
+    "src/ui/VguiHost.cpp"
+    "src/ui/VguiHost.h")
 
 target_compile_features(music PRIVATE cxx_std_23)
 target_link_libraries(music PRIVATE SDL3::SDL3 vgui::vgui)
+
+# vcpkg 的 fontconfig 在 Windows 上没有编译默认配置路径；把它复制到可执行
+# 文件旁，VguiHost 会在启动时通过 FONTCONFIG_FILE 指向该配置。
+if(WIN32 AND VCPKG_INSTALLED_DIR AND VCPKG_TARGET_TRIPLET)
+    set(MUSIC_FONTCONFIG_DIR "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/etc/fonts")
+    if(EXISTS "${MUSIC_FONTCONFIG_DIR}")
+        add_custom_command(TARGET music POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_directory
+                "${MUSIC_FONTCONFIG_DIR}"
+                "$<TARGET_FILE_DIR:music>/fonts"
+            COMMENT "Copying fontconfig configuration")
+    endif()
+endif()
 
 if(MSVC)
     target_compile_options(music PRIVATE /W4 /permissive-)

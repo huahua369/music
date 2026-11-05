@@ -1,7 +1,7 @@
 # 音乐播放器功能规划（v1）
 
 > 目标平台：Windows 10/11 桌面端  
-> 技术约束：C++23 + SDL3 + 自研 GUI  
+> 技术约束：C++23 + SDL3 + vgui（自研 GUI 库，git 子模块）  
 > 定位：离线优先、面向本地大曲库的完整音乐播放器
 
 ---
@@ -13,7 +13,7 @@
 - **播放稳定**：常见本地格式即点即播，seek 准确，切换歌曲无爆音。
 - **曲库好用**：自动扫描、元数据与封面、快速搜索、专辑/艺术家浏览。
 - **操作顺手**：队列、歌单、播放模式、快捷键、拖拽、系统媒体键。
-- **界面精致**：自研 GUI，支持高 DPI、暗色/亮色主题、流畅动画。
+- **界面精致**：基于 vgui 的保留模式界面，支持高 DPI、暗色/亮色主题、流畅动画。
 - **大曲库不卡**：10 万首歌曲下列表滚动、搜索、扫描保持可用。
 
 ### 1.2 非目标（v1 不做）
@@ -113,7 +113,7 @@
 
 **验收**：重启应用后队列与进度恢复；随机播放一轮内不重复；歌单增删改立即持久化。
 
-### 3.4 界面（自研 GUI）
+### 3.4 界面（vgui）
 
 | 功能 | 优先级 | 说明 |
 | --- | --- | --- |
@@ -250,10 +250,10 @@
 
 | 领域 | 选择 | 理由 |
 | --- | --- | --- |
-| 窗口/输入/音频设备 | SDL3 | 已有源码；跨平台；输入、拖拽、高 DPI、音频设备 API 完整 |
-| 渲染 | SDL_Renderer | 对播放器足够；2D 批处理简单；后续可抽象替换为 SDL_GPU |
-| 文本 | SDL3_ttf | 自带字形缓存与字体回退，适合自研 GUI |
-| GUI | 自研轻量控件树 | 满足定制视觉与交互；不引入 Qt/ImGui |
+| 窗口/输入/音频设备 | SDL3（vcpkg manifest） | 通过 `vcpkg.json` 获取；输入、拖拽、高 DPI、音频设备 API 完整 |
+| 渲染 | vgui / OVG（SDL3 GPU 后端） | 2D 矢量渲染、MSAA、文本与图片；无需自研渲染器 |
+| 文本 | vgui + HarfBuzz + Fontconfig | UTF-8、多字体回退、IME、CJK；不再依赖 SDL3_ttf |
+| GUI | vgui（git 子模块） | 保留模式控件树、布局、事件、主题、滚动、高 DPI 开箱即用 |
 | 解码 | dr_mp3 / dr_flac / dr_wav / libvorbisfile / opusfile | 按格式选用，控制 seek、gapless、DSP 链路 |
 | 扩展格式 | Windows Media Foundation | 系统自带 AAC/M4A/WMA 解码，无额外二进制 |
 | 元数据 | TagLib 2.x | 覆盖 MP3/FLAC/OGG/MP4/WAV，读取内嵌封面 |
@@ -266,14 +266,14 @@
 
 **不选 FFmpeg**：体积大、构建与许可复杂，v1 的格式范围用专项解码器即可覆盖。  
 **不选 SDL3_mixer**：快速原型可用，但 gapless、EQ、可视化需要更细粒度的 PCM 控制，最终采用自建播放管线。  
-**不选 ImGui/Qt**：与“自研 GUI”约束冲突；ImGui 的视觉与交互模型也不适合正式桌面播放器。
+**不选 ImGui/Qt**：使用 vgui 作为自研 GUI 基础；ImGui 的视觉与交互模型不适合正式桌面播放器，Qt 依赖过重。
 
 ### 5.2 模块架构
 
 ```text
 ┌─────────────────────────────────────────────────────────────┐
 │                        UI (main thread)                     │
-│  Window / Renderer / Widgets / Pages / Theme / Animation     │
+│  vgui host / Pages / Theme / Animation / PlayerController       │
 │  PlayerController  ← 只读状态快照 + 命令接口                 │
 └───────────────┬─────────────────────────────┬───────────────┘
                 │ commands                    │ events / snapshots
@@ -325,47 +325,43 @@
 
 设备输出统一为 **float32 / 立体声 / 设备首选采样率（通常 48 kHz）**，源文件差异在解码线程消化。
 
-### 5.4 自研 GUI 框架
+### 5.4 vgui 集成与界面层
+
+vgui 以 git 子模块形式引入：`third_party/vgui`（MIT，含嵌套子模块 `third_party/ovg`）。它提供保留模式控件树、Flexbox 风格布局、事件分发、主题、滚动、IME、高 DPI 和 SDL3 GPU 后端。项目不再自研基础控件，只在 `src/ui` 实现播放器页面、数据模型和少量自定义绘制控件。
 
 #### 分层
 
 ```text
-Window (SDL_Window + SDL_Renderer + 事件循环)
-  └─ UIHost (DPI、主题、字体、焦点、快捷键、动画时钟)
-       └─ Widget tree (measure / arrange / paint / event)
-            ├─ Layout: Row / Column / Stack / Grid / Scroll / Split
-            ├─ Basic: Label / Button / IconButton / Slider / ProgressBar
-            │         TextField / Checkbox / Dropdown / Tabs / Toggle
-            ├─ Data: ListView (虚拟化) / TableView / GridView
-            ├─ Overlay: Dialog / ContextMenu / Tooltip / Toast / Popover
-            └─ Custom: CoverView / SpectrumView / LyricsView / SeekBar
+app_mgr / os_window（SDL3 窗口、输入、DPI）
+  └─ gui_viewport
+       └─ vgui_context（每个窗口一个控件树）
+            ├─ 核心控件：Panel / Label / Button / Slider / Progress / Edit
+            │           List / Tree / Menu / TabView / Dock / Image
+            ├─ 覆盖层：Tooltip / Modal / Alert / Confirm / Prompt / Toast
+            ├─ 主题：vgui_theme + vgui_style + ui_scale
+            └─ 业务层（src/ui）
+                 ├─ pages：首页 / 歌曲 / 专辑 / 艺术家 / 歌单 / 队列 / 设置
+                 ├─ components：TrackList / SeekBar / CoverView / SpectrumView / LyricsView
+                 └─ PlayerController：状态快照 + 命令接口
 ```
 
-#### 核心原则
+#### 集成约定
 
-- **保留式控件树**：页面与控件常驻，状态明确；列表虚拟化只创建可视行。
-- **布局与绘制分离**：`measure(constraints)` → `arrange(rect)` → `paint(canvas)`；避免绘制阶段改状态。
-- **事件路由**：捕获 → 目标 → 冒泡；支持 hover/press/focus/disabled 状态；鼠标捕获用于拖动滑块。
-- **焦点系统**：Tab 顺序、方向键导航、焦点环、对话框焦点陷阱；文本输入启用 SDL IME（`SDL_StartTextInput`，处理 `SDL_EVENT_TEXT_EDITING`）。
-- **文本**：SDL3_ttf Renderer Text Engine；字体回退链（拉丁字体 + 中文字体 + 图标字体）；字号/行高/省略/换行由 `TextLayout` 统一处理。
-- **绘制**：裁剪栈、9-slice 圆角/阴影、纹理图集、渐变几何；不在每帧创建纹理；封面纹理走 LRU 缓存。
-- **DPI**：所有尺寸使用逻辑像素，统一乘 `display_scale`；监听 `SDL_EVENT_WINDOW_DISPLAY_CHANGED`，字体按物理像素重建。
-- **动画**：统一 `Animator`，支持时长/延迟/缓动/完成回调；只对变化区域请求重绘，VSync 下运行。
-- **性能**：绘制批次按纹理/裁剪合并；文本缓存；避免每帧字符串拼接与堆分配；列表行复用。
+- **窗口与循环**：用 `app_mgr` 创建窗口、初始化 SDL3 GPU；每帧 `get_event()` → `vgui_update()` → `vgui_draw()`，由 vgui 后端提交。
+- **线程边界**：主线程只做 UI；扫描、解码、封面加载在后台线程，通过主线程事件队列回传，禁止后台直接操作 `vgui_context`。
+- **控件复用**：歌曲/专辑/队列列表使用 `VGUI_LIST` 的数据模型与虚拟行，不创建逐行控件；需要表格列时在 `src/ui` 封装。
+- **主题**：把设计 token 映射到 `vgui_theme` / `vgui_style`；暗色/亮色切换时热更新，不重建控件。
+- **自定义控件**：封面、频谱、歌词、进度条等通过 vgui C API 或 `VGUI_CUSTOM` + OVG 绘制实现。
+- **字体**：使用 vgui/OVG + HarfBuzz + Fontconfig，启动时注册中文回退链；字体文件随安装包分发，避免依赖系统差异。
+- **高 DPI**：遵循 vgui 的 `ui_scale`，布局用逻辑像素；窗口尺寸变化时同步 `vgui_context_set_size()`。
+- **系统交互**：文件选择用 vgui 的 `file_dialog.h`；拖拽用 SDL3 `DROP_FILE` 事件接入 vgui 的 drop 流程。
 
 #### 视觉规范（v1）
 
 - 8 px 间距网格；圆角 8/12 px；底部播放栏高 88 px；侧边栏宽 220 px。
 - 暗色为主，强调色可配置；标题 20–24 px，正文 14 px，辅助文字 12 px。
 - 封面圆角 8 px；悬停抬升 1–2 px；过渡 120–180 ms。
-- 图标使用 Lucide（ISC）或自绘 SVG 预渲染为图集。
-
-#### 文本与字体
-
-- 中文：Noto Sans SC（OFL）子集，或系统“微软雅黑”回退。
-- 拉丁：Segoe UI Variable / Inter。
-- 图标：Lucide 图标字体或 PNG 图集。
-- 字体文件随安装包分发，避免依赖系统字体差异。
+- 图标使用 Lucide（ISC）或 SVG 预渲染图集，通过 `VGUI_IMAGE` 使用。
 
 ### 5.5 曲库与数据库
 
@@ -530,7 +526,7 @@ CREATE TABLE scan_errors (
 music/
 ├─ CMakeLists.txt
 ├─ CMakePresets.json
-├─ vcpkg.json                 # 依赖清单（或 cmake/Dependencies.cmake）
+├─ vcpkg.json                  # vcpkg manifest（SDL3、vgui 依赖）
 ├─ cmake/
 │  ├─ CompilerWarnings.cmake
 │  ├─ Dependencies.cmake
@@ -542,7 +538,7 @@ music/
 ├─ docs/
 │  └─ player-plan.md
 ├─ src/
-│  ├─ main.cpp
+│  ├─ music.cpp
 │  ├─ app/
 │  │  ├─ Application.h/.cpp      # 生命周期、事件循环、页面路由
 │  │  ├─ PlayerController.h/.cpp # UI 与播放/曲库的桥
@@ -569,13 +565,10 @@ music/
 │  │  ├─ Search.h/.cpp
 │  │  └─ Database.h/.cpp
 │  ├─ ui/
-│  │  ├─ Window.h/.cpp
-│  │  ├─ Canvas.h/.cpp
+│  │  ├─ VguiHost.h/.cpp       # app_mgr / viewport / vgui_context 封装
 │  │  ├─ Theme.h/.cpp
-│  │  ├─ FontManager.h/.cpp
-│  │  ├─ Animator.h/.cpp
-│  │  ├─ widgets/
 │  │  ├─ pages/
+│  │  ├─ components/
 │  │  └─ overlays/
 │  ├─ platform/
 │  │  └─ win32/
@@ -597,47 +590,40 @@ music/
 │  ├─ test_eq.cpp
 │  ├─ test_scanner.cpp
 │  └─ data/
-└─ third_party/               # 单头文件库（dr_libs/stb/kissfft/doctest）
+├─ third_party/
+│  ├─ vgui/                   # git 子模块：vgui + 嵌套 ovg
+│  └─ ...                     # 单头文件库（dr_libs/stb/kissfft/doctest）
 ```
 
 ### CMake 目标
 
 - `music_core`（静态库）：audio、playback、library、util、ui 核心，便于测试。
-- `music`（可执行）：`main.cpp` + 平台集成 + 资源拷贝。
+- `music`（可执行）：`src/music.cpp` + 平台集成 + 资源拷贝，链接 `SDL3::SDL3`、`vgui::vgui`。
 - `music_tests`（可执行）：doctest，链接 `music_core`。
-- 依赖目标：`SDL3::SDL3`、`SDL3_ttf::SDL3_ttf`、`TagLib::taglib`、`SQLite::SQLite3`、`Vorbis::vorbisfile`、`Opus::opusfile`。
-- 修复现有 `CMakeLists.txt` 的 C++ 标准不一致（`CXX_STANDARD 23` 与 target 属性 20 冲突），统一为 C++23。
-- MSVC：`/W4 /permissive- /utf-8`；Debug 开启 ASan（可选）；Release 开启 LTO。
+- 依赖目标：`SDL3::SDL3`、`vgui::vgui`、`TagLib::taglib`、`SQLite::SQLite3`、`Vorbis::vorbisfile`、`Opus::opusfile`。
+- vgui 通过 `add_subdirectory(third_party/vgui EXCLUDE_FROM_ALL)` 引入；关闭其 samples、editor kit、chart 和 install，缩短构建时间。
+- 现有 `CMakeLists.txt` 已统一为 C++23；MSVC 使用 `/W4 /permissive- /utf-8`，Debug 可选 ASan，Release 可选 LTO。
 
 ### 依赖获取
 
-首选 **vcpkg manifest**：
+根目录 **vcpkg manifest**（`vcpkg.json`，baseline `45f9f39`）已声明 vgui 所需依赖：
 
-```json
-{
-  "name": "music-player",
-  "version-string": "0.1.0",
-  "dependencies": [
-    "sdl3",
-    "sdl3-ttf",
-    "taglib",
-    "sqlite3",
-    "libvorbis",
-    "opusfile",
-    "libwebp"
-  ]
-}
+```text
+sdl3[vulkan]、pkgconf、stb、glm、nlohmann-json、glslang、vulkan、
+vulkan-memory-allocator、icu、harfbuzz[icu]、fontconfig、entt、clipper2
 ```
 
-单头文件库直接放入 `third_party/`：dr_libs、stb、kissfft、doctest、nlohmann/json（或自写 JSON）。
-
-SDL3 本机源码位于 `E:\app\tools\sdl3\SDL`，可提供 `MUSIC_SDL3_PATH` 缓存变量作为离线构建备用；仓库中不写死绝对路径。
+- CMakePresets 通过 `VCPKG_ROOT` 自动使用 vcpkg 工具链，目标 triplet 为 `x64-windows-static`。
+- vcpkg 安装目录设为 `out/vcpkg_installed`，不污染源码树。
+- 单头文件库直接放入 `third_party/`：dr_libs、stb、kissfft、doctest。
+- 若需要离线构建 SDL3，可额外提供 `MUSIC_SDL3_PATH` 缓存变量；默认走 vcpkg。
 
 ### 许可注意
 
 | 依赖 | 许可 | 备注 |
 | --- | --- | --- |
-| SDL3 / SDL3_ttf | Zlib | 友好 |
+| SDL3 | Zlib / MIT / Apache-2.0 / BSD-3 | 友好 |
+| vgui / OVG | MIT | git 子模块，保留 LICENSE |
 | TagLib | LGPL-2.1 | 闭源分发需动态链接并保留声明 |
 | SQLite | Public Domain | 友好 |
 | dr_libs / stb / kissfft | Public Domain / MIT / BSD | 友好 |
@@ -656,11 +642,11 @@ SDL3 本机源码位于 `E:\app\tools\sdl3\SDL`，可提供 `MUSIC_SDL3_PATH` �
 ### M0：工程基础（2–3 天）
 
 - 整理 CMake：`music_core` / `music` / `music_tests`，C++23 统一。
-- 接入 SDL3、SDL3_ttf、日志、配置、资源拷贝。
-- 打开窗口，清屏，事件循环，VSync，FPS 统计。
-- 建立 `docs/`、`assets/`、`tests/` 骨架。
+- 通过 vcpkg manifest 接入 SDL3（`sdl3[vulkan]`）与 vgui 依赖；添加 vgui 子模块及嵌套 ovg 子模块。
+- 封装 vgui 启动：`app_mgr`、窗口、`vgui_context`、事件循环、VSync、FPS 统计。
+- 建立 `assets/`、`tests/` 骨架与日志、配置、资源拷贝。
 
-**验收**：`cmake --preset x64-debug` + 构建 + 运行出窗口；Ctrl+C/关闭正常退出。
+**验收**：`cmake --preset x64-debug` + 构建 + 运行出窗口；Ctrl+C/关闭正常退出；`music.exe` 能打印 SDL3 与 vgui 版本。
 
 ### M1：音频内核（5–7 天）
 
@@ -672,10 +658,10 @@ SDL3 本机源码位于 `E:\app\tools\sdl3\SDL`，可提供 `MUSIC_SDL3_PATH` �
 
 **验收**：命令行或临时界面播放三首不同格式；seek 后音频与时间一致；连续切歌无爆音。
 
-### M2：GUI 框架与主界面（8–12 天）
+### M2：vgui 集成与主界面（5–8 天）
 
-- 控件树、布局、绘制、事件、焦点、DPI、主题。
-- 基础控件与虚拟化列表。
+- 封装 `app_mgr` / `gui_viewport` / `vgui_context` 生命周期与帧循环。
+- 主题映射、DPI、字体回退、文件对话框。
 - 主窗口布局：侧边栏、内容区、底部播放栏。
 - 歌曲列表页 + 播放控制接通真实音频。
 - 快捷键、右键菜单、对话框。
@@ -727,7 +713,7 @@ SDL3 本机源码位于 `E:\app\tools\sdl3\SDL`，可提供 `MUSIC_SDL3_PATH` �
 
 **验收**：达到第 1.3 节全部指标；安装/卸载干净；首次启动引导添加音乐目录。
 
-**总工期估算**：约 42–60 个工作日（9–12 周）。  
+**总工期估算**：约 38–56 个工作日（8–11 周）。  
 若需缩短，可先砍 P2，并把 P1 的交叉淡化、标签编辑、桌面歌词后置；M0–M4 是不可压缩的主干。
 
 ---
@@ -780,7 +766,7 @@ SDL3 本机源码位于 `E:\app\tools\sdl3\SDL`，可提供 `MUSIC_SDL3_PATH` �
 
 | 风险 | 影响 | 对策 |
 | --- | --- | --- |
-| 自研 GUI 工作量被低估 | 拖慢整体进度 | 先做垂直切片；控件按页面需求增量实现；禁止提前做通用框架 |
+| vgui 集成与定制成本 | 拖慢整体进度 | 先跑通 vgui demo 的窗口/事件/绘制链路；业务页面复用内置控件，仅自定义必要的封面/频谱/歌词控件 |
 | 中文文本/IME 输入 | 搜索框不可用 | 首期就接 SDL_ttf 字体回退与 SDL IME；准备中文测试集 |
 | 大曲库扫描慢 | 用户等待 | 增量扫描、批量事务、元数据线程池、先展示后补全 |
 | 音频爆音/卡顿 | 核心体验失败 | 无锁环形缓冲、增益平滑、回调零分配、欠载计数与日志 |
@@ -816,11 +802,11 @@ SDL3 本机源码位于 `E:\app\tools\sdl3\SDL`，可提供 `MUSIC_SDL3_PATH` �
 
 ## 11. 下一步（可立即执行）
 
-1. **定构建**：引入 vcpkg manifest 或 `MUSIC_SDL3_PATH`，建立 `music_core` / `music` / `music_tests` 三个目标，统一 C++23。
+1. **定构建（已完成）**：vcpkg manifest 已接入 SDL3 与 vgui 依赖，vgui + ovg 子模块已添加；下一步建立 `music_core` / `music_tests` 目标。
 2. **打通最小闭环**：SDL3 窗口 → 事件循环 → 打开 WAV/MP3 → 播放/暂停/seek/音量 → 底部播放栏。
-3. **搭 GUI 骨架**：主题 token、字体回退、Row/Column 布局、Button/Slider/ListView；先做“歌曲列表 + 播放栏”一屏。
+3. **搭 vgui 骨架**：封装 `app_mgr` / `vgui_context`，接入主题与字体回退；先用内置 Button/Slider/List 做“歌曲列表 + 播放栏”一屏。
 4. **定数据契约**：`Track`/`QueueItem`/`PlayerSnapshot` 结构体与事件枚举，保证 UI 与播放/曲库解耦。
 5. **建测试基线**：doctest 接入，先覆盖队列、时间格式化、LRC、M3U。
-6. **定视觉稿**：主窗口、全屏播放页、设置页三张高保真稿，再扩展控件。
+6. **定视觉稿**：主窗口、全屏播放页、设置页三张高保真稿，再扩展自定义控件。
 
 > 建议先做“垂直切片”而不是先写通用框架：一条真实歌曲从磁盘 → 解码 → 出声 → UI 进度 → 暂停 → seek 全链路跑通，再横向扩展曲库与控件。
