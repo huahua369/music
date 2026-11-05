@@ -1,0 +1,56 @@
+{
+  "name": "music",
+  "version-string": "0.1.0",
+  "builtin-baseline": "45f9f39362a4c52e2b1fbe57b7e649db7f3d96d4",
+  "dependencies": [
+    {
+      "name": "sdl3",
+      "version>=": "3.4.2#1",
+      "features": [
+        "vulkan"
+      ]
+    },
+    {
+      "name": "pkgconf"
+    },
+    {
+      "name": "stb",
+      "version>=": "2024-07-29#1"
+    },
+    {
+      "name": "glm"
+    },
+    {
+      "name": "nlohmann-json"
+    },
+    {
+      "name": "glslang"
+    },
+    {
+      "name": "vulkan"
+    },
+    {
+      "name": "vulkan-memory-allocator"
+    },
+    {
+      "name": "icu",
+      "version>=": "78.3#2"
+    },
+    {
+      "name": "harfbuzz",
+      "version>=": "14.3.1",
+      "features": [
+        "icu"
+      ]
+    },
+    {
+      "name": "fontconfig"
+    },
+    {
+      "name": "entt"
+    },
+    {
+      "name": "clipper2"
+    }
+  ]
+}

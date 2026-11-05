@@ -1,0 +1,826 @@
+# 音乐播放器功能规划（v1）
+
+> 目标平台：Windows 10/11 桌面端  
+> 技术约束：C++23 + SDL3 + 自研 GUI  
+> 定位：离线优先、面向本地大曲库的完整音乐播放器
+
+---
+
+## 1. 产品目标
+
+### 1.1 核心目标
+
+- **播放稳定**：常见本地格式即点即播，seek 准确，切换歌曲无爆音。
+- **曲库好用**：自动扫描、元数据与封面、快速搜索、专辑/艺术家浏览。
+- **操作顺手**：队列、歌单、播放模式、快捷键、拖拽、系统媒体键。
+- **界面精致**：自研 GUI，支持高 DPI、暗色/亮色主题、流畅动画。
+- **大曲库不卡**：10 万首歌曲下列表滚动、搜索、扫描保持可用。
+
+### 1.2 非目标（v1 不做）
+
+- 在线流媒体、账号体系、云同步。
+- 移动端、macOS/Linux（代码尽量可移植，但只验收 Windows）。
+- 在线歌词、歌曲下载、社交/分享。
+- 插件系统、脚本系统。
+- 专业音频编辑、标签批量重写（基础标签编辑放 P2）。
+
+### 1.3 成功标准
+
+| 指标 | 目标 |
+| --- | --- |
+| 冷启动 | < 1.5 秒进入可交互主界面 |
+| 播放启动延迟 | 本地文件 < 150 ms |
+| Seek 响应 | 松开进度条后 < 100 ms 恢复播放 |
+| 列表滚动 | 10 万首曲库下稳定 60 FPS |
+| 搜索响应 | 10 万首曲库，输入后 < 100 ms 出结果 |
+| 长时间播放 | 连续 8 小时无崩溃、无明显内存增长、无爆音 |
+| 音频线程 | 回调中无内存分配、无锁等待、无日志 IO |
+
+---
+
+## 2. 用户场景
+
+1. **日常听歌**：打开应用 → 继续上次播放 → 切歌/调音量 → 最小化到托盘。
+2. **整理曲库**：添加音乐文件夹 → 后台扫描 → 按专辑/艺术家浏览 → 修正缺失封面。
+3. **按心情播放**：搜索歌曲 → 加入队列 → 随机播放 → 收藏到歌单。
+4. **深度聆听**：全屏播放页 → 看歌词/频谱 → 调均衡器 → 睡眠定时。
+5. **外部触发**：资源管理器拖入文件/文件夹；键盘媒体键控制；双击关联文件启动。
+
+---
+
+## 3. 功能清单与优先级
+
+优先级定义：
+
+- **P0**：v1 必须完成，否则不能发布。
+- **P1**：v1 尽量完成，允许在首个补丁版本补齐。
+- **P2**：后续增强，不阻塞 v1。
+
+### 3.1 播放核心
+
+| 功能 | 优先级 | 说明 |
+| --- | --- | --- |
+| 格式支持 | P0 | MP3、FLAC、WAV、OGG Vorbis、Opus |
+| 格式扩展 | P1 | M4A/AAC（Windows Media Foundation）、AIFF |
+| 基本控制 | P0 | 播放/暂停/停止、上一首/下一首、进度拖动、音量/静音 |
+| 播放模式 | P0 | 顺序、列表循环、单曲循环、随机 |
+| 输出设备 | P1 | 枚举/切换音频设备，热插拔处理 |
+| 无缝播放 | P1 | 专辑内 gapless，处理 MP3 编码延迟与 padding |
+| 淡入淡出 | P1 | 暂停淡出、切歌淡入；交叉淡化 0–12 秒可配置 |
+| ReplayGain | P1 | 音轨/专辑增益，防削波 |
+| 播放速度 | P2 | 0.5x–2.0x，保持音高 |
+| A-B 循环 | P2 | 学习/练习场景 |
+| 睡眠定时 | P1 | 到时淡出并暂停/退出 |
+| 输出信息 | P2 | 采样率、位深、码率、声道展示 |
+
+**验收**：连续播放 100 次切歌无爆音；seek 到任意位置后时间显示与音频一致；设备切换后自动恢复播放。
+
+### 3.2 曲库与元数据
+
+| 功能 | 优先级 | 说明 |
+| --- | --- | --- |
+| 添加/移除音乐文件夹 | P0 | 支持多个根目录，递归扫描 |
+| 全量/增量扫描 | P0 | 按路径 + 文件大小 + mtime 判断变化 |
+| 元数据读取 | P0 | 标题、艺术家、专辑、专辑艺术家、音轨号、碟号、年份、流派、时长 |
+| 内嵌封面 | P0 | ID3 APIC、FLAC Picture、MP4 covr；回退到 `folder.jpg` / `cover.jpg` |
+| 封面缓存 | P0 | 缩略图缓存，LRU 内存缓存 |
+| 搜索 | P0 | 歌曲/专辑/艺术家/歌单，支持中文与英文 |
+| 排序/筛选 | P0 | 标题、艺术家、专辑、时长、添加时间、播放次数 |
+| 专辑/艺术家页 | P0 | 专辑网格、专辑详情、艺术家详情 |
+| 文件监听 | P1 | 监听音乐目录变化，防抖后增量更新 |
+| 最近添加/最近播放 | P1 | 首页快捷入口 |
+| 缺失文件处理 | P1 | 标记不可用，支持重新定位 |
+| 标签编辑 | P2 | 单曲标题/艺术家/专辑/封面修改，写回文件 |
+| 重复歌曲检测 | P2 | 按音频指纹或标题+时长提示 |
+| 智能歌单 | P2 | 按规则自动生成（年代、流派、播放次数等） |
+
+**验收**：1 万个文件首次扫描期间 UI 可操作；扫描中断后重扫不重复入库；删除文件后曲库能清理或标记。
+
+### 3.3 队列、歌单与历史
+
+| 功能 | 优先级 | 说明 |
+| --- | --- | --- |
+| 播放队列 | P0 | 当前队列、下一首预览、拖拽排序、清空 |
+| 立即播放/下一首播放 | P0 | 右键菜单与快捷操作 |
+| 用户歌单 | P0 | 新建、重命名、删除、增删歌曲、拖拽排序 |
+| 收藏 | P1 | “我喜欢的音乐”内置歌单 |
+| 播放历史 | P1 | 最近播放、播放次数、上次播放位置 |
+| M3U/M3U8 | P1 | 导入/导出，路径失效提示 |
+| 随机算法 | P0 | 不放回随机；开启随机后“上一首”按历史回退 |
+| 播放恢复 | P0 | 启动时恢复上次队列、歌曲、进度、音量、模式 |
+| 撤销删除 | P2 | 歌单移除歌曲后的短时撤销 |
+| 智能歌单 | P2 | 与 3.2 共用规则引擎 |
+
+**验收**：重启应用后队列与进度恢复；随机播放一轮内不重复；歌单增删改立即持久化。
+
+### 3.4 界面（自研 GUI）
+
+| 功能 | 优先级 | 说明 |
+| --- | --- | --- |
+| 主窗口布局 | P0 | 侧边栏 + 内容区 + 底部播放栏 |
+| 页面 | P0 | 首页、歌曲、专辑、艺术家、歌单、队列、设置 |
+| 基础控件 | P0 | 按钮、图标按钮、滑块、进度条、文本框、列表、表格、滚动条、下拉框、开关、标签页、对话框、右键菜单、提示气泡 |
+| 列表虚拟化 | P0 | 10 万行只渲染可视区域 |
+| 多选与快捷键 | P0 | Ctrl/Shift 多选、空格播放暂停、方向键、Ctrl+F 搜索 |
+| 主题 | P0 | 暗色/亮色，主题 token 化 |
+| 高 DPI | P0 | 100%–200% 缩放，跨显示器 DPI 变化 |
+| 动画 | P1 | 页面切换、悬停、进度、频谱平滑；尊重“减少动画”设置 |
+| 自绘标题栏 | P1 | 无边框窗口 + 自绘最小化/最大化/关闭；处理 Snap 布局限制 |
+| 全屏播放页 | P1 | 大封面、歌词、频谱、背景模糊 |
+| 系统托盘 | P1 | 最小化到托盘、托盘菜单控制播放 |
+| 迷你播放器 | P2 | 置顶小窗 |
+| 无障碍 | P2 | UIA 暴露、屏幕阅读器、高对比度 |
+| 自定义主题 | P2 | 用户主题包 |
+
+**验收**：不同 DPI 下无模糊/错位；键盘可完成主要操作；列表滚动稳定 60 FPS；窗口缩放布局不破。
+
+### 3.5 歌词与可视化
+
+| 功能 | 优先级 | 说明 |
+| --- | --- | --- |
+| LRC 歌词 | P1 | 同名 `.lrc` 文件，时间轴高亮、自动滚动、偏移校准 |
+| 内嵌歌词 | P1 | 读取标签中的歌词字段 |
+| 全屏歌词 | P1 | 大字号、当前行居中、渐变过渡 |
+| 频谱可视化 | P1 | FFT 频谱柱，对数频段，平滑/峰值保持 |
+| 波形进度条 | P2 | 预生成波形，拖动预览 |
+| 桌面歌词 | P2 | 独立置顶透明窗口 |
+| 逐字歌词 | P2 | 增强 LRC / KRC 格式 |
+
+**验收**：歌词与播放进度误差 < 100 ms；seek 后歌词立即跳转；频谱不阻塞音频线程。
+
+### 3.6 系统集成（Windows）
+
+| 功能 | 优先级 | 说明 |
+| --- | --- | --- |
+| 媒体键 | P1 | 播放/暂停、上一首、下一首 |
+| SMTC | P1 | 系统媒体控制中心显示封面、标题、进度 |
+| 单实例 | P1 | 二次启动转发文件参数到已有窗口 |
+| 文件关联 | P1 | 安装时注册；双击文件播放 |
+| 拖拽导入 | P0 | 文件/文件夹拖入窗口 |
+| 防休眠 | P1 | 播放期间阻止系统睡眠 |
+| 窗口状态记忆 | P1 | 位置、大小、最大化、页面 |
+| 开机启动 | P2 | 设置项 |
+| 全局快捷键 | P2 | 自定义组合键 |
+| 任务栏缩略图按钮 | P2 | 播放/暂停/下一首 |
+
+### 3.7 设置、数据与运维
+
+| 功能 | 优先级 | 说明 |
+| --- | --- | --- |
+| 设置页 | P0 | 曲库、播放、音频、外观、快捷键、关于 |
+| 配置持久化 | P0 | JSON 配置文件，原子写入 |
+| 数据库 | P0 | SQLite，WAL 模式，版本迁移 |
+| 日志 | P0 | 滚动日志，崩溃时保留上下文 |
+| 崩溃转储 | P1 | Windows MiniDump |
+| 备份/恢复 | P2 | 导出歌单与设置 |
+| 便携模式 | P2 | 配置与数据库放在程序目录 |
+
+---
+
+## 4. 信息架构与界面
+
+### 4.1 主窗口
+
+```text
+┌──────────────────────────────────────────────────────────────────────┐
+│  ◉ 音乐库          [搜索歌曲、专辑、艺术家...]            —  □  ×    │
+├──────────────┬───────────────────────────────────────────────────────┤
+│              │                                                       │
+│  首页        │   最近播放                              查看全部 →     │
+│  歌曲        │   ┌────────┐ ┌────────┐ ┌────────┐ ┌────────┐        │
+│  专辑        │   │ 封面   │ │ 封面   │ │ 封面   │ │ 封面   │        │
+│  艺术家      │   └────────┘ └────────┘ └────────┘ └────────┘        │
+│  歌单        │                                                       │
+│  队列        │   最近添加                                            │
+│              │   ┌───────────────────────────────────────────────┐   │
+│  + 新建歌单  │   │ #  标题            艺术家        专辑     时长 │   │
+│              │   │ 1  Song Title      Artist        Album    3:45 │   │
+│              │   │ 2  ...                                        │   │
+│              │   └───────────────────────────────────────────────┘   │
+├──────────────┴───────────────────────────────────────────────────────┤
+│  ┌────┐ 歌曲名 / 艺术家          ⏮  ▶  ⏭   ━━━━━●━━━━  1:23/3:45     │
+│  │封面│ 专辑名                   🔀 🔁 🔈━━━●  ⚙  ♪  ☰              │
+│  └────┘                                                              │
+└──────────────────────────────────────────────────────────────────────┘
+```
+
+### 4.2 页面清单
+
+| 页面 | 主要内容 |
+| --- | --- |
+| 首页 | 最近播放、最近添加、收藏、快捷入口 |
+| 歌曲 | 全部歌曲表格，搜索、排序、多选、右键菜单 |
+| 专辑 | 封面网格，支持按艺术家/年份筛选；专辑详情 = 封面 + 曲目表 |
+| 艺术家 | 艺术家列表；详情 = 热门歌曲、专辑、全部歌曲 |
+| 歌单 | 歌单列表；详情 = 曲目表 + 拖拽排序 |
+| 队列 | 当前播放、接下来、历史；拖拽调整 |
+| 全屏播放 | 大封面、歌词/频谱切换、背景模糊 |
+| 设置 | 曲库目录、扫描、音频输出、EQ、外观、快捷键、关于 |
+
+### 4.3 关键交互
+
+- 双击歌曲：替换当前队列并从该曲开始播放。
+- 右键歌曲：播放、下一首播放、加入队列、加入歌单、收藏、在资源管理器中显示、查看信息。
+- 拖拽歌曲到队列/歌单：追加或插入到指定位置。
+- 拖拽文件/文件夹到窗口：导入并播放；拖到歌单则加入歌单。
+- 点击底部封面：展开全屏播放页。
+- 搜索框：`Ctrl+F` 聚焦，`Esc` 清空，结果分组显示。
+- 进度条：悬停显示时间，拖动实时预览，松开后 seek。
+- 多选：`Ctrl+Click` 切换，`Shift+Click` 范围，`Ctrl+A` 全选。
+
+### 4.4 快捷键
+
+| 快捷键 | 功能 |
+| --- | --- |
+| `Space` | 播放/暂停 |
+| `Ctrl+← / Ctrl+→` | 上一首/下一首 |
+| `← / →` | 后退/前进 5 秒 |
+| `↑ / ↓` | 音量 ±5% |
+| `Ctrl+F` | 搜索 |
+| `Ctrl+L` | 定位当前播放歌曲 |
+| `Ctrl+Q` | 退出 |
+| `F11` | 全屏播放页 |
+| `Esc` | 退出全屏/关闭对话框 |
+
+---
+
+## 5. 技术方案
+
+### 5.1 技术选型
+
+| 领域 | 选择 | 理由 |
+| --- | --- | --- |
+| 窗口/输入/音频设备 | SDL3 | 已有源码；跨平台；输入、拖拽、高 DPI、音频设备 API 完整 |
+| 渲染 | SDL_Renderer | 对播放器足够；2D 批处理简单；后续可抽象替换为 SDL_GPU |
+| 文本 | SDL3_ttf | 自带字形缓存与字体回退，适合自研 GUI |
+| GUI | 自研轻量控件树 | 满足定制视觉与交互；不引入 Qt/ImGui |
+| 解码 | dr_mp3 / dr_flac / dr_wav / libvorbisfile / opusfile | 按格式选用，控制 seek、gapless、DSP 链路 |
+| 扩展格式 | Windows Media Foundation | 系统自带 AAC/M4A/WMA 解码，无额外二进制 |
+| 元数据 | TagLib 2.x | 覆盖 MP3/FLAC/OGG/MP4/WAV，读取内嵌封面 |
+| 数据库 | SQLite3 | 事务、索引、FTS5、稳定；适合大曲库 |
+| 封面解码 | stb_image + stb_image_resize2 + stb_image_write | 单头文件，足够 |
+| 频谱 | kissfft | 轻量 FFT |
+| 配置 | JSON（nlohmann/json 或自写） | 可读、易迁移 |
+| 测试 | doctest | 单头文件，编译快 |
+| 日志 | 自研轻量 logger | 避免额外依赖；后期可换 spdlog |
+
+**不选 FFmpeg**：体积大、构建与许可复杂，v1 的格式范围用专项解码器即可覆盖。  
+**不选 SDL3_mixer**：快速原型可用，但 gapless、EQ、可视化需要更细粒度的 PCM 控制，最终采用自建播放管线。  
+**不选 ImGui/Qt**：与“自研 GUI”约束冲突；ImGui 的视觉与交互模型也不适合正式桌面播放器。
+
+### 5.2 模块架构
+
+```text
+┌─────────────────────────────────────────────────────────────┐
+│                        UI (main thread)                     │
+│  Window / Renderer / Widgets / Pages / Theme / Animation     │
+│  PlayerController  ← 只读状态快照 + 命令接口                 │
+└───────────────┬─────────────────────────────┬───────────────┘
+                │ commands                    │ events / snapshots
+┌───────────────▼───────────────┐   ┌─────────▼───────────────┐
+│        Playback / Queue       │   │      Library Service    │
+│  Player, Queue, PlayMode,     │   │  Scanner, Search,       │
+│  History, Restore             │   │  Metadata, CoverCache   │
+└───────────────┬───────────────┘   └─────────┬───────────────┘
+                │                             │
+┌───────────────▼───────────────┐   ┌─────────▼───────────────┐
+│          Audio Engine         │   │        SQLite DB        │
+│ Decoder → Resample → DSP →    │   │ tracks / albums /       │
+│ RingBuffer → Audio Callback   │   │ artists / playlists ... │
+└───────────────┬───────────────┘   └─────────────────────────┘
+                │
+┌───────────────▼───────────────┐
+│     Platform (Windows)        │
+│ SMTC / MediaKeys / Tray /     │
+│ SingleInstance / Power        │
+└───────────────────────────────┘
+```
+
+依赖方向：UI → Playback/Library → Audio/DB；Platform 仅被 App 层调用。禁止 UI 直接触碰解码器和数据库连接。
+
+### 5.3 音频管线
+
+```text
+文件 → Demux/Decode（源采样率、float32 立体声）
+     → SDL_AudioStream（重采样/格式转换到设备格式）
+     → 预加载缓冲（若干秒）
+     → SPSC RingBuffer
+     → Audio Callback：
+          ReplayGain 增益 → 10 段 EQ → 音量平滑 → 限幅 → 输出
+     → 可视化采样（FFT tap）
+```
+
+关键设计：
+
+1. **线程分离**：解码线程只负责读文件、解码、重采样、填环形缓冲；音频回调只做 DSP 与拷贝。
+2. **无锁回调**：环形缓冲使用 SPSC 无锁队列；回调中禁止 `new/delete`、`mutex`、日志、文件 IO。
+3. **状态机**：`Stopped / Loading / Playing / Paused / Ended / Error`，所有状态变更通过主线程事件队列通知 UI。
+4. **Seek**：解码器 seek → 清空 `SDL_AudioStream` 与环形缓冲 → 从目标位置重新预填充 → 恢复输出；对外只暴露“seek 完成”事件，避免 UI 时间跳变。
+5. **Gapless**：当前曲目剩余不足阈值时，解码线程提前打开下一曲，裁掉编码延迟/padding 后无缝衔接；元数据切换在样本边界触发。
+6. **交叉淡化**：两路解码 + 回调内混合；仅对支持 seek 的格式启用，默认关闭。
+7. **音量/暂停**：对增益做 10–20 ms 平滑，避免爆音；暂停时保留队列位置。
+8. **EQ**：10 段峰值滤波器（31/62/125/250/500/1k/2k/4k/8k/16k Hz，Q≈1.41），前置放大防削波；参数变化做平滑过渡。
+9. **ReplayGain**：从标签读取 track/album gain 与 peak；应用增益后用软限幅防止削波。
+10. **可视化**：回调将最近 2048 个样本写入三缓冲（triple buffer），UI 线程做 Hann 窗 + FFT，避免音频线程等待。
+
+设备输出统一为 **float32 / 立体声 / 设备首选采样率（通常 48 kHz）**，源文件差异在解码线程消化。
+
+### 5.4 自研 GUI 框架
+
+#### 分层
+
+```text
+Window (SDL_Window + SDL_Renderer + 事件循环)
+  └─ UIHost (DPI、主题、字体、焦点、快捷键、动画时钟)
+       └─ Widget tree (measure / arrange / paint / event)
+            ├─ Layout: Row / Column / Stack / Grid / Scroll / Split
+            ├─ Basic: Label / Button / IconButton / Slider / ProgressBar
+            │         TextField / Checkbox / Dropdown / Tabs / Toggle
+            ├─ Data: ListView (虚拟化) / TableView / GridView
+            ├─ Overlay: Dialog / ContextMenu / Tooltip / Toast / Popover
+            └─ Custom: CoverView / SpectrumView / LyricsView / SeekBar
+```
+
+#### 核心原则
+
+- **保留式控件树**：页面与控件常驻，状态明确；列表虚拟化只创建可视行。
+- **布局与绘制分离**：`measure(constraints)` → `arrange(rect)` → `paint(canvas)`；避免绘制阶段改状态。
+- **事件路由**：捕获 → 目标 → 冒泡；支持 hover/press/focus/disabled 状态；鼠标捕获用于拖动滑块。
+- **焦点系统**：Tab 顺序、方向键导航、焦点环、对话框焦点陷阱；文本输入启用 SDL IME（`SDL_StartTextInput`，处理 `SDL_EVENT_TEXT_EDITING`）。
+- **文本**：SDL3_ttf Renderer Text Engine；字体回退链（拉丁字体 + 中文字体 + 图标字体）；字号/行高/省略/换行由 `TextLayout` 统一处理。
+- **绘制**：裁剪栈、9-slice 圆角/阴影、纹理图集、渐变几何；不在每帧创建纹理；封面纹理走 LRU 缓存。
+- **DPI**：所有尺寸使用逻辑像素，统一乘 `display_scale`；监听 `SDL_EVENT_WINDOW_DISPLAY_CHANGED`，字体按物理像素重建。
+- **动画**：统一 `Animator`，支持时长/延迟/缓动/完成回调；只对变化区域请求重绘，VSync 下运行。
+- **性能**：绘制批次按纹理/裁剪合并；文本缓存；避免每帧字符串拼接与堆分配；列表行复用。
+
+#### 视觉规范（v1）
+
+- 8 px 间距网格；圆角 8/12 px；底部播放栏高 88 px；侧边栏宽 220 px。
+- 暗色为主，强调色可配置；标题 20–24 px，正文 14 px，辅助文字 12 px。
+- 封面圆角 8 px；悬停抬升 1–2 px；过渡 120–180 ms。
+- 图标使用 Lucide（ISC）或自绘 SVG 预渲染为图集。
+
+#### 文本与字体
+
+- 中文：Noto Sans SC（OFL）子集，或系统“微软雅黑”回退。
+- 拉丁：Segoe UI Variable / Inter。
+- 图标：Lucide 图标字体或 PNG 图集。
+- 字体文件随安装包分发，避免依赖系统字体差异。
+
+### 5.5 曲库与数据库
+
+#### 扫描流程
+
+1. 用户添加根目录 → 写入 `folders` 表。
+2. 扫描线程递归遍历，过滤隐藏/系统目录与不支持扩展名。
+3. 对每个文件读取 `size + mtime`，与数据库比对：
+   - 新文件：解析元数据 → 提取封面 → 入库。
+   - 变化：重新解析并更新。
+   - 未变化：跳过。
+4. 扫描结束后处理“本次未出现”的文件：标记缺失或删除（可配置）。
+5. 封面异步生成缩略图（256 px），写入缓存目录。
+6. 批量事务提交（每 200–500 条），批量通知 UI 刷新。
+
+#### 搜索
+
+- SQLite FTS5 + `trigram` 分词器，支持中文子串搜索；不可用时回退 `LIKE`。
+- 结果分组：歌曲、专辑、艺术家、歌单；每组限制条数，支持“查看全部”。
+- 输入防抖 120 ms；搜索在后台线程执行，UI 显示旧结果直到新结果返回。
+
+#### 数据库 Schema（核心表）
+
+```sql
+PRAGMA journal_mode = WAL;
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE folders (
+  id          INTEGER PRIMARY KEY,
+  path        TEXT NOT NULL UNIQUE,
+  enabled     INTEGER NOT NULL DEFAULT 1,
+  last_scan_at INTEGER
+);
+
+CREATE TABLE tracks (
+  id            INTEGER PRIMARY KEY,
+  path          TEXT NOT NULL UNIQUE,
+  title         TEXT NOT NULL,
+  artist        TEXT,
+  album         TEXT,
+  album_artist  TEXT,
+  genre         TEXT,
+  year          INTEGER,
+  track_no      INTEGER,
+  disc_no       INTEGER,
+  duration_ms   INTEGER NOT NULL,
+  sample_rate   INTEGER,
+  channels      INTEGER,
+  bitrate       INTEGER,
+  format        TEXT,
+  file_size     INTEGER,
+  mtime         INTEGER,
+  cover_id      INTEGER REFERENCES covers(id),
+  replaygain_track REAL,
+  replaygain_album REAL,
+  play_count    INTEGER NOT NULL DEFAULT 0,
+  last_played_at INTEGER,
+  added_at      INTEGER NOT NULL,
+  updated_at    INTEGER NOT NULL,
+  missing       INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE albums (
+  id           INTEGER PRIMARY KEY,
+  title        TEXT NOT NULL,
+  album_artist TEXT,
+  year         INTEGER,
+  cover_id     INTEGER REFERENCES covers(id),
+  track_count  INTEGER NOT NULL DEFAULT 0,
+  duration_ms  INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE artists (
+  id   INTEGER PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE
+);
+
+CREATE TABLE covers (
+  id       INTEGER PRIMARY KEY,
+  hash     TEXT NOT NULL UNIQUE,
+  mime     TEXT,
+  width    INTEGER,
+  height   INTEGER,
+  thumb_path TEXT,
+  source_path TEXT
+);
+
+CREATE TABLE playlists (
+  id         INTEGER PRIMARY KEY,
+  name       TEXT NOT NULL,
+  builtin    INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE playlist_items (
+  playlist_id INTEGER NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
+  track_id    INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+  position    INTEGER NOT NULL,
+  PRIMARY KEY (playlist_id, position)
+);
+
+CREATE TABLE play_history (
+  id         INTEGER PRIMARY KEY,
+  track_id   INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+  started_at INTEGER NOT NULL,
+  played_ms  INTEGER NOT NULL DEFAULT 0,
+  completed  INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE scan_errors (
+  id        INTEGER PRIMARY KEY,
+  path      TEXT NOT NULL,
+  message   TEXT,
+  occurred_at INTEGER NOT NULL
+);
+```
+
+- 专辑/艺术家表在扫描后重建或增量维护，避免每次浏览都全表聚合。
+- `tracks_fts` 使用外部内容表 + 触发器同步。
+- `PRAGMA user_version` 管理迁移；每个版本迁移脚本可回滚备份。
+- 所有写操作串行化；读操作使用 WAL 并发。
+
+### 5.6 线程模型
+
+| 线程 | 职责 | 禁止事项 |
+| --- | --- | --- |
+| UI/Main | SDL 事件、布局、绘制、命令下发 | 文件 IO、解码、数据库长查询 |
+| Audio Callback | 取环形缓冲、DSP、写设备 | 分配、锁、日志、异常 |
+| Decoder | 解码、重采样、填缓冲、提前加载下一曲 | 直接更新 UI |
+| Scanner Pool | 遍历、元数据、封面提取；2–4 线程 | 直接写共享 UI 数据 |
+| DB Writer | 串行写事务、批量更新、迁移 | 长时间阻塞扫描 |
+| Cover Loader | 封面解码、缩放、缩略图 | 持有 UI 锁 |
+| File Watcher | 目录事件、防抖、触发增量扫描 | 直接扫描 |
+
+线程间通信：
+
+- UI → 播放器：命令队列（play/pause/seek/next/set_volume/…）。
+- 播放器 → UI：事件队列（state_changed/track_changed/position/ended/error），主线程每帧消费。
+- 解码 → 音频：SPSC 环形缓冲。
+- 扫描 → UI：批量 `library_changed` 事件，合并刷新。
+- 可视化：三缓冲快照 + 原子序号。
+
+### 5.7 数据与路径
+
+| 内容 | 位置 |
+| --- | --- |
+| 配置 | `%APPDATA%\MusicPlayer\config.json` |
+| 数据库 | `%APPDATA%\MusicPlayer\library.db` |
+| 封面缩略图缓存 | `%LOCALAPPDATA%\MusicPlayer\cache\covers\` |
+| 日志 | `%LOCALAPPDATA%\MusicPlayer\logs\` |
+| 崩溃转储 | `%LOCALAPPDATA%\MusicPlayer\crash\` |
+| 歌词 | 与音频同目录的 `.lrc`，或内嵌标签 |
+
+便携模式（P2）：检测程序目录下 `portable.flag`，全部数据改放 `.\data\`。
+
+---
+
+## 6. 项目结构
+
+```text
+music/
+├─ CMakeLists.txt
+├─ CMakePresets.json
+├─ vcpkg.json                 # 依赖清单（或 cmake/Dependencies.cmake）
+├─ cmake/
+│  ├─ CompilerWarnings.cmake
+│  ├─ Dependencies.cmake
+│  └─ Packaging.cmake
+├─ assets/
+│  ├─ fonts/
+│  ├─ icons/
+│  └─ themes/
+├─ docs/
+│  └─ player-plan.md
+├─ src/
+│  ├─ main.cpp
+│  ├─ app/
+│  │  ├─ Application.h/.cpp      # 生命周期、事件循环、页面路由
+│  │  ├─ PlayerController.h/.cpp # UI 与播放/曲库的桥
+│  │  ├─ Config.h/.cpp
+│  │  └─ Paths.h/.cpp
+│  ├─ audio/
+│  │  ├─ AudioEngine.h/.cpp
+│  │  ├─ Decoder.h               # 统一解码接口
+│  │  ├─ decoders/               # mp3/flac/wav/vorbis/opus/mf
+│  │  ├─ RingBuffer.h
+│  │  ├─ Equalizer.h/.cpp
+│  │  ├─ ReplayGain.h/.cpp
+│  │  └─ VisualizerTap.h/.cpp
+│  ├─ playback/
+│  │  ├─ Player.h/.cpp
+│  │  ├─ Queue.h/.cpp
+│  │  ├─ PlayMode.h/.cpp
+│  │  └─ History.h/.cpp
+│  ├─ library/
+│  │  ├─ LibraryService.h/.cpp
+│  │  ├─ Scanner.h/.cpp
+│  │  ├─ MetadataReader.h/.cpp
+│  │  ├─ CoverCache.h/.cpp
+│  │  ├─ Search.h/.cpp
+│  │  └─ Database.h/.cpp
+│  ├─ ui/
+│  │  ├─ Window.h/.cpp
+│  │  ├─ Canvas.h/.cpp
+│  │  ├─ Theme.h/.cpp
+│  │  ├─ FontManager.h/.cpp
+│  │  ├─ Animator.h/.cpp
+│  │  ├─ widgets/
+│  │  ├─ pages/
+│  │  └─ overlays/
+│  ├─ platform/
+│  │  └─ win32/
+│  │     ├─ Smtc.h/.cpp
+│  │     ├─ MediaKeys.h/.cpp
+│  │     ├─ Tray.h/.cpp
+│  │     ├─ SingleInstance.h/.cpp
+│  │     └─ Power.h/.cpp
+│  └─ util/
+│     ├─ ThreadPool.h
+│     ├─ Log.h/.cpp
+│     ├─ Time.h/.cpp
+│     ├─ Strings.h/.cpp
+│     └─ Filesystem.h/.cpp
+├─ tests/
+│  ├─ test_queue.cpp
+│  ├─ test_playlist.cpp
+│  ├─ test_lrc.cpp
+│  ├─ test_eq.cpp
+│  ├─ test_scanner.cpp
+│  └─ data/
+└─ third_party/               # 单头文件库（dr_libs/stb/kissfft/doctest）
+```
+
+### CMake 目标
+
+- `music_core`（静态库）：audio、playback、library、util、ui 核心，便于测试。
+- `music`（可执行）：`main.cpp` + 平台集成 + 资源拷贝。
+- `music_tests`（可执行）：doctest，链接 `music_core`。
+- 依赖目标：`SDL3::SDL3`、`SDL3_ttf::SDL3_ttf`、`TagLib::taglib`、`SQLite::SQLite3`、`Vorbis::vorbisfile`、`Opus::opusfile`。
+- 修复现有 `CMakeLists.txt` 的 C++ 标准不一致（`CXX_STANDARD 23` 与 target 属性 20 冲突），统一为 C++23。
+- MSVC：`/W4 /permissive- /utf-8`；Debug 开启 ASan（可选）；Release 开启 LTO。
+
+### 依赖获取
+
+首选 **vcpkg manifest**：
+
+```json
+{
+  "name": "music-player",
+  "version-string": "0.1.0",
+  "dependencies": [
+    "sdl3",
+    "sdl3-ttf",
+    "taglib",
+    "sqlite3",
+    "libvorbis",
+    "opusfile",
+    "libwebp"
+  ]
+}
+```
+
+单头文件库直接放入 `third_party/`：dr_libs、stb、kissfft、doctest、nlohmann/json（或自写 JSON）。
+
+SDL3 本机源码位于 `E:\app\tools\sdl3\SDL`，可提供 `MUSIC_SDL3_PATH` 缓存变量作为离线构建备用；仓库中不写死绝对路径。
+
+### 许可注意
+
+| 依赖 | 许可 | 备注 |
+| --- | --- | --- |
+| SDL3 / SDL3_ttf | Zlib | 友好 |
+| TagLib | LGPL-2.1 | 闭源分发需动态链接并保留声明 |
+| SQLite | Public Domain | 友好 |
+| dr_libs / stb / kissfft | Public Domain / MIT / BSD | 友好 |
+| libvorbis / opusfile | BSD-3 | 友好 |
+| Noto Sans SC | OFL-1.1 | 随包分发许可文本 |
+| Lucide | ISC | 友好 |
+
+> 若发布闭源安装包，优先动态链接 TagLib；或在许可评估后替换为自研标签解析（工作量大，不推荐 v1）。
+
+---
+
+## 7. 里程碑
+
+> 按 1 名熟悉 C++/SDL 的开发者全职估算，含自测与修复；实际以验收标准为准。
+
+### M0：工程基础（2–3 天）
+
+- 整理 CMake：`music_core` / `music` / `music_tests`，C++23 统一。
+- 接入 SDL3、SDL3_ttf、日志、配置、资源拷贝。
+- 打开窗口，清屏，事件循环，VSync，FPS 统计。
+- 建立 `docs/`、`assets/`、`tests/` 骨架。
+
+**验收**：`cmake --preset x64-debug` + 构建 + 运行出窗口；Ctrl+C/关闭正常退出。
+
+### M1：音频内核（5–7 天）
+
+- 解码接口 + WAV/MP3/FLAC 解码器。
+- 环形缓冲、SDL3 音频设备、播放/暂停/停止/seek/音量。
+- 播放位置、时长、结束事件。
+- 无设备/设备切换/错误处理。
+- 单元测试 + 无头集成测试（`SDL_AUDIODRIVER=dummy`）。
+
+**验收**：命令行或临时界面播放三首不同格式；seek 后音频与时间一致；连续切歌无爆音。
+
+### M2：GUI 框架与主界面（8–12 天）
+
+- 控件树、布局、绘制、事件、焦点、DPI、主题。
+- 基础控件与虚拟化列表。
+- 主窗口布局：侧边栏、内容区、底部播放栏。
+- 歌曲列表页 + 播放控制接通真实音频。
+- 快捷键、右键菜单、对话框。
+
+**验收**：可用键盘与鼠标完成播放/暂停/切歌/调音量/拖动进度；100% 与 150% DPI 正常；窗口缩放布局正确。
+
+### M3：曲库（7–10 天）
+
+- SQLite 封装、迁移、Schema。
+- 扫描线程池、元数据、封面提取与缓存。
+- 歌曲/专辑/艺术家页面、搜索、排序。
+- 扫描进度与错误提示。
+
+**验收**：扫描 1 万文件期间 UI 可操作；重启后曲库完整；封面与元数据正确；中文路径无乱码。
+
+### M4：队列与歌单（5–7 天）
+
+- 队列模型、下一首/加入队列、拖拽排序。
+- 歌单 CRUD、增删歌曲、排序、收藏。
+- 播放模式、随机算法、历史。
+- 播放状态持久化与恢复。
+- M3U/M3U8 导入导出。
+
+**验收**：重启恢复队列/进度/模式；随机一轮不重复；歌单操作即时落库。
+
+### M5：播放页、歌词、可视化、EQ（6–8 天）
+
+- 全屏播放页、封面背景、动画。
+- LRC/内嵌歌词、同步高亮、偏移。
+- FFT 频谱与波形（P2 波形）。
+- 10 段 EQ、预设、ReplayGain、淡入淡出/gapless。
+
+**验收**：歌词误差 < 100 ms；EQ 调整实时生效且无爆音；频谱 60 FPS 且音频无卡顿；gapless 专辑边界无可闻间隙。
+
+### M6：Windows 集成（4–6 天）
+
+- SMTC、媒体键、托盘、单实例、文件关联、防休眠。
+- 窗口状态记忆、启动参数、拖拽文件。
+- 安装包与卸载注册。
+
+**验收**：系统媒体面板显示正确信息并可控制；双击关联文件能播放；二次启动不新开实例。
+
+### M7：性能、测试与发布（5–7 天）
+
+- 10 万首合成曲库压测：扫描、列表、搜索、内存。
+- 长时间播放测试、崩溃转储、日志。
+- 打包（CPack ZIP/NSIS）、图标、版本信息、许可文件。
+- 用户文档与快捷键说明。
+
+**验收**：达到第 1.3 节全部指标；安装/卸载干净；首次启动引导添加音乐目录。
+
+**总工期估算**：约 42–60 个工作日（9–12 周）。  
+若需缩短，可先砍 P2，并把 P1 的交叉淡化、标签编辑、桌面歌词后置；M0–M4 是不可压缩的主干。
+
+---
+
+## 8. 测试与质量
+
+### 8.1 单元测试
+
+- 队列：插入、删除、重排、随机、上一首/下一首、循环边界。
+- 歌单：增删、去重、M3U 解析/导出、缺失文件。
+- 播放模式：顺序/循环/单曲/随机；随机不立即重复。
+- 时间与字符串：毫秒格式化、长标题省略、Unicode 路径。
+- LRC：多时间戳、偏移、非法行、UTF-8/BOM。
+- EQ：滤波器系数、频响 sanity、参数平滑。
+- 数据库：迁移、事务回滚、FTS 搜索、删除级联。
+- 扫描：新增/修改/删除/重命名/无权限目录。
+
+### 8.2 集成测试
+
+- 解码已知音频文件，比较 PCM 哈希或前 N 个样本。
+- seek 到多个位置，校验输出与预期片段。
+- gapless 边界连续性（样本级）。
+- `SDL_AUDIODRIVER=dummy` 下完整播放流程。
+- 扫描 1 万文件耗时与内存。
+- 数据库迁移从 v1 → 最新版本。
+
+### 8.3 手工验收
+
+- 高 DPI（100%/125%/150%/200%）、多显示器拖动。
+- 中文/日文/韩文/emoji 标签与路径。
+- 损坏文件、零字节文件、超长文件、无权限目录。
+- 蓝牙耳机断连/重连、默认设备切换、独占被占用。
+- 睡眠/唤醒、锁屏、远程桌面。
+- 连续 8 小时播放与反复切歌。
+
+### 8.4 性能预算
+
+| 项目 | 预算 |
+| --- | --- |
+| UI 帧时间 | < 16.6 ms（复杂页面 < 25 ms） |
+| 音频回调 | < 2 ms（48 kHz / 256 帧） |
+| 封面纹理内存 | LRU 上限 128 MB |
+| 列表行对象 | 仅可视区域 + 少量缓冲 |
+| 启动时 DB 查询 | < 100 ms（先显示骨架，再异步加载） |
+| 扫描吞吐 | ≥ 300 文件/秒（SSD，读取元数据） |
+
+---
+
+## 9. 风险与对策
+
+| 风险 | 影响 | 对策 |
+| --- | --- | --- |
+| 自研 GUI 工作量被低估 | 拖慢整体进度 | 先做垂直切片；控件按页面需求增量实现；禁止提前做通用框架 |
+| 中文文本/IME 输入 | 搜索框不可用 | 首期就接 SDL_ttf 字体回退与 SDL IME；准备中文测试集 |
+| 大曲库扫描慢 | 用户等待 | 增量扫描、批量事务、元数据线程池、先展示后补全 |
+| 音频爆音/卡顿 | 核心体验失败 | 无锁环形缓冲、增益平滑、回调零分配、欠载计数与日志 |
+| Gapless/交叉淡化复杂 | 专辑听感差 | 先实现普通播放；gapless 作为独立模块 + 样本级测试；交叉淡化默认关闭 |
+| 格式覆盖不足 | 用户文件无法播放 | v1 明确支持列表；AAC 走 Media Foundation；后续可引入 FFmpeg 作为可选后端 |
+| TagLib LGPL | 分发合规 | 动态链接；保留许可与源码获取说明；发布前法务确认 |
+| Windows 媒体集成 | 系统体验缺失 | SMTC/托盘隔离在 `platform/win32`，可独立开关；先做媒体键 |
+| 自绘标题栏 Snap 布局 | Win11 体验不完整 | 首版用原生标题栏；自绘标题栏需验证 `WM_NCHITTEST`/DWM 方案 |
+| 字体版权 | 无法分发 | 仅使用 OFL/Apache 字体并附许可 |
+| 数据库损坏 | 曲库丢失 | WAL、定期备份、启动完整性检查、损坏时重建索引 |
+| 长时间运行内存增长 | 稳定性问题 | 封面 LRU、纹理释放、事件队列上限、8 小时压测 |
+
+---
+
+## 10. 版本切片建议
+
+### v0.1 内部原型（M0–M1）
+
+- 打开文件播放、暂停、seek、音量。
+- 无完整曲库，验证音频管线与延迟。
+
+### v0.5 可用版（M2–M4）
+
+- 本地曲库、搜索、专辑/艺术家、队列、歌单、播放模式、状态恢复。
+- 可日常替代系统播放器的基础功能。
+
+### v1.0 发布版（M5–M7）
+
+- 歌词、频谱、EQ、gapless、SMTC、托盘、安装包、性能达标。
+- 完整验收清单通过。
+
+---
+
+## 11. 下一步（可立即执行）
+
+1. **定构建**：引入 vcpkg manifest 或 `MUSIC_SDL3_PATH`，建立 `music_core` / `music` / `music_tests` 三个目标，统一 C++23。
+2. **打通最小闭环**：SDL3 窗口 → 事件循环 → 打开 WAV/MP3 → 播放/暂停/seek/音量 → 底部播放栏。
+3. **搭 GUI 骨架**：主题 token、字体回退、Row/Column 布局、Button/Slider/ListView；先做“歌曲列表 + 播放栏”一屏。
+4. **定数据契约**：`Track`/`QueueItem`/`PlayerSnapshot` 结构体与事件枚举，保证 UI 与播放/曲库解耦。
+5. **建测试基线**：doctest 接入，先覆盖队列、时间格式化、LRC、M3U。
+6. **定视觉稿**：主窗口、全屏播放页、设置页三张高保真稿，再扩展控件。
+
+> 建议先做“垂直切片”而不是先写通用框架：一条真实歌曲从磁盘 → 解码 → 出声 → UI 进度 → 暂停 → seek 全链路跑通，再横向扩展曲库与控件。

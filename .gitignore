@@ -1,0 +1,23 @@
+# 构建输出
+out/
+
+# Visual Studio / VS Code
+.vs/
+.vscode/
+*.user
+*.suo
+
+# CMake
+CMakeUserPresets.json
+compile_commands.json
+
+# vcpkg（使用 manifest 模式时，安装目录在 out/ 下）
+vcpkg_installed/
+
+# 系统与临时文件
+Thumbs.db
+Desktop.ini
+*.log
+*.pdb
+*.ilk
+*.exp
