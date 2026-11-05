@@ -21,3 +21,5 @@ Desktop.ini
 *.pdb
 *.ilk
 *.exp
+*.obj
+/.workbuddy/memory
