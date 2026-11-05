@@ -71,6 +71,8 @@ add_executable(music
     "src/audio/AudioEngine.h"
     "src/audio/Decoder.cpp"
     "src/audio/Decoder.h"
+    "src/playback/PlayQueue.cpp"
+    "src/playback/PlayQueue.h"
     "src/ui/VguiHost.cpp"
     "src/ui/VguiHost.h")
 

@@ -1,0 +1,48 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace music::playback {
+
+struct Track {
+	std::string path;   // UTF-8
+	std::string title;  // 当前取文件名（不含扩展名）
+};
+
+// 当前会话的播放队列。曲库接入后，数据库查询结果仍通过它驱动播放。
+// 只被 UI 线程访问，因此不加锁。
+class PlayQueue {
+public:
+	static constexpr std::size_t npos = static_cast<std::size_t>(-1);
+
+	void add(std::string path);
+	void clear();
+
+	bool empty() const { return tracks_.empty(); }
+	std::size_t size() const { return tracks_.size(); }
+	const Track& at(std::size_t index) const { return tracks_[index]; }
+	const std::vector<Track>& tracks() const { return tracks_; }
+
+	std::size_t current_index() const { return current_; }
+	const Track* current() const;
+
+	void set_current(std::size_t index);
+	bool next();
+	bool previous();
+
+	// 结构变化（增删/清空）时递增，用于让列表控件重建行。
+	std::uint64_t revision() const { return revision_; }
+
+private:
+	std::vector<Track> tracks_;
+	std::size_t current_ = npos;
+	std::uint64_t revision_ = 0;
+};
+
+// 从 UTF-8 路径提取不带扩展名的文件名；尽量不依赖本地代码页。
+std::string title_from_path(const std::string& path);
+
+} // namespace music::playback
