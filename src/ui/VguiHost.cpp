@@ -29,14 +29,14 @@ constexpr vgui_color kSelection = 0xFF243B66;
 void configure_fontconfig()
 {
 #if defined(_WIN32)
-	char* base = const_cast<char*>(SDL_GetBasePath());
+	// SDL3 的 base path 是内部缓存，SDL_Quit() 会自行释放，不能在这里 SDL_free。
+	const char* base = SDL_GetBasePath();
 	if (!base)
 		return;
 
 	std::error_code error;
 	const std::filesystem::path conf =
 		std::filesystem::path(base) / "fonts" / "fonts.conf";
-	SDL_free(base);
 
 	if (!std::filesystem::is_regular_file(conf, error))
 		return;
@@ -287,8 +287,6 @@ struct VguiHost::Impl {
 
 	void destroy()
 	{
-		std::printf("[host] destroy begin\n");
-		std::fflush(stdout);
 		running = false;
 		if (!app)
 			return;
@@ -319,8 +317,6 @@ struct VguiHost::Impl {
 		delete app;
 		app = nullptr;
 		window = nullptr;
-		std::printf("[host] destroy end\n");
-		std::fflush(stdout);
 	}
 
 	void frame(float delta)
@@ -459,8 +455,11 @@ int VguiHost::run(int max_frames)
 		if (max_frames > 0 && ++frames >= max_frames)
 			break;
 	}
-	std::printf("[host] loop finished after %d frames\n", frames);
-	std::fflush(stdout);
+	if (max_frames > 0)
+	{
+		std::printf("[smoke] rendered %d frames\n", frames);
+		std::fflush(stdout);
+	}
 	return 0;
 }
 

@@ -35,7 +35,16 @@ cmake --build --preset x64-debug
 .\out\bin\x64d\music.exe
 ```
 
-预期输出：
+会打开一个 vgui 窗口，显示占位主界面（顶栏、侧边栏、空曲库卡片与底部播放栏）。
+
+冒烟测试（渲染指定帧数后自动退出，便于命令行验证窗口与 GPU 链路）：
+
+```powershell
+.\out\bin\x64d\music.exe --smoke-test
+.\out\bin\x64d\music.exe --smoke-test --frames 10
+```
+
+控制台会输出版本信息，例如：
 
 ```text
 music player bootstrap
@@ -48,5 +57,6 @@ vgui 0.3.0
 - 依赖清单位于 `vcpkg.json`，使用 baseline `45f9f39362a4c52e2b1fbe57b7e649db7f3d96d4`。
 - `CMakePresets.json` 通过 `VCPKG_ROOT` 使用 vcpkg 工具链，triplet 为 `x64-windows-static`。
 - vgui 的 samples、editor kit、chart 和 install 在子目录集成时关闭，以缩短构建时间。
+- 构建时会把 vcpkg 的 fontconfig 配置复制到 `out/bin/x64d/fonts/`，程序启动时通过 `FONTCONFIG_FILE` 指向它。
 
 完整产品与技术规划见 [`docs/player-plan.md`](docs/player-plan.md)。

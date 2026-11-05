@@ -7,27 +7,22 @@
 #include <vgui/vgui.h>
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
-
-#ifdef _DEBUG
-#include <crtdbg.h>
-#endif
 
 int main(int argc, char* argv[])
 {
-#ifdef _DEBUG
-	_CrtSetReportMode(_CRT_ASSERT, _CRTDBG_MODE_FILE);
-	_CrtSetReportFile(_CRT_ASSERT, _CRTDBG_FILE_STDERR);
-	_CrtSetReportMode(_CRT_ERROR, _CRTDBG_MODE_FILE);
-	_CrtSetReportFile(_CRT_ERROR, _CRTDBG_FILE_STDERR);
-#endif
-
 	bool smoke_test = false;
+	int smoke_frames = 120;
 	for (int i = 1; i < argc; ++i)
 	{
 		if (std::strcmp(argv[i], "--smoke-test") == 0)
 			smoke_test = true;
+		else if (std::strcmp(argv[i], "--frames") == 0 && i + 1 < argc)
+			smoke_frames = std::atoi(argv[++i]);
 	}
+	if (smoke_frames < 1)
+		smoke_frames = 1;
 
 	const int sdl_version = SDL_GetVersion();
 	std::printf("music player bootstrap\n");
@@ -44,11 +39,6 @@ int main(int argc, char* argv[])
 		return 1;
 	}
 
-	// 冒烟测试只渲染约 2 秒，便于 CI/命令行验证窗口与 GPU 链路。
-	const int code = host.run(smoke_test ? 120 : 0);
-	std::printf("[main] run returned %d\n", code);
-	std::fflush(stdout);
-	std::printf("[main] destroying host\n");
-	std::fflush(stdout);
-	return code;
+	// 冒烟测试渲染指定帧数后退出，便于 CI/命令行验证窗口与 GPU 链路。
+	return host.run(smoke_test ? smoke_frames : 0);
 }
