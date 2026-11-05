@@ -43,6 +43,7 @@ vgui_color kText        = 0xFFE8EBF2;
 vgui_color kMuted       = 0xFF98A2B6;
 vgui_color kAccent      = 0xFF4C8DFF;
 vgui_color kSelection   = 0xFF243B66;
+vgui_color kHoverBg     = 0xFF1D2534;  // 导航行悬停底色（比侧边栏略亮）
 vgui_color kBorder      = 0xFF232936;
 constexpr vgui_color kTransparent = 0x00000000;  // PANEL：不绘制背景
 constexpr vgui_color kInvisible   = 0x00FFFFFF;  // BUTTON：非 0 才覆盖主题底色，alpha=0 实现真透明
@@ -63,6 +64,7 @@ void apply_palette(bool dark)
 		kMuted      = 0xFF98A2B6;
 		kAccent     = 0xFF4C8DFF;
 		kSelection  = 0xFF243B66;
+		kHoverBg    = 0xFF232C3D;
 		kBorder     = 0xFF232936;
 	}
 	else
@@ -76,6 +78,7 @@ void apply_palette(bool dark)
 		kMuted      = 0xFF667085;
 		kAccent     = 0xFF2F6FED;
 		kSelection  = 0xFFDCE7FF;
+		kHoverBg    = 0xFFE4EBF8;
 		kBorder     = 0xFFD8DEE9;
 	}
 }
@@ -92,9 +95,16 @@ vgui_color pick(vgui_color dark, vgui_color light)
 // 图标一定能画出来，文字起点由布局精确控制。
 struct NavRow
 {
-	vgui_widget* row   = nullptr;  // PANEL：点击目标 + 选中高亮
+	vgui_widget* row   = nullptr;  // PANEL：点击目标 + 选中/悬停高亮
 	vgui_widget* icon  = nullptr;  // VGUI_IMAGE
 	vgui_widget* label = nullptr;  // VGUI_LABEL
+	vgui_color   text_base = 0;    // 常态文字色（悬停/取消悬停时用它还原）
+	vgui_color   icon_base = 0;    // 常态图标色
+	bool         active    = false;
+	// 注意：vgui_widget_on_event 是单槽覆盖，点击与悬停必须共用同一个回调，
+	// 所以行自己带上"点下去做什么"，而不是各自 new 一个 user 结构体。
+	int          action    = 0;    // 0=切换页面 1=歌单页 2=新建歌单
+	int          page      = 0;    // action==0 时对应 kNavPages 的下标
 };
 
 // ---- 设计 token（来自 04-design-tokens.png）----
@@ -413,16 +423,13 @@ struct Shell;
 void switch_page(Shell& shell, Page page);
 
 // 导航 / 链接 / 卡片 回调携带的上下文（分配一次，随进程生命周期存活）。
-struct NavTarget  { Shell* shell; Page page; };
+// 导航行不再需要 NavTarget：点击目标直接写进 NavRow（见 on_side_row_event）。
 struct LinkTarget { Shell* shell; Page page; };
 struct CardTarget { Shell* shell; std::string title; };
 void rebuild_content(Shell& shell);
 void build_sidebar_into(vgui_widget* body, Shell& shell);
-void on_nav_click(vgui_widget* w, const vgui_event* e, void* user);
 void on_link_click(vgui_widget* w, const vgui_event* e, void* user);
 void on_card_click(vgui_widget* w, const vgui_event* e, void* user);
-void on_simple_nav_click(vgui_widget* w, const vgui_event* e, void* user);
-void on_new_playlist_click(vgui_widget* w, const vgui_event* e, void* user);
 
 void configure_fontconfig()
 {
@@ -559,6 +566,8 @@ NavRow add_nav_row(vgui_widget* parent, const char* text, vgui_texture* icon,
 	vgui_color text_color, vgui_color icon_color)
 {
 	NavRow r;
+	r.text_base = text_color;
+	r.icon_base = icon_color;
 	r.row = vgui_widget_add(parent, VGUI_PANEL, nullptr);
 	vgui_widget_set_layout(r.row, VGUI_LAYOUT_ROW);
 	vgui_widget_set_align_items(r.row, VGUI_ALIGN_CENTER);
@@ -648,6 +657,8 @@ struct Shell {
 	std::string search_query;
 	Page current_page = Page::Home;
 	NavRow nav_rows[kNavCount] = {};
+	// 侧边栏里非导航的附加行（我的歌单、新建歌单），只为让它们也能响应悬停。
+	std::vector<NavRow> extra_rows;
 
 	// 程序化字形纹理（创建一次，跨页面切换复用，不随控件销毁）。
 	vgui_texture* nav_icons[kNavCount] = {};
@@ -1153,15 +1164,6 @@ void on_volume_value(vgui_widget* widget, float value, void* user)
 }
 
 // ---- 页面切换 ----
-void on_nav_click(vgui_widget* widget, const vgui_event* event, void* user)
-{
-	(void)widget;
-	if (event->type != VGUI_EVENT_CLICK)
-		return;
-	NavTarget* t = static_cast<NavTarget*>(user);
-	switch_page(*t->shell, t->page);
-}
-
 void on_link_click(vgui_widget* widget, const vgui_event* event, void* user)
 {
 	(void)widget;
@@ -1180,36 +1182,102 @@ void on_card_click(vgui_widget* widget, const vgui_event* event, void* user)
 	show_notice(*t->shell, "专辑「" + t->title + "」（曲库 M3 接入后可查看）", 2500);
 }
 
-void on_simple_nav_click(vgui_widget* widget, const vgui_event* event, void* user)
+// 导航行三种态：选中（蓝底白字）、悬停（浅一档底色 + 提亮文字）、常态。
+// 之前只处理了选中态，鼠标移上去毫无反馈，看起来像"按钮没显示"。
+void style_nav_row(const NavRow& r, bool active, bool hovered)
 {
-	(void)widget;
-	if (event->type != VGUI_EVENT_CLICK)
-		return;
-	Shell* shell = static_cast<Shell*>(user);
-	switch_page(*shell, Page::Playlists);
-}
+	vgui_color bg   = kTransparent;
+	vgui_color text = r.text_base;
+	vgui_color icon = r.icon_base;
 
-void on_new_playlist_click(vgui_widget* widget, const vgui_event* event, void* user)
-{
-	(void)widget;
-	if (event->type != VGUI_EVENT_CLICK)
-		return;
-	show_notice(*static_cast<Shell*>(user), "新建歌单将在 M4 接入", 2500);
+	if (active)
+	{
+		bg   = kSelection;
+		text = pick(kWhite, kAccent);
+		icon = kWhite;
+	}
+	else if (hovered)
+	{
+		bg   = kHoverBg;
+		text = pick(kWhite, kText);
+		icon = pick(kWhite, kText);
+	}
+
+	vgui_widget_set_background(r.row, bg);
+	vgui_widget_set_text_color(r.label, text);
+	if (r.icon)
+		vgui_image_set_tint(r.icon, icon);
 }
 
 void set_active_nav(Shell& shell)
 {
 	for (int i = 0; i < kNavCount; ++i)
 	{
-		const NavRow& r = shell.nav_rows[i];
+		NavRow& r = shell.nav_rows[i];
 		if (!r.row)
 			continue;
-		const bool active = (shell.current_page == kNavPages[i]);
-		vgui_widget_set_background(r.row, active ? kSelection : kTransparent);
-		// 深色主题选中行是深蓝底配白字；浅色主题是浅蓝底，白字会看不见。
-		vgui_widget_set_text_color(r.label, active ? pick(kWhite, kAccent) : kText);
-		if (r.icon)
-			vgui_image_set_tint(r.icon, active ? kWhite : kMuted);
+		r.active = (shell.current_page == kNavPages[i]);
+		style_nav_row(r, r.active, false);
+	}
+}
+
+// vgui 的 PANEL 没有内置悬停底色，需要自己接 ENTER/LEAVE。
+// 找不到对应行时直接返回，避免动到别的控件。
+void apply_nav_hover(Shell& shell, vgui_widget* widget, bool hovered)
+{
+	for (int i = 0; i < kNavCount; ++i)
+	{
+		NavRow& r = shell.nav_rows[i];
+		if (r.row == widget)
+		{
+			style_nav_row(r, r.active, hovered);
+			return;
+		}
+	}
+	for (NavRow& r : shell.extra_rows)
+	{
+		if (r.row == widget)
+		{
+			style_nav_row(r, false, hovered);
+			return;
+		}
+	}
+}
+
+// 侧边栏每一行共用：ENTER/LEAVE 做悬停高亮，CLICK 按行自带的 action 分派。
+// （on_event 单槽，不能像别的库那样挂两个回调。）
+void on_side_row_event(vgui_widget* widget, const vgui_event* event, void* user)
+{
+	Shell* shell = static_cast<Shell*>(user);
+	std::fprintf(stderr, "[nav] type=%d widget=%p\n", (int)event->type, (void*)widget);
+	std::fflush(stderr);
+
+	if (event->type == VGUI_EVENT_ENTER || event->type == VGUI_EVENT_LEAVE)
+	{
+		apply_nav_hover(*shell, widget, event->type == VGUI_EVENT_ENTER);
+		return;
+	}
+	if (event->type != VGUI_EVENT_CLICK)
+		return;
+
+	for (int i = 0; i < kNavCount; ++i)
+	{
+		if (shell->nav_rows[i].row == widget)
+		{
+			switch_page(*shell, kNavPages[i]);
+			return;
+		}
+	}
+
+	for (const NavRow& r : shell->extra_rows)
+	{
+		if (r.row != widget)
+			continue;
+		if (r.action == 2)
+			show_notice(*shell, "新建歌单将在 M4 接入", 2500);
+		else
+			switch_page(*shell, Page::Playlists);
+		return;
 	}
 }
 
@@ -1868,8 +1936,9 @@ void build_sidebar_into(vgui_widget* body, Shell& shell)
 	for (int i = 0; i < kNavCount; ++i)
 	{
 		NavRow r = add_nav_row(side, kNavLabels[i], shell.nav_icons[i], kText, kMuted);
-		NavTarget* t = new NavTarget{ &shell, kNavPages[i] };
-		vgui_widget_on_event(r.row, on_nav_click, t);
+		r.action = 0;
+		r.page = i;
+		vgui_widget_on_event(r.row, on_side_row_event, &shell);
 		shell.nav_rows[i] = r;
 	}
 
@@ -1877,7 +1946,9 @@ void build_sidebar_into(vgui_widget* body, Shell& shell)
 	for (const char* name : kDemoPlaylists)
 	{
 		NavRow r = add_nav_row(side, name, shell.playlist_icon, kText, kMuted);
-		vgui_widget_on_event(r.row, on_simple_nav_click, &shell);
+		r.action = 1;
+		vgui_widget_on_event(r.row, on_side_row_event, &shell);
+		shell.extra_rows.push_back(r);
 	}
 
 	// 撑开剩余高度的占位面板也要去掉默认底色/边框，否则会出现一块深色方块。
@@ -1889,7 +1960,9 @@ void build_sidebar_into(vgui_widget* body, Shell& shell)
 	// “+ 新建歌单”：描边按钮，图标与文本同上方导航行左对齐（文本不再自带 "+"）。
 	NavRow new_pl = add_nav_row(side, "新建歌单", shell.new_icon, kAccent, kAccent);
 	vgui_widget_set_border(new_pl.row, kAccent, 1.0f);
-	vgui_widget_on_event(new_pl.row, on_new_playlist_click, &shell);
+	new_pl.action = 2;
+	vgui_widget_on_event(new_pl.row, on_side_row_event, &shell);
+	shell.extra_rows.push_back(new_pl);
 }
 
 // 纯图标按钮：PANEL 作点击目标 / 底色 / 圆角，VGUI_IMAGE 画程序化字形。
@@ -2129,7 +2202,9 @@ void reset_ui_refs(Shell& shell)
 		r.row = nullptr;
 		r.icon = nullptr;
 		r.label = nullptr;
+		r.active = false;
 	}
+	shell.extra_rows.clear();
 	shell.empty_card = nullptr;
 	shell.queue_panel = nullptr;
 	shell.queue_count = nullptr;
