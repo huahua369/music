@@ -2,6 +2,8 @@
 //
 #include "VguiHost.h"
 
+#include "AppIcon.h"
+
 #include "audio/AudioEngine.h"
 #include "playback/PlayQueue.h"
 
@@ -14,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <iterator>
 #include <string>
 #include <utility>
 #include <vector>
@@ -28,19 +31,60 @@ namespace music::ui {
 namespace {
 
 // 0xAARRGGBB —— 与 design-exports/04-design-tokens.png 对齐。
-constexpr vgui_color kBackground  = 0xFF0F1218;
-constexpr vgui_color kTopBar      = 0xFF12161E;
-constexpr vgui_color kSideBar     = 0xFF141924;
-constexpr vgui_color kPlayerBar   = 0xFF171C27;
-constexpr vgui_color kCard        = 0xFF151A24;
-constexpr vgui_color kText        = 0xFFE8EBF2;
-constexpr vgui_color kMuted       = 0xFF98A2B6;
-constexpr vgui_color kAccent      = 0xFF4C8DFF;
-constexpr vgui_color kSelection   = 0xFF243B66;
-constexpr vgui_color kBorder      = 0xFF232936;
+// 这些颜色是**可变**全局：切主题时由 apply_palette() 重写。控件颜色在创建时
+// 就烘进去了，无法逐控件刷新，所以切换主题后必须重建整棵 UI（见 rebuild_ui）。
+bool g_dark_theme = true;
+vgui_color kBackground  = 0xFF0F1218;
+vgui_color kTopBar      = 0xFF12161E;
+vgui_color kSideBar     = 0xFF141924;
+vgui_color kPlayerBar   = 0xFF171C27;
+vgui_color kCard        = 0xFF151A24;
+vgui_color kText        = 0xFFE8EBF2;
+vgui_color kMuted       = 0xFF98A2B6;
+vgui_color kAccent      = 0xFF4C8DFF;
+vgui_color kSelection   = 0xFF243B66;
+vgui_color kBorder      = 0xFF232936;
 constexpr vgui_color kTransparent = 0x00000000;  // PANEL：不绘制背景
 constexpr vgui_color kInvisible   = 0x00FFFFFF;  // BUTTON：非 0 才覆盖主题底色，alpha=0 实现真透明
 constexpr vgui_color kWhite       = 0xFFFFFFFF;
+
+// 深/浅两套取值；Light 来自 04-design-tokens.png 的 Light mode。
+void apply_palette(bool dark)
+{
+	g_dark_theme = dark;
+	if (dark)
+	{
+		kBackground = 0xFF0F1218;
+		kTopBar     = 0xFF12161E;
+		kSideBar    = 0xFF141924;
+		kPlayerBar  = 0xFF171C27;
+		kCard       = 0xFF151A24;
+		kText       = 0xFFE8EBF2;
+		kMuted      = 0xFF98A2B6;
+		kAccent     = 0xFF4C8DFF;
+		kSelection  = 0xFF243B66;
+		kBorder     = 0xFF232936;
+	}
+	else
+	{
+		kBackground = 0xFFF5F7FB;
+		kTopBar     = 0xFFFFFFFF;
+		kSideBar    = 0xFFEDF1F8;
+		kPlayerBar  = 0xFFFFFFFF;
+		kCard       = 0xFFFFFFFF;
+		kText       = 0xFF1A2233;
+		kMuted      = 0xFF667085;
+		kAccent     = 0xFF2F6FED;
+		kSelection  = 0xFFDCE7FF;
+		kBorder     = 0xFFD8DEE9;
+	}
+}
+
+// 按当前主题二选一，省得每个色值都写一遍 if。
+vgui_color pick(vgui_color dark, vgui_color light)
+{
+	return g_dark_theme ? dark : light;
+}
 
 // 侧边栏一行的三部分。vgui 的 VGUI_BUTTON icon API 只支持 GPU 原生纹理，
 // 程序化生成的 CPU 纹理不会绘制，但仍会预留 icon+gap 宽度，导致文字被推到
@@ -61,8 +105,9 @@ constexpr float kContentPad = 28.0f;
 constexpr float kRadiusCard  = 12.0f;
 constexpr float kRadiusCover = 8.0f;
 
-// ---- 程序图标（程序化生成，无需外部素材）----
-// 蓝底圆角渐变 + 顶部高光 + 白色双八分音符，呼应强调色 #4C8DFF。
+// ---- 程序图标 ----
+// 绘制逻辑在 AppIcon.h，与 tools/make_icon.cpp 共用，保证窗口图标
+// 与 exe 资源图标是同一张图。
 static SDL_Surface* make_app_icon(int size)
 {
 	SDL_Surface* surf = SDL_CreateSurface(size, size, SDL_PIXELFORMAT_RGBA32);
@@ -74,101 +119,14 @@ static SDL_Surface* make_app_icon(int size)
 		return nullptr;
 	}
 
-	const float S = static_cast<float>(size);
-	const float aa = 1.5f / S; // 边缘羽化（约 1.5 像素，SDF 处于 [0,1] 归一化空间）
-
-	// 渐变：顶部略亮的强调蓝 → 底部略深的强调蓝；音符为纯白。
-	const float topR = 0x60 / 255.f, topG = 0x9d / 255.f, topB = 0xff / 255.f;
-	const float botR = 0x2e / 255.f, botG = 0x6f / 255.f, botB = 0xe6 / 255.f;
-
-	const float tilt = -0.38f;
-	const float cr = std::cos(tilt), sr = std::sin(tilt);
-
-	// 旋转椭球（音符头）有符号距离。
-	auto ellip = [&](float x, float y, float cx, float cy, float rx, float ry) -> float {
-		const float qx = x - cx, qy = y - cy;
-		const float rxr = qx * cr + qy * sr;
-		const float ryr = -qx * sr + qy * cr;
-		const float sx = rxr / rx, sy = ryr / ry;
-		return (std::sqrt(sx * sx + sy * sy) - 1.0f) * std::min(rx, ry);
-	};
-	// 线段（茎）有符号距离。
-	auto seg = [&](float x, float y, float ax, float ay, float bx, float by, float th) -> float {
-		const float pax = x - ax, pay = y - ay;
-		const float bax = bx - ax, bay = by - ay;
-		const float h = std::clamp((pax * bax + pay * bay) / (bax * bax + bay * bay + 1e-6f), 0.0f, 1.0f);
-		const float dx = pax - bax * h, dy = pay - bay * h;
-		return std::sqrt(dx * dx + dy * dy) - th;
-	};
-	// 圆角矩形（可旋转）有符号距离。
-	auto rbox = [&](float x, float y, float cx, float cy, float hx, float hy, float r, float ang) -> float {
-		const float qx = x - cx, qy = y - cy;
-		const float ca = std::cos(ang), sa = std::sin(ang);
-		const float rx = qx * ca + qy * sa, ry = -qx * sa + qy * ca;
-		const float dx = std::fabs(rx) - hx + r;
-		const float dy = std::fabs(ry) - hy + r;
-		const float od = std::sqrt(std::max(dx, 0.0f) * std::max(dx, 0.0f) + std::max(dy, 0.0f) * std::max(dy, 0.0f));
-		return std::min(std::max(dx, dy), 0.0f) + od - r;
-	};
-
-	// 音符几何（[0,1] 空间，y 向下）。
-	const float h1x = 0.395f, h1y = 0.665f;   // 左音符头
-	const float h2x = 0.625f, h2y = 0.575f;   // 右音符头（略高）
-	const float hr_x = 0.082f, hr_y = 0.062f;
-	const float s1x = h1x + 0.045f, s1top = 0.300f; // 左茎
-	const float s2x = h2x + 0.045f, s2top = 0.232f; // 右茎
-	const float stemW = 0.020f;
-	const float bx = (s1x + s2x) * 0.5f, by = (s1top + s2top) * 0.5f;
-	const float beamLen = std::sqrt((s2x - s1x) * (s2x - s1x) + (s2top - s1top) * (s2top - s1top));
-	const float beamAng = std::atan2(s2top - s1top, s2x - s1x);
-	const float beamH = 0.034f;
-
-	uint8_t* pixels = static_cast<uint8_t*>(surf->pixels);
-	const int pitch = surf->pitch;
-	for (int py = 0; py < size; ++py)
+	// 直接逐行渲染到 surface（surface 有 pitch，不能整块拷贝）。
+	std::vector<std::uint8_t> rgba = render_app_icon(size);
+	std::uint8_t* pixels = static_cast<std::uint8_t*>(surf->pixels);
+	for (int y = 0; y < size; ++y)
 	{
-		for (int px = 0; px < size; ++px)
-		{
-			const float x = (px + 0.5f) / S;
-			const float y = (py + 0.5f) / S;
-
-			// 圆角方形底板：铺满画布，圆角处透明。
-			const float tileD = rbox(x, y, 0.5f, 0.5f, 0.5f, 0.5f, 0.22f, 0.0f);
-			const float alpha = std::clamp((aa - tileD) / (2.0f * aa), 0.0f, 1.0f);
-			uint8_t* p = pixels + static_cast<ptrdiff_t>(py) * pitch + px * 4;
-			if (alpha <= 0.0f)
-			{
-				std::memset(p, 0, 4);
-				continue;
-			}
-
-			// 背景渐变 + 左上方高光。
-			const float t = y;
-			float r = topR + (botR - topR) * t;
-			float g = topG + (botG - topG) * t;
-			float b = topB + (botB - topB) * t;
-			const float hl = std::max(0.0f, 1.0f - std::sqrt((x - 0.36f) * (x - 0.36f) + (y - 0.28f) * (y - 0.28f)) / 0.55f);
-			r += (1.0f - r) * hl * 0.22f;
-			g += (1.0f - g) * hl * 0.22f;
-			b += (1.0f - b) * hl * 0.22f;
-
-			// 音符（各部件取并集）。
-			float d = ellip(x, y, h1x, h1y, hr_x, hr_y);
-			d = std::min(d, ellip(x, y, h2x, h2y, hr_x, hr_y));
-			d = std::min(d, seg(x, y, s1x, h1y, s1x, s1top, stemW));
-			d = std::min(d, seg(x, y, s2x, h2y, s2x, s2top, stemW));
-			d = std::min(d, rbox(x, y, bx, by, beamLen * 0.5f, beamH, 0.0f, beamAng));
-			const float note = std::clamp((aa - d) / (2.0f * aa), 0.0f, 1.0f);
-
-			r += (1.0f - r) * note;
-			g += (1.0f - g) * note;
-			b += (1.0f - b) * note;
-
-			p[0] = static_cast<uint8_t>(std::clamp(r, 0.0f, 1.0f) * 255.0f);
-			p[1] = static_cast<uint8_t>(std::clamp(g, 0.0f, 1.0f) * 255.0f);
-			p[2] = static_cast<uint8_t>(std::clamp(b, 0.0f, 1.0f) * 255.0f);
-			p[3] = static_cast<uint8_t>(alpha * 255.0f);
-		}
+		std::memcpy(pixels + static_cast<std::ptrdiff_t>(y) * surf->pitch,
+			rgba.data() + static_cast<std::size_t>(y) * size * 4,
+			static_cast<std::size_t>(size) * 4);
 	}
 	SDL_UnlockSurface(surf);
 	return surf;
@@ -490,40 +448,41 @@ void apply_theme(vgui_context* ui)
 	theme.text = kText;
 	theme.panel_bg = kBackground;
 	theme.panel_border = kBorder;
-	theme.button_bg = 0xFF1B2130;
-	theme.button_hover = 0xFF242C3E;
-	theme.button_active = 0xFF2C3548;
-	theme.button_border = 0xFF2B3345;
+	theme.button_bg = pick(0xFF1B2130, 0xFFE8EDF6);
+	theme.button_hover = pick(0xFF242C3E, 0xFFDDE4F0);
+	theme.button_active = pick(0xFF2C3548, 0xFFD2DBEB);
+	theme.button_border = kBorder;
 	theme.accent = kAccent;
-	theme.accent_hover = 0xFF6BA1FF;
-	theme.track = 0xFF2A3242;
-	theme.edit_bg = 0xFF10141C;
-	theme.edit_selection = 0x804C8DFF;
-	theme.scrollbar = 0xFF3A4357;
-	theme.scrollbar_hover = 0xFF4B566D;
-	theme.disabled = 0xFF8A93A6;
+	theme.accent_hover = pick(0xFF6BA1FF, 0xFF4A86F5);
+	theme.track = pick(0xFF2A3242, 0xFFD8DFEC);
+	theme.edit_bg = pick(0xFF10141C, 0xFFFFFFFF);
+	theme.edit_selection = pick(0x804C8DFF, 0x802F6FED);
+	theme.scrollbar = pick(0xFF3A4357, 0xFFC3CBDA);
+	theme.scrollbar_hover = pick(0xFF4B566D, 0xFFAEB8C9);
+	theme.disabled = pick(0xFF8A93A6, 0xFF9AA4B8);
 	theme.checkmark = kWhite;
 	theme.switch_thumb = kWhite;
-	theme.list_bg = 0xFF111621;
+	theme.list_bg = pick(0xFF111621, 0xFFFFFFFF);
 	theme.list_border = kBorder;
 	theme.row_text = kText;
-	theme.row_hover = 0xFF1E2532;
+	theme.row_hover = pick(0xFF1E2532, 0xFFEAF0FA);
 	theme.row_selected = kSelection;
-	theme.row_selected_text = kWhite;
-	theme.tree_guide = 0xFF2B3345;
-	theme.menu_bg = 0xFF171C26;
-	theme.menu_border = 0xFF2B3345;
-	theme.menu_hover = 0xFF242C3E;
-	theme.menu_disabled_text = 0xFF6C7689;
-	theme.tooltip_bg = 0xFF171C26;
-	theme.tooltip_border = 0xFF2B3345;
+	// 浅色主题的选中行是浅蓝底，白字会看不见，改用正文色。
+	theme.row_selected_text = pick(kWhite, kText);
+	theme.tree_guide = kBorder;
+	theme.menu_bg = pick(0xFF171C26, 0xFFFFFFFF);
+	theme.menu_border = kBorder;
+	theme.menu_hover = pick(0xFF242C3E, 0xFFEAF0FA);
+	theme.menu_disabled_text = pick(0xFF6C7689, 0xFF9AA4B8);
+	theme.tooltip_bg = pick(0xFF171C26, 0xFFFFFFFF);
+	theme.tooltip_border = kBorder;
 	theme.tooltip_text = kText;
-	theme.modal_backdrop = 0xB0000000;
-	theme.modal_bg = 0xFF171C26;
-	theme.modal_border = 0xFF2B3345;
+	theme.modal_backdrop = pick(0xB0000000, 0x66000000);
+	theme.modal_bg = pick(0xFF171C26, 0xFFFFFFFF);
+	theme.modal_border = kBorder;
 	theme.modal_danger = 0xFFE35656;
-	theme.toast_bg = 0xFF171C26;
-	theme.toast_border = 0xFF2B3345;
+	theme.toast_bg = pick(0xFF171C26, 0xFFFFFFFF);
+	theme.toast_border = kBorder;
 	theme.toast_text = kText;
 	theme.toast_info = kAccent;
 	theme.toast_success = 0xFF4CC38A;
@@ -653,8 +612,21 @@ std::string greeting_now()
 	return "晚上好";
 }
 
+// 右键菜单作用的曲目。队列行有真实路径，demo 行没有；菜单项据此启用/禁用。
+struct MenuTarget
+{
+	std::string title;
+	std::string detail;                    // 艺术家 · 专辑
+	std::string path;                      // UTF-8；空表示示例数据
+	std::size_t queue_index = static_cast<std::size_t>(-1);
+};
+
 struct Shell {
 	music::audio::AudioEngine* audio = nullptr;
+	vgui_context* ui = nullptr;          // 供主题切换重建整棵 UI 用
+	bool dark = true;
+	bool pending_ui_rebuild = false;     // 延迟到下一帧重建，避免在事件回调里销毁控件
+
 	// 播放栏按钮：*_button 是 PANEL 点击区，*_icon 是其中的 VGUI_IMAGE。
 	vgui_widget* play_button = nullptr;
 	vgui_widget* play_icon = nullptr;
@@ -663,7 +635,8 @@ struct Shell {
 	vgui_widget* now_playing = nullptr;
 	vgui_widget* status = nullptr;
 	vgui_widget* seek = nullptr;
-	vgui_widget* time = nullptr;
+	vgui_widget* time_cur = nullptr;     // 进度条左侧：当前时间
+	vgui_widget* time_total = nullptr;   // 进度条右侧：总时长
 	vgui_widget* volume = nullptr;
 	vgui_widget* prev_button = nullptr;
 	vgui_widget* next_button = nullptr;
@@ -694,6 +667,11 @@ struct Shell {
 	vgui_widget* queue_count = nullptr;
 	vgui_widget* song_list = nullptr;
 
+	// 右键菜单不挂在 root 下，清空 root 时不会被一起销毁，
+	// 必须自己持有并显式销毁，否则切主题后旧菜单仍在（旧配色）。
+	vgui_widget* track_menu = nullptr;
+	MenuTarget menu_target;
+
 	music::playback::PlayQueue queue;
 	std::vector<std::string> pending_paths;
 
@@ -708,10 +686,13 @@ struct Shell {
 
 	bool shuffle_on = false;
 	bool repeat_on = false;
+	bool muted = false;
+	float volume_before_mute = 0.8f;
 
 	std::string shown_title;
 	std::string shown_status;
-	std::string shown_time;
+	std::string shown_time_cur;
+	std::string shown_time_total;
 	int shown_play_icon = -1;  // 0=播放三角, 1=暂停双竖条；避免逐帧重设纹理
 	std::string shown_queue_count;
 	std::string notice;
@@ -756,7 +737,7 @@ std::string format_time(double ms)
 		std::snprintf(buffer, sizeof(buffer), "%lld:%02lld:%02lld",
 			hours, minutes, seconds);
 	else
-		std::snprintf(buffer, sizeof(buffer), "%02lld:%02lld", minutes, seconds);
+		std::snprintf(buffer, sizeof(buffer), "%lld:%02lld", minutes, seconds);
 	return buffer;
 }
 
@@ -933,8 +914,8 @@ void refresh_player(Shell& shell)
 	double shown_position = snap.position_ms;
 	if (slider_active && snap.duration_ms > 0.0)
 		shown_position = vgui_widget_get_value(shell.seek);
-	set_text(shell.time, shell.shown_time,
-		format_time(shown_position) + " / " + format_time(snap.duration_ms));
+	set_text(shell.time_cur, shell.shown_time_cur, format_time(shown_position));
+	set_text(shell.time_total, shell.shown_time_total, format_time(snap.duration_ms));
 
 	if (snap.state == music::audio::PlayerState::Ended &&
 		shell.last_state != music::audio::PlayerState::Ended)
@@ -985,29 +966,97 @@ void on_open_click(vgui_widget* widget, const vgui_event* event, void* user)
 	pick_audio_file(*static_cast<Shell*>(user));
 }
 
+// ---- 播放控制（中央按钮与键盘快捷键共用同一套逻辑）----
+void toggle_playback(Shell& shell)
+{
+	if (!shell.audio)
+		return;
+	const music::audio::PlayerState state = shell.audio->snapshot().state;
+	if (state == music::audio::PlayerState::Stopped ||
+		state == music::audio::PlayerState::Error)
+	{
+		// 没有在播：从队列当前位置起播；队列为空则让用户选文件。
+		if (!shell.queue.empty())
+		{
+			std::size_t index = shell.queue.current_index();
+			if (index == music::playback::PlayQueue::npos)
+				index = 0;
+			play_queue_index(shell, index);
+			return;
+		}
+		pick_audio_file(shell);
+		return;
+	}
+	shell.audio->toggle_pause();
+}
+
+// 相对 seek：±N 毫秒，夹在 [0, duration] 内，并同步进度条。
+void seek_relative(Shell& shell, double delta_ms)
+{
+	if (!shell.audio)
+		return;
+	const music::audio::Snapshot snap = shell.audio->snapshot();
+	if (snap.duration_ms <= 0.0)
+		return;
+	const double target = std::clamp(snap.position_ms + delta_ms, 0.0, snap.duration_ms);
+	shell.audio->seek(target);
+	if (shell.seek)
+		vgui_widget_set_value(shell.seek, static_cast<float>(target));
+	const int seconds = static_cast<int>(std::lround(std::fabs(delta_ms) / 1000.0));
+	show_notice(shell, (delta_ms < 0.0 ? "后退 " : "前进 ") +
+		std::to_string(seconds) + " 秒", 900);
+}
+
+// 音量步进：±step（0..1），同步音量滑块并解除静音标记。
+void nudge_volume(Shell& shell, float step)
+{
+	if (!shell.audio)
+		return;
+	const float target = std::clamp(shell.audio->snapshot().volume + step, 0.0f, 1.0f);
+	shell.audio->set_volume(target);
+	shell.muted = false;
+	shell.volume_before_mute = target;
+	if (shell.volume)
+		vgui_widget_set_value(shell.volume, target * 100.0f);
+	show_notice(shell, "音量 " + std::to_string(
+		static_cast<int>(std::lround(target * 100.0f))) + "%", 900);
+}
+
+void toggle_mute(Shell& shell)
+{
+	if (!shell.audio)
+		return;
+	if (!shell.muted)
+	{
+		// set_value 会同步触发 on_volume_value（那里会清掉 muted 标记），
+		// 所以先记住旧音量，等滑块同步动作做完再落定静音状态。
+		const float saved = shell.audio->snapshot().volume;
+		shell.audio->set_volume(0.0f);
+		if (shell.volume)
+			vgui_widget_set_value(shell.volume, 0.0f);
+		shell.muted = true;
+		shell.volume_before_mute = saved;
+		show_notice(shell, "已静音（M 恢复）", 1200);
+	}
+	else
+	{
+		const float back = shell.volume_before_mute > 0.001f ? shell.volume_before_mute : 0.8f;
+		shell.muted = false;
+		shell.audio->set_volume(back);
+		if (shell.volume)
+			vgui_widget_set_value(shell.volume, back * 100.0f);
+		shell.volume_before_mute = back;
+		show_notice(shell, "取消静音", 1200);
+	}
+}
+
 void on_play_click(vgui_widget* widget, const vgui_event* event, void* user)
 {
 	(void)widget;
 	auto* shell = static_cast<Shell*>(user);
-	if (!shell || !shell->audio || event->type != VGUI_EVENT_CLICK)
+	if (!shell || event->type != VGUI_EVENT_CLICK)
 		return;
-
-	const music::audio::PlayerState state = shell->audio->snapshot().state;
-	if (state == music::audio::PlayerState::Stopped ||
-		state == music::audio::PlayerState::Error)
-	{
-		if (!shell->queue.empty())
-		{
-			std::size_t index = shell->queue.current_index();
-			if (index == music::playback::PlayQueue::npos)
-				index = 0;
-			play_queue_index(*shell, index);
-			return;
-		}
-		pick_audio_file(*shell);
-		return;
-	}
-	shell->audio->toggle_pause();
+	toggle_playback(*shell);
 }
 
 void on_prev_click(vgui_widget* widget, const vgui_event* event, void* user)
@@ -1084,8 +1133,9 @@ void on_seek_event(vgui_widget* widget, const vgui_event* event, void* user)
 			shell->pending_seek_at = SDL_GetTicks() + 120;
 		}
 		const music::audio::Snapshot snap = shell->audio->snapshot();
-		set_text(shell->time, shell->shown_time,
-			format_time(value) + " / " + format_time(snap.duration_ms));
+		set_text(shell->time_cur, shell->shown_time_cur, format_time(value));
+		set_text(shell->time_total, shell->shown_time_total,
+			format_time(snap.duration_ms));
 	}
 }
 
@@ -1094,7 +1144,12 @@ void on_volume_value(vgui_widget* widget, float value, void* user)
 	(void)widget;
 	auto* shell = static_cast<Shell*>(user);
 	if (shell && shell->audio)
+	{
 		shell->audio->set_volume(value / 100.0f);
+		// 手动拖过音量后静音标记失效，否则再按 M 会跳回拖动前的旧值。
+		shell->muted = false;
+		shell->volume_before_mute = value / 100.0f;
+	}
 }
 
 // ---- 页面切换 ----
@@ -1151,7 +1206,8 @@ void set_active_nav(Shell& shell)
 			continue;
 		const bool active = (shell.current_page == kNavPages[i]);
 		vgui_widget_set_background(r.row, active ? kSelection : kTransparent);
-		vgui_widget_set_text_color(r.label, active ? kWhite : kText);
+		// 深色主题选中行是深蓝底配白字；浅色主题是浅蓝底，白字会看不见。
+		vgui_widget_set_text_color(r.label, active ? pick(kWhite, kAccent) : kText);
 		if (r.icon)
 			vgui_image_set_tint(r.icon, active ? kWhite : kMuted);
 	}
@@ -1215,6 +1271,213 @@ void on_simple_activate(vgui_widget* widget, vgui_item_id item, void* user)
 	show_notice(*shell, std::string(text ? text : "") + "（M3/M4 接入）", 2000);
 }
 
+// ---- 曲目右键菜单 ----
+// 菜单是 context 级控件（不挂在 root 下），因此每次打开都重建一份，
+// 既避免配色过期，也不用担心重建 UI 时留下悬空菜单。
+enum TrackMenuCmd
+{
+	kMenuPlay = 1,
+	kMenuPlayNext,
+	kMenuAddQueue,
+	kMenuRemoveQueue,
+	kMenuCopyPath,
+	kMenuInfo,
+};
+
+void on_track_menu_activate(vgui_widget* menu, vgui_item_id item, void* user)
+{
+	auto* shell = static_cast<Shell*>(user);
+	if (!shell)
+		return;
+	const auto cmd = static_cast<TrackMenuCmd>(
+		reinterpret_cast<std::intptr_t>(vgui_menu_get_item_user(menu, item)));
+	const MenuTarget t = shell->menu_target;
+
+	switch (cmd)
+	{
+	case kMenuPlay:
+		if (t.queue_index != music::playback::PlayQueue::npos)
+			play_queue_index(*shell, t.queue_index);
+		break;
+
+	case kMenuPlayNext:
+		if (!t.path.empty())
+		{
+			const std::size_t cur = shell->queue.current_index();
+			const std::size_t at = (cur == music::playback::PlayQueue::npos)
+				? 0 : cur + 1;
+			shell->queue.insert(at, t.path);
+			show_notice(*shell, "已设为下一首：" + t.title, 2000);
+		}
+		break;
+
+	case kMenuAddQueue:
+		if (!t.path.empty())
+		{
+			shell->queue.add(t.path);
+			show_notice(*shell, "已加入队列：" + t.title, 2000);
+		}
+		break;
+
+	case kMenuRemoveQueue:
+		if (t.queue_index != music::playback::PlayQueue::npos)
+		{
+			const bool was_current = t.queue_index == shell->queue.current_index();
+			shell->queue.remove(t.queue_index);
+			if (shell->queue.empty())
+			{
+				if (shell->audio)
+					shell->audio->stop();
+			}
+			else if (was_current)
+			{
+				// 移除正在播放的那首：顺位播放下一个，避免「在放但不在队列」。
+				play_queue_index(*shell,
+					std::min(t.queue_index, shell->queue.size() - 1));
+			}
+			show_notice(*shell, "已从队列移除：" + t.title, 2000);
+		}
+		break;
+
+	case kMenuCopyPath:
+		if (!t.path.empty() && SDL_SetClipboardText(t.path.c_str()))
+			show_notice(*shell, "已复制文件路径", 2000);
+		break;
+
+	case kMenuInfo:
+	{
+		std::string info = t.title;
+		if (!t.detail.empty())
+			info += " · " + t.detail;
+		if (!t.path.empty())
+			info += " · " + t.path;
+		else
+			info += " · 示例数据（M3 接入后可用）";
+		show_notice(*shell, info, 5000);
+		break;
+	}
+	}
+}
+
+void open_track_menu(Shell& shell, vgui_widget* anchor, float local_x, float local_y,
+	MenuTarget target)
+{
+	if (!shell.ui || !anchor)
+		return;
+	shell.menu_target = std::move(target);
+	if (shell.track_menu)
+	{
+		vgui_menu_close(shell.track_menu);
+		vgui_widget_destroy(shell.track_menu);
+		shell.track_menu = nullptr;
+	}
+
+	vgui_widget* menu = vgui_widget_create(shell.ui, VGUI_MENU, nullptr);
+	if (!menu)
+		return;
+	shell.track_menu = menu;
+
+	const bool has_file = !shell.menu_target.path.empty();
+	auto add = [&](const char* text, TrackMenuCmd cmd, bool enabled)
+	{
+		const vgui_item_id id = vgui_menu_add_item(menu, text);
+		vgui_menu_set_item_user(menu, id,
+			reinterpret_cast<void*>(static_cast<std::intptr_t>(cmd)));
+		if (!enabled)
+			vgui_menu_set_item_enabled(menu, id, 0);
+		return id;
+	};
+
+	add("播放", kMenuPlay, has_file);
+	add("下一首播放", kMenuPlayNext, has_file);
+	add("添加到队列", kMenuAddQueue, has_file);
+	vgui_menu_add_separator(menu);
+	if (shell.menu_target.queue_index != music::playback::PlayQueue::npos)
+		add("从队列移除", kMenuRemoveQueue, true);
+	add("复制文件路径", kMenuCopyPath, has_file);
+	vgui_menu_add_separator(menu);
+	add("歌曲信息", kMenuInfo, true);
+
+	vgui_menu_on_activate(menu, on_track_menu_activate, &shell);
+	// open_for 会把菜单夹在窗口内，避免贴边时被裁掉。
+	vgui_menu_open_for(menu, anchor, local_x, local_y);
+}
+
+// 队列列表行：item 的 user 存的是 index+1，据此拿到真实文件路径。
+void on_queue_context(vgui_widget* widget, const vgui_event* event, void* user)
+{
+	if (!event || event->type != VGUI_EVENT_MOUSE_DOWN || event->button != 3 || !event->item)
+		return;
+	auto* shell = static_cast<Shell*>(user);
+	const auto raw = reinterpret_cast<std::uintptr_t>(
+		vgui_list_get_item_user(widget, event->item));
+	if (raw == 0 || raw > shell->queue.size())
+		return;
+
+	MenuTarget t;
+	t.queue_index = raw - 1;
+	const music::playback::Track& track = shell->queue.at(t.queue_index);
+	t.title = track.title;
+	t.path = track.path;
+	t.detail = track.path;
+	open_track_menu(*shell, widget, event->x, event->y, std::move(t));
+}
+
+// 歌曲页（示例数据）行：没有文件路径，只有标题与「艺术家 · 专辑 · 时长」。
+void on_demo_context(vgui_widget* widget, const vgui_event* event, void* user)
+{
+	if (!event || event->type != VGUI_EVENT_MOUSE_DOWN || event->button != 3 || !event->item)
+		return;
+	auto* shell = static_cast<Shell*>(user);
+	const char* text = vgui_list_get_item_text(widget, event->item);
+	const char* detail = vgui_list_get_item_detail(widget, event->item);
+	MenuTarget t;
+	t.title = text ? text : "";
+	t.detail = detail ? detail : "";
+	open_track_menu(*shell, widget, event->x, event->y, std::move(t));
+}
+
+// Ctrl+L：跳到队列页并定位当前播放行。
+void locate_current(Shell& shell)
+{
+	const std::size_t current = shell.queue.current_index();
+	if (current == music::playback::PlayQueue::npos)
+	{
+		show_notice(shell, "当前没有正在播放的歌曲", 2000);
+		return;
+	}
+	if (shell.current_page != Page::Queue)
+		switch_page(shell, Page::Queue);
+	if (!shell.song_list)
+		return;
+	const vgui_item_id item =
+		vgui_list_get_item_at(shell.song_list, static_cast<int>(current));
+	if (!item)
+		return;
+	vgui_list_select(shell.song_list, item, 1);
+	vgui_list_scroll_to_item(shell.song_list, item, VGUI_SCROLL_ALIGN_CENTER);
+	vgui_set_focus(shell.ui, shell.song_list);
+}
+
+// Esc：优先清空搜索，否则取消列表选择。
+void clear_search_or_selection(Shell& shell)
+{
+	if (!shell.search_query.empty())
+	{
+		shell.search_query.clear();
+		if (shell.search_edit)
+		{
+			vgui_widget_set_text(shell.search_edit, "");
+			vgui_set_focus(shell.ui, nullptr);
+		}
+		if (shell.current_page == Page::Songs)
+			rebuild_content(shell);
+		return;
+	}
+	if (shell.song_list)
+		vgui_list_clear_selection(shell.song_list);
+}
+
 // ---- 组件 ----
 vgui_widget* make_album_card(vgui_widget* parent, Shell& shell, const DemoAlbum& album, float size)
 {
@@ -1246,7 +1509,10 @@ void add_table_row(vgui_widget* parent, const char* cols[4], bool header)
 	vgui_widget_set_align_items(row, VGUI_ALIGN_CENTER);
 	vgui_widget_set_size(row, 0.0f, header ? 36.0f : 44.0f);
 	vgui_widget_set_padding(row, 12.0f, 8.0f, 12.0f, 8.0f);
-	vgui_widget_set_border(row, kBorder, 1.0f);
+	// vgui 只有整圈边框，没有单边边框；用 1px 分隔线（add_hairline）
+	// 才能做出设计稿里「只有横线、没有网格」的表格。
+	vgui_widget_set_background(row, kTransparent);
+	vgui_widget_set_border(row, kTransparent, 0.0f);
 
 	auto col = [&](const char* text, float grow, float fixed, vgui_color color, float align)
 	{
@@ -1263,6 +1529,16 @@ void add_table_row(vgui_widget* parent, const char* cols[4], bool header)
 	col(cols[3], 0.0f, 72.0f, kMuted, 1.0f);
 }
 
+// 表格行之间的 1px 分隔线（横向拉伸）。
+void add_hairline(vgui_widget* parent)
+{
+	vgui_widget* line = vgui_widget_add(parent, VGUI_PANEL, nullptr);
+	vgui_widget_set_size(line, 0.0f, 1.0f);
+	vgui_widget_set_background(line, kBorder);
+	vgui_widget_set_border(line, kTransparent, 0.0f);
+	vgui_widget_set_input_enabled(line, 0);
+}
+
 vgui_widget* add_section_card(vgui_widget* parent, const char* title)
 {
 	vgui_widget* card = vgui_widget_add(parent, VGUI_PANEL, nullptr);
@@ -1277,17 +1553,24 @@ vgui_widget* add_section_card(vgui_widget* parent, const char* title)
 	return card;
 }
 
-void add_switch_row(vgui_widget* card, const char* label, bool default_on)
+void add_switch_row(vgui_widget* card, const char* label, bool on,
+	vgui_value_fn fn = nullptr, void* user = nullptr, bool divider = true)
 {
+	// 卡片内的行同样用 1px 分隔线，而不是 PANEL 默认的整圈边框。
+	if (divider)
+		add_hairline(card);
 	vgui_widget* row = vgui_widget_add(card, VGUI_PANEL, nullptr);
 	vgui_widget_set_layout(row, VGUI_LAYOUT_ROW);
 	vgui_widget_set_align_items(row, VGUI_ALIGN_CENTER);
 	vgui_widget_set_justify(row, VGUI_JUSTIFY_SPACE_BETWEEN);
 	vgui_widget_set_size(row, 0.0f, 44.0f);
+	make_flat(row);
 	add_label(row, label, 14.0f, kText);
 	vgui_widget* sw = vgui_widget_add(row, VGUI_SWITCH, nullptr);
 	vgui_widget_set_size(sw, 44.0f, 24.0f);
-	vgui_widget_set_value(sw, default_on ? 1.0f : 0.0f);
+	vgui_widget_set_value(sw, on ? 1.0f : 0.0f);
+	if (fn)
+		vgui_widget_on_value(sw, fn, user);
 }
 
 // ---- 页面构建 ----
@@ -1336,10 +1619,14 @@ void build_home(Shell& shell)
 	vgui_widget_set_padding(table, 4.0f, 8.0f, 4.0f, 8.0f);
 	const char* header[4] = { "标题", "艺术家", "专辑", "时长" };
 	add_table_row(table, header, true);
-	for (const DemoTrack& t : kDemoTracks)
+	add_hairline(table);
+	for (std::size_t i = 0; i < std::size(kDemoTracks); ++i)
 	{
+		const DemoTrack& t = kDemoTracks[i];
 		const char* row[4] = { t.title, t.artist, t.album, t.duration };
 		add_table_row(table, row, false);
+		if (i + 1 < std::size(kDemoTracks))
+			add_hairline(table);
 	}
 }
 
@@ -1350,6 +1637,9 @@ void build_songs(Shell& shell)
 	add_label(c, "示例数据：真实曲库、元数据与搜索将在 M3 接入", 13.0f, kMuted);
 
 	vgui_widget* list = vgui_widget_add(c, VGUI_LIST, nullptr);
+	// 列表默认宽度来自 style.list.req_width(220)，只设 grow 不会横向拉伸。
+	// 显式清零宽高需求，才能让父级 COLUMN + ALIGN_STRETCH 把它撑满内容区。
+	vgui_widget_set_size(list, 0.0f, 0.0f);
 	vgui_widget_set_grow(list, 1.0f);
 	vgui_list_set_selection_mode(list, VGUI_SELECTION_SINGLE);
 	vgui_list_set_empty_text(list, "还没有歌曲");
@@ -1367,8 +1657,8 @@ void build_songs(Shell& shell)
 			detail.c_str());
 	}
 	vgui_list_on_activate(list, on_demo_activate, &shell);
+	vgui_widget_on_event(list, on_demo_context, &shell);
 }
-
 void build_albums(Shell& shell)
 {
 	vgui_widget* c = shell.content;
@@ -1454,26 +1744,49 @@ void build_queue(Shell& shell)
 	shell.queue_count = add_label(queue_header, "0 首", 12.0f, kMuted);
 
 	shell.song_list = vgui_widget_add(queue_panel, VGUI_LIST, nullptr);
+	vgui_widget_set_size(shell.song_list, 0.0f, 0.0f);
 	vgui_widget_set_grow(shell.song_list, 1.0f);
 	vgui_list_set_selection_mode(shell.song_list, VGUI_SELECTION_SINGLE);
 	vgui_list_set_empty_text(shell.song_list, "队列为空");
 	vgui_list_on_activate(shell.song_list, on_song_activate, &shell);
+	vgui_widget_on_event(shell.song_list, on_queue_context, &shell);
 
 	update_queue_view(shell);
+}
+
+// 主题切换：只改调色板 + 请求重建。真正的销毁/重建推迟到下一帧（见 frame），
+// 因为此刻仍在 SWITCH 的事件回调里，直接销毁整棵 UI 会 use-after-free。
+void toggle_theme(Shell& shell)
+{
+	shell.dark = !shell.dark;
+	apply_palette(shell.dark);
+	shell.pending_ui_rebuild = true;
+}
+
+void on_theme_toggle(vgui_widget* widget, float value, void* user)
+{
+	(void)widget;
+	auto* shell = static_cast<Shell*>(user);
+	if (!shell)
+		return;
+	const bool dark = value > 0.5f;
+	if (shell->dark == dark)
+		return;
+	toggle_theme(*shell);
 }
 
 void build_settings(Shell& shell)
 {
 	vgui_widget* c = shell.content;
 	add_label(c, "设置", 24.0f, kText);
-	add_label(c, "部分选项为占位；持久化与完整设置页在 M7 接入", 13.0f, kMuted);
+	add_label(c, "主题切换即时生效；其余选项为占位，持久化在 M7 接入", 13.0f, kMuted);
 
 	vgui_widget* appear = add_section_card(c, "外观");
-	add_switch_row(appear, "暗色主题", true);
+	add_switch_row(appear, "暗色主题", shell.dark, on_theme_toggle, &shell, false);
 	add_switch_row(appear, "减少动画", false);
 
 	vgui_widget* playback = add_section_card(c, "播放");
-	add_switch_row(playback, "交叉淡化", false);
+	add_switch_row(playback, "交叉淡化", false, nullptr, nullptr, false);
 	add_switch_row(playback, "睡眠定时", false);
 
 	vgui_widget* about = add_section_card(c, "关于");
@@ -1493,6 +1806,9 @@ void rebuild_content(Shell& shell)
 	shell.empty_card = nullptr;
 	shell.shown_queue_revision = static_cast<std::uint64_t>(-1);
 	shell.shown_current = music::playback::PlayQueue::npos;
+	// 计数标签是新建的（初始文本「0 首」），缓存不清会因「文本没变」跳过
+	// 写入，标题栏就会一直显示 0 首。
+	shell.shown_queue_count.clear();
 
 	vgui_widget_clear(shell.content);
 	switch (shell.current_page)
@@ -1527,7 +1843,9 @@ void build_top_bar(vgui_context* ui, Shell& shell)
 	vgui_widget_set_size(search, 0.0f, 34.0f);
 	vgui_widget_set_max_size(search, 360.0f, 0.0f);
 	vgui_widget_set_rounding(search, 8.0f);
-	vgui_widget_set_background(search, 0xFF10141C);
+	vgui_widget_set_background(search, pick(0xFF10141C, 0xFFFFFFFF));
+	// 浅色主题下白底搜索框需要一条细边，否则和白色顶栏糊在一起。
+	vgui_widget_set_border(search, kBorder, 1.0f);
 	vgui_edit_set_placeholder(search, "搜索歌曲、专辑、艺术家…");
 	vgui_widget_on_text(search, on_search_text, &shell);
 	shell.search_edit = search;
@@ -1613,87 +1931,135 @@ void build_player_bar(vgui_context* ui, Shell& shell)
 	vgui_widget* root = vgui_root(ui);
 	vgui_widget* bar = vgui_widget_add(root, VGUI_PANEL, nullptr);
 	vgui_widget_set_layout(bar, VGUI_LAYOUT_ROW);
-	vgui_widget_set_align_items(bar, VGUI_ALIGN_CENTER);
+	vgui_widget_set_align_items(bar, VGUI_ALIGN_STRETCH);
 	vgui_widget_set_size(bar, 0.0f, kPlayerBarH);
-	vgui_widget_set_padding(bar, 18.0f, 0.0f, 18.0f, 0.0f);
-	vgui_widget_set_gap(bar, 14.0f);
+	vgui_widget_set_padding(bar, 18.0f, 10.0f, 18.0f, 10.0f);
+	vgui_widget_set_gap(bar, 18.0f);
 	vgui_widget_set_background(bar, kPlayerBar);
 
-	vgui_widget* cover = vgui_widget_add(bar, VGUI_PANEL, nullptr);
+	// ---- 左：封面 + 曲目信息（固定宽度，与设计稿一致）----
+	vgui_widget* left = vgui_widget_add(bar, VGUI_PANEL, nullptr);
+	vgui_widget_set_layout(left, VGUI_LAYOUT_ROW);
+	vgui_widget_set_align_items(left, VGUI_ALIGN_CENTER);
+	vgui_widget_set_size(left, 248.0f, 0.0f);
+	vgui_widget_set_gap(left, 12.0f);
+	make_flat(left);
+
+	vgui_widget* cover = vgui_widget_add(left, VGUI_PANEL, nullptr);
 	vgui_widget_set_layout(cover, VGUI_LAYOUT_COLUMN);
 	vgui_widget_set_align_items(cover, VGUI_ALIGN_CENTER);
 	vgui_widget_set_justify(cover, VGUI_JUSTIFY_CENTER);
-	vgui_widget_set_size(cover, 56.0f, 56.0f);
-	vgui_widget_set_background(cover, 0xFF233046);
+	vgui_widget_set_size(cover, 52.0f, 52.0f);
+	vgui_widget_set_background(cover, pick(0xFF233046, 0xFFDCE7FF));
 	vgui_widget_set_rounding(cover, kRadiusCover);
-	add_label(cover, "♪", 24.0f, kAccent);
+	add_label(cover, "♪", 22.0f, kAccent);
 
-	vgui_widget* info = vgui_widget_add(bar, VGUI_PANEL, nullptr);
+	vgui_widget* info = vgui_widget_add(left, VGUI_PANEL, nullptr);
 	vgui_widget_set_layout(info, VGUI_LAYOUT_COLUMN);
 	vgui_widget_set_align_items(info, VGUI_ALIGN_START);
 	vgui_widget_set_justify(info, VGUI_JUSTIFY_CENTER);
 	vgui_widget_set_grow(info, 1.0f);
 	vgui_widget_set_gap(info, 4.0f);
 	// PANEL 默认带 theme.panel_bg，会在播放栏上盖出一块黑框。
-	vgui_widget_set_background(info, kTransparent);
-	vgui_widget_set_border(info, kTransparent, 0.0f);
+	make_flat(info);
 	shell.now_playing = add_label(info, "未在播放", 15.0f, kText);
+	vgui_widget_set_max_size(shell.now_playing, 176.0f, 0.0f);
 	shell.status = add_label(info, "选择一首歌曲开始", 12.0f, kMuted);
+	vgui_widget_set_max_size(shell.status, 176.0f, 0.0f);
 
-	shell.seek = vgui_widget_add(bar, VGUI_SLIDER, nullptr);
-	vgui_widget_set_size(shell.seek, 250.0f, 20.0f);
+	// ---- 中：控制按钮在上、进度条在下（设计稿 01 的播放栏结构）----
+	vgui_widget* center = vgui_widget_add(bar, VGUI_PANEL, nullptr);
+	vgui_widget_set_layout(center, VGUI_LAYOUT_COLUMN);
+	vgui_widget_set_align_items(center, VGUI_ALIGN_STRETCH);
+	vgui_widget_set_justify(center, VGUI_JUSTIFY_CENTER);
+	vgui_widget_set_grow(center, 1.0f);
+	vgui_widget_set_gap(center, 4.0f);
+	make_flat(center);
+
+	vgui_widget* controls = vgui_widget_add(center, VGUI_PANEL, nullptr);
+	vgui_widget_set_layout(controls, VGUI_LAYOUT_ROW);
+	vgui_widget_set_align_items(controls, VGUI_ALIGN_CENTER);
+	vgui_widget_set_justify(controls, VGUI_JUSTIFY_CENTER);
+	vgui_widget_set_size(controls, 0.0f, 40.0f);
+	vgui_widget_set_gap(controls, 6.0f);
+	make_flat(controls);
+
+	constexpr float kCtrlBox = 34.0f;   // 两侧控制按钮：正方形点击区
+	constexpr float kCtrlGlyph = 18.0f;
+	constexpr float kPlayBox = 40.0f;   // 中央播放：蓝色主按钮
+	constexpr float kPlayGlyph = 20.0f;
+
+	IconButton shuffle = add_icon_button(controls, shell.icon_shuffle,
+		kCtrlBox, kCtrlBox, kCtrlGlyph, kTransparent, kMuted, 8.0f);
+	shell.shuffle_button = shuffle.box;
+	shell.shuffle_icon = shuffle.icon;
+	vgui_widget_on_event(shuffle.box, on_toggle_click, &shell);
+
+	IconButton prev = add_icon_button(controls, shell.icon_prev,
+		kCtrlBox, kCtrlBox, kCtrlGlyph, kTransparent, kText, 8.0f);
+	shell.prev_button = prev.box;
+	vgui_widget_on_event(prev.box, on_prev_click, &shell);
+
+	IconButton play = add_icon_button(controls, shell.icon_play,
+		kPlayBox, kPlayBox, kPlayGlyph, kAccent, kWhite, 12.0f);
+	shell.play_button = play.box;
+	shell.play_icon = play.icon;
+	vgui_widget_on_event(play.box, on_play_click, &shell);
+
+	IconButton next = add_icon_button(controls, shell.icon_next,
+		kCtrlBox, kCtrlBox, kCtrlGlyph, kTransparent, kText, 8.0f);
+	shell.next_button = next.box;
+	vgui_widget_on_event(next.box, on_next_click, &shell);
+
+	IconButton repeat = add_icon_button(controls, shell.icon_repeat,
+		kCtrlBox, kCtrlBox, kCtrlGlyph, kTransparent, kMuted, 8.0f);
+	shell.repeat_button = repeat.box;
+	shell.repeat_icon = repeat.icon;
+	vgui_widget_on_event(repeat.box, on_toggle_click, &shell);
+
+	vgui_widget* progress = vgui_widget_add(center, VGUI_PANEL, nullptr);
+	vgui_widget_set_layout(progress, VGUI_LAYOUT_ROW);
+	vgui_widget_set_align_items(progress, VGUI_ALIGN_CENTER);
+	vgui_widget_set_size(progress, 0.0f, 20.0f);
+	vgui_widget_set_gap(progress, 10.0f);
+	make_flat(progress);
+
+	// 时间贴在进度条两端（设计稿：1:23 ——●———— 3:45），比单行「1:23 / 3:45」更省宽度。
+	shell.time_cur = add_label(progress, "0:00", 12.0f, kMuted);
+	vgui_widget_set_size(shell.time_cur, 40.0f, 20.0f);
+	vgui_widget_set_text_align(shell.time_cur, 1.0f, 0.5f);
+
+	shell.seek = vgui_widget_add(progress, VGUI_SLIDER, nullptr);
+	vgui_widget_set_grow(shell.seek, 1.0f);
+	vgui_widget_set_size(shell.seek, 0.0f, 20.0f);
 	vgui_widget_set_range(shell.seek, 0.0f, 1.0f);
 	vgui_widget_set_step(shell.seek, 0.0f);
 	vgui_widget_set_value(shell.seek, 0.0f);
 	vgui_widget_set_accent(shell.seek, kAccent);
 	vgui_widget_on_event(shell.seek, on_seek_event, &shell);
 
-	shell.time = add_label(bar, "00:00 / 00:00", 12.0f, kMuted);
-	vgui_widget_set_size(shell.time, 112.0f, 20.0f);
-	vgui_widget_set_text_align(shell.time, 0.5f, 0.5f);
+	shell.time_total = add_label(progress, "0:00", 12.0f, kMuted);
+	vgui_widget_set_size(shell.time_total, 40.0f, 20.0f);
+	vgui_widget_set_text_align(shell.time_total, 0.0f, 0.5f);
 
-	constexpr float kCtrlBox = 36.0f;   // 两侧控制按钮：正方形点击区
-	constexpr float kCtrlGlyph = 20.0f;
-	constexpr float kPlayBox = 44.0f;   // 中央播放：蓝色圆形主按钮
-	constexpr float kPlayGlyph = 22.0f;
-
-	IconButton shuffle = add_icon_button(bar, shell.icon_shuffle,
-		kCtrlBox, kCtrlBox, kCtrlGlyph, kTransparent, kMuted, 8.0f);
-	shell.shuffle_button = shuffle.box;
-	shell.shuffle_icon = shuffle.icon;
-	vgui_widget_on_event(shuffle.box, on_toggle_click, &shell);
-
-	IconButton prev = add_icon_button(bar, shell.icon_prev,
-		kCtrlBox, kCtrlBox, kCtrlGlyph, kTransparent, kText, 8.0f);
-	shell.prev_button = prev.box;
-	vgui_widget_on_event(prev.box, on_prev_click, &shell);
-
-	IconButton play = add_icon_button(bar, shell.icon_play,
-		kPlayBox, kPlayBox, kPlayGlyph, kAccent, kWhite, kPlayBox * 0.5f);
-	shell.play_button = play.box;
-	shell.play_icon = play.icon;
-	vgui_widget_on_event(play.box, on_play_click, &shell);
-
-	IconButton next = add_icon_button(bar, shell.icon_next,
-		kCtrlBox, kCtrlBox, kCtrlGlyph, kTransparent, kText, 8.0f);
-	shell.next_button = next.box;
-	vgui_widget_on_event(next.box, on_next_click, &shell);
-
-	IconButton repeat = add_icon_button(bar, shell.icon_repeat,
-		kCtrlBox, kCtrlBox, kCtrlGlyph, kTransparent, kMuted, 8.0f);
-	shell.repeat_button = repeat.box;
-	shell.repeat_icon = repeat.icon;
-	vgui_widget_on_event(repeat.box, on_toggle_click, &shell);
+	// ---- 右：音量（喇叭图标 + 细滑条）----
+	vgui_widget* vol_box = vgui_widget_add(bar, VGUI_PANEL, nullptr);
+	vgui_widget_set_layout(vol_box, VGUI_LAYOUT_ROW);
+	vgui_widget_set_align_items(vol_box, VGUI_ALIGN_CENTER);
+	vgui_widget_set_justify(vol_box, VGUI_JUSTIFY_END);
+	vgui_widget_set_size(vol_box, 150.0f, 0.0f);
+	vgui_widget_set_gap(vol_box, 10.0f);
+	make_flat(vol_box);
 
 	// 音量：喇叭图标取代「音量」文字标签，与整排图标按钮保持一致。
-	vgui_widget* vol_icon = vgui_widget_add(bar, VGUI_IMAGE, nullptr);
+	vgui_widget* vol_icon = vgui_widget_add(vol_box, VGUI_IMAGE, nullptr);
 	vgui_widget_set_size(vol_icon, 18.0f, 18.0f);
 	vgui_image_set_texture(vol_icon, shell.icon_speaker);
 	vgui_image_set_tint(vol_icon, kMuted);
 	vgui_widget_set_border(vol_icon, kTransparent, 0.0f);
 	vgui_widget_set_input_enabled(vol_icon, 0);
-	shell.volume = vgui_widget_add(bar, VGUI_SLIDER, nullptr);
-	vgui_widget_set_size(shell.volume, 96.0f, 20.0f);
+	shell.volume = vgui_widget_add(vol_box, VGUI_SLIDER, nullptr);
+	vgui_widget_set_size(shell.volume, 110.0f, 20.0f);
 	vgui_widget_set_range(shell.volume, 0.0f, 100.0f);
 	vgui_widget_set_step(shell.volume, 1.0f);
 	vgui_widget_set_value(shell.volume, 80.0f);
@@ -1725,12 +2091,84 @@ void build_layout(vgui_context* ui, Shell& shell)
 	vgui_widget_set_padding(content, kContentPad, 24.0f, kContentPad, 24.0f);
 	vgui_widget_set_gap(content, 16.0f);
 	vgui_widget_set_background(content, kBackground);
+	// 首页内容（4 张卡片 + 6 行表格）在 760px 高的窗口里会超出可视区，
+	// 纵向滚动避免最后几行被播放栏截断。歌曲/队列页靠内部列表滚动，
+	// 内容高度不会超出，这个开关对它们没有副作用。
+	vgui_panel_set_scrollable(content, 0, 1);
 	shell.content = content;
 
 	build_player_bar(ui, shell);
 
 	set_active_nav(shell);
 	rebuild_content(shell);
+}
+
+// 重建前清空所有控件引用与显示缓存：旧控件即将销毁，任何残留指针都会被
+// refresh_player 访问到；缓存不清空则 set_text 会判定"没变化"而跳过写入，
+// 新控件就会显示为空白。
+void reset_ui_refs(Shell& shell)
+{
+	shell.play_button = nullptr;
+	shell.play_icon = nullptr;
+	shell.shuffle_icon = nullptr;
+	shell.repeat_icon = nullptr;
+	shell.now_playing = nullptr;
+	shell.status = nullptr;
+	shell.seek = nullptr;
+	shell.time_cur = nullptr;
+	shell.time_total = nullptr;
+	shell.volume = nullptr;
+	shell.prev_button = nullptr;
+	shell.next_button = nullptr;
+	shell.shuffle_button = nullptr;
+	shell.repeat_button = nullptr;
+	shell.content = nullptr;
+	shell.search_edit = nullptr;
+	for (NavRow& r : shell.nav_rows)
+	{
+		r.row = nullptr;
+		r.icon = nullptr;
+		r.label = nullptr;
+	}
+	shell.empty_card = nullptr;
+	shell.queue_panel = nullptr;
+	shell.queue_count = nullptr;
+	shell.song_list = nullptr;
+
+	// 菜单不在 root 下，vgui_widget_clear(root) 不会回收它。
+	if (shell.track_menu)
+	{
+		vgui_menu_close(shell.track_menu);
+		vgui_widget_destroy(shell.track_menu);
+		shell.track_menu = nullptr;
+	}
+
+	shell.shown_title.clear();
+	shell.shown_status.clear();
+	shell.shown_time_cur.clear();
+	shell.shown_time_total.clear();
+	shell.shown_queue_count.clear();
+	shell.shown_play_icon = -1;
+	shell.shown_queue_revision = static_cast<std::uint64_t>(-1);
+	shell.shown_current = music::playback::PlayQueue::npos;
+	shell.slider_duration_ms = -1.0;
+}
+
+// 清空 vgui root 后按当前调色板重建整个界面，再恢复开关态。
+// 当前页由 build_layout → set_active_nav / rebuild_content 复用 shell.current_page。
+void rebuild_ui(Shell& shell)
+{
+	vgui_context* ui = shell.ui;
+	if (!ui)
+		return;
+	apply_theme(ui);
+	reset_ui_refs(shell);
+	vgui_widget_clear(vgui_root(ui));
+	build_layout(ui, shell);
+	if (shell.shuffle_on)
+		style_toggle(shell.shuffle_button, shell.shuffle_icon, true);
+	if (shell.repeat_on)
+		style_toggle(shell.repeat_button, shell.repeat_icon, true);
 }
 
 } // namespace
@@ -1768,9 +2206,69 @@ struct VguiHost::Impl {
 				vgui_set_focus(self->ui, self->shell.search_edit);
 			return 1;
 		}
+		if ((mods & VGUI_MOD_CTRL) && (key == 'T' || key == 't'))
+		{
+			toggle_theme(self->shell);
+			return 1;
+		}
 		if ((mods & VGUI_MOD_CTRL) && (key == 'Q' || key == 'q'))
 		{
 			self->running = false;
+			return 1;
+		}
+		if ((mods & VGUI_MOD_CTRL) && (key == 'L' || key == 'l'))
+		{
+			locate_current(self->shell);
+			return 1;
+		}
+		if (key == VGUI_KEY_ESCAPE)
+		{
+			clear_search_or_selection(self->shell);
+			return 1;
+		}
+
+		// ---- 播放控制快捷键（M2 验收：键盘可完成播放/切歌/音量/进度）----
+		// 焦点在输入框、滑块或按钮上时，vgui 会让控件先消费这些键，
+		// 事件不会走到这里，因此不会与输入/拖动冲突。
+		const bool ctrl = (mods & VGUI_MOD_CTRL) != 0;
+		if (!ctrl && key == ' ')
+		{
+			toggle_playback(self->shell);
+			return 1;
+		}
+		if (!ctrl && key == VGUI_KEY_LEFT)
+		{
+			seek_relative(self->shell, -5000.0);
+			return 1;
+		}
+		if (!ctrl && key == VGUI_KEY_RIGHT)
+		{
+			seek_relative(self->shell, 5000.0);
+			return 1;
+		}
+		if (ctrl && (key == VGUI_KEY_LEFT || key == VGUI_KEY_RIGHT))
+		{
+			vgui_event ev = {};
+			ev.type = VGUI_EVENT_CLICK;
+			if (key == VGUI_KEY_LEFT)
+				on_prev_click(nullptr, &ev, &self->shell);
+			else
+				on_next_click(nullptr, &ev, &self->shell);
+			return 1;
+		}
+		if (!ctrl && key == VGUI_KEY_UP)
+		{
+			nudge_volume(self->shell, 0.05f);
+			return 1;
+		}
+		if (!ctrl && key == VGUI_KEY_DOWN)
+		{
+			nudge_volume(self->shell, -0.05f);
+			return 1;
+		}
+		if (!ctrl && key == 'M')
+		{
+			toggle_mute(self->shell);
 			return 1;
 		}
 		return 0;
@@ -1848,6 +2346,13 @@ struct VguiHost::Impl {
 		}
 
 		vgui_update(ui, delta);
+		// 需要重建 UI 的操作（如切换主题）推迟到这里执行：此时已脱离事件
+		// 回调栈，销毁旧控件是安全的。
+		if (shell.pending_ui_rebuild)
+		{
+			shell.pending_ui_rebuild = false;
+			rebuild_ui(shell);
+		}
 		refresh_player(shell);
 
 		commands->clear(canvas);
@@ -1918,6 +2423,8 @@ bool VguiHost::create(const char* title, int width, int height)
 		return false;
 	}
 
+	self.shell.ui = self.ui;
+	apply_palette(self.shell.dark);
 	apply_theme(self.ui);
 	vgui_context_set_size(self.ui, width, height);
 	self.shell.audio = &self.audio;
@@ -1943,7 +2450,12 @@ void VguiHost::play_file(const std::string& path)
 {
 	if (!impl_ || path.empty())
 		return;
-	impl_->audio.play_file(path);
+	// 走队列而不是直接喂给解码器：否则「正在播放」但队列页是空的，
+	// 上一首/下一首也没有可切的目标。
+	if (impl_->shell.audio)
+		enqueue_paths(impl_->shell, std::vector<std::string>{ path });
+	else
+		impl_->audio.play_file(path);
 }
 
 int VguiHost::run(int max_frames)

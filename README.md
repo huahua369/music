@@ -2,7 +2,7 @@
 
 Windows 本地音乐播放器（开发中）。技术栈：C++23、SDL3、vgui（自研 GUI 库）。
 
-当前已完成窗口宿主与音频内核：可打开本地 WAV / MP3 / FLAC 文件，播放/暂停、拖动进度、调节音量。曲库、歌单与元数据尚未接入。
+当前已完成窗口宿主、音频内核与 M2 主界面：七页导航（首页 / 歌曲 / 专辑 / 艺术家 / 歌单 / 队列 / 设置）、三段式播放栏、曲目右键菜单、明暗主题切换、键盘快捷键，可打开本地 WAV / MP3 / FLAC 文件并播放、拖动进度、调节音量。曲库、歌单与元数据尚未接入（M3/M4）。
 
 ## 环境要求
 
@@ -45,8 +45,19 @@ cmake --build --preset x64-debug
 
 快捷键：
 
+- `Space`：播放 / 暂停
+- `←` / `→`：后退 / 前进 5 秒
+- `Ctrl+←` / `Ctrl+→`：上一首 / 下一首
+- `↑` / `↓`：音量 ±5%
+- `M`：静音 / 恢复
 - `Ctrl+O`：打开音频文件
+- `Ctrl+F`：聚焦搜索框
+- `Ctrl+L`：跳到队列页并定位当前播放
+- `Ctrl+T`：切换暗色 / 亮色主题
 - `Ctrl+Q`：退出
+- `Esc`：清空搜索 / 取消列表选择
+
+曲目列表支持右键菜单：播放、下一首播放、添加到队列、从队列移除、复制文件路径、歌曲信息。队列行带真实文件路径，示例歌曲行只启用「歌曲信息」。
 
 当前支持 WAV、MP3、FLAC。标题暂时显示文件名（不含扩展名），音量、位置与播放状态由底部播放栏实时显示。
 
@@ -86,6 +97,20 @@ vgui 0.3.0
 [audio-test] 暂停位置 704 -> 704 ms
 [audio-test] seek 1500 ms -> 当前位置 2076 ms
 [audio-test] ok
+```
+
+## 图标
+
+窗口 / 任务栏图标与 exe 的 PE 资源图标都由 `src/ui/AppIcon.h` 程序化绘制（蓝底圆角渐变 + 白色双八分音符），不依赖外部素材：
+
+- 运行时：`VguiHost.cpp` 调用 `render_app_icon()` 生成 256px 位图，`SDL_SetWindowIcon`。
+- 可执行文件：`assets/app.rc` 引用 `assets/icons/app.ico`，编译时由 RC 打进 exe。
+
+修改图标绘制后重新生成 `.ico`：
+
+```powershell
+cmake --build out/build/x64-debug --target music_icon_tool
+.\out\bin\x64d\music_icon_tool.exe assets\icons\app.ico
 ```
 
 ## 依赖说明

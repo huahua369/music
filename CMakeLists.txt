@@ -11,6 +11,11 @@ endif()
 
 project(music VERSION 0.1.0 LANGUAGES C CXX)
 
+# exe 图标需要 RC 编译器（MSVC 下由 Windows SDK 的 rc.exe 提供）。
+if(WIN32)
+    enable_language(RC)
+endif()
+
 set(MUSIC_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -80,6 +85,17 @@ target_compile_features(music PRIVATE cxx_std_23)
 target_include_directories(music PRIVATE "${MUSIC_SOURCE_DIR}/src" ${DRLIBS_INCLUDE_DIR})
 target_link_libraries(music PRIVATE SDL3::SDL3 vgui::vgui)
 
+# exe 的 PE 图标资源（assets/icons/app.ico 由 music_icon_tool 生成）。
+if(WIN32)
+    target_sources(music PRIVATE "assets/app.rc")
+endif()
+
+# 图标生成器：与运行时窗口图标共用 src/ui/AppIcon.h，需要时手动构建：
+#   cmake --build <build> --target music_icon_tool
+add_executable(music_icon_tool EXCLUDE_FROM_ALL "tools/make_icon.cpp")
+target_compile_features(music_icon_tool PRIVATE cxx_std_23)
+target_include_directories(music_icon_tool PRIVATE "${MUSIC_SOURCE_DIR}/src")
+
 # vcpkg 的 fontconfig 在 Windows 上没有编译默认配置路径；把它复制到可执行
 # 文件旁，VguiHost 会在启动时通过 FONTCONFIG_FILE 指向该配置。
 if(WIN32 AND VCPKG_INSTALLED_DIR AND VCPKG_TARGET_TRIPLET)
@@ -100,5 +116,3 @@ endif()
 if(MUSIC_BUILD_TESTS)
     enable_testing()
 endif()
-
-# TODO: 添加音乐播放器模块与测试。

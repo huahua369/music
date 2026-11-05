@@ -19,6 +19,12 @@ public:
 	static constexpr std::size_t npos = static_cast<std::size_t>(-1);
 
 	void add(std::string path);
+	// 在 index 之前插入（index 越界则追加到末尾）。若插入位置在当前曲目
+	// 之前或正好等于当前曲目，当前索引随之后移，保证仍指向同一首歌。
+	void insert(std::size_t index, std::string path);
+	// 移除指定位置。移除当前曲目后 current 指向原位置上的下一首，
+	// 队列被清空时回到 npos。
+	bool remove(std::size_t index);
 	void clear();
 
 	bool empty() const { return tracks_.empty(); }

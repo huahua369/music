@@ -23,6 +23,35 @@ void PlayQueue::add(std::string path)
 	++revision_;
 }
 
+void PlayQueue::insert(std::size_t index, std::string path)
+{
+	Track track;
+	track.title = title_from_path(path);
+	track.path = std::move(path);
+	if (index > tracks_.size())
+		index = tracks_.size();
+	tracks_.insert(tracks_.begin() + static_cast<std::ptrdiff_t>(index), std::move(track));
+	if (current_ != npos && index <= current_)
+		++current_;
+	++revision_;
+}
+
+bool PlayQueue::remove(std::size_t index)
+{
+	if (index >= tracks_.size())
+		return false;
+	tracks_.erase(tracks_.begin() + static_cast<std::ptrdiff_t>(index));
+	if (current_ != npos)
+	{
+		if (index < current_)
+			--current_;
+		else if (index == current_ && current_ >= tracks_.size())
+			current_ = tracks_.empty() ? npos : tracks_.size() - 1;
+	}
+	++revision_;
+	return true;
+}
+
 void PlayQueue::clear()
 {
 	if (tracks_.empty() && current_ == npos)

@@ -1,0 +1,4 @@
+// exe 的 PE 资源：把 assets/icons/app.ico 编进可执行文件，
+// 资源管理器 / 任务栏固定项 / 快捷方式都会显示这张图。
+// 图标由 tools/make_icon.cpp 生成（与运行时窗口图标同源）。
+101 ICON "icons/app.ico"
