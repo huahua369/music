@@ -52,6 +52,9 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 # ---- 依赖 ----
 find_package(SDL3 CONFIG REQUIRED)
 
+# dr_libs 是 header-only：dr_wav / dr_mp3 / dr_flac。
+find_path(DRLIBS_INCLUDE_DIR "dr_flac.h" REQUIRED)
+
 # vgui：保留模式 GUI，作为 git 子模块放在 third_party/vgui。
 # vgui 的 SDL3 后端依赖 OVG、HarfBuzz、Fontconfig、Vulkan 等，统一由 vcpkg 提供。
 set(VGUI_BUILD_SAMPLES OFF CACHE BOOL "" FORCE)
@@ -64,10 +67,15 @@ add_subdirectory(third_party/vgui EXCLUDE_FROM_ALL)
 add_executable(music
     "src/music.cpp"
     "src/music.h"
+    "src/audio/AudioEngine.cpp"
+    "src/audio/AudioEngine.h"
+    "src/audio/Decoder.cpp"
+    "src/audio/Decoder.h"
     "src/ui/VguiHost.cpp"
     "src/ui/VguiHost.h")
 
 target_compile_features(music PRIVATE cxx_std_23)
+target_include_directories(music PRIVATE "${MUSIC_SOURCE_DIR}/src" ${DRLIBS_INCLUDE_DIR})
 target_link_libraries(music PRIVATE SDL3::SDL3 vgui::vgui)
 
 # vcpkg 的 fontconfig 在 Windows 上没有编译默认配置路径；把它复制到可执行

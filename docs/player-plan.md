@@ -638,6 +638,8 @@ vulkan-memory-allocator、icu、harfbuzz[icu]、fontconfig、entt、clipper2
 ## 7. 里程碑
 
 > 按 1 名熟悉 C++/SDL 的开发者全职估算，含自测与修复；实际以验收标准为准。
+>
+> **当前进度（2026-11-05）**：M0 完成；M1 音频内核完成（WAV/MP3/FLAC、播放/暂停/seek/音量、无头测试）；M2 进行中（主窗口与播放控制已接通真实音频，曲库列表页待做）。
 
 ### M0：工程基础（2–3 天）
 

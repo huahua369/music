@@ -1,0 +1,299 @@
+// Decoder.cpp: 基于 dr_libs 的 MP3 / FLAC / WAV 解码实现。
+#include "Decoder.h"
+
+#define DR_WAV_IMPLEMENTATION
+#define DR_MP3_IMPLEMENTATION
+#define DR_FLAC_IMPLEMENTATION
+#include <dr_flac.h>
+#include <dr_mp3.h>
+#include <dr_wav.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cstring>
+
+namespace music::audio {
+namespace {
+
+std::string lower_extension(const std::filesystem::path& path)
+{
+	std::string ext = path.extension().string();
+	std::transform(ext.begin(), ext.end(), ext.begin(),
+		[](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+	return ext;
+}
+
+void set_error(std::string* error, std::string message)
+{
+	if (error)
+		*error = std::move(message);
+}
+
+bool init_wav(drwav* wav, const std::filesystem::path& path)
+{
+#if defined(_WIN32)
+	return drwav_init_file_w(wav, path.c_str(), nullptr) != 0;
+#else
+	return drwav_init_file(wav, path.c_str(), nullptr) != 0;
+#endif
+}
+
+bool init_mp3(drmp3* mp3, const std::filesystem::path& path)
+{
+#if defined(_WIN32)
+	return drmp3_init_file_w(mp3, path.c_str(), nullptr) != 0;
+#else
+	return drmp3_init_file(mp3, path.c_str(), nullptr) != 0;
+#endif
+}
+
+drflac* open_flac(const std::filesystem::path& path)
+{
+#if defined(_WIN32)
+	return drflac_open_file_w(path.c_str(), nullptr);
+#else
+	return drflac_open_file(path.c_str(), nullptr);
+#endif
+}
+
+} // namespace
+
+Decoder::Decoder() = default;
+
+Decoder::Decoder(Decoder&& other) noexcept
+	: kind_(other.kind_)
+	, file_(other.file_)
+	, sample_rate_(other.sample_rate_)
+	, channels_(other.channels_)
+	, total_frames_(other.total_frames_)
+	, scratch_(std::move(other.scratch_))
+{
+	other.kind_ = Kind::None;
+	other.file_ = nullptr;
+	other.sample_rate_ = 0;
+	other.channels_ = 0;
+	other.total_frames_ = 0;
+}
+
+Decoder& Decoder::operator=(Decoder&& other) noexcept
+{
+	if (this != &other)
+	{
+		close();
+		kind_ = other.kind_;
+		file_ = other.file_;
+		sample_rate_ = other.sample_rate_;
+		channels_ = other.channels_;
+		total_frames_ = other.total_frames_;
+		scratch_ = std::move(other.scratch_);
+
+		other.kind_ = Kind::None;
+		other.file_ = nullptr;
+		other.sample_rate_ = 0;
+		other.channels_ = 0;
+		other.total_frames_ = 0;
+	}
+	return *this;
+}
+
+Decoder::~Decoder()
+{
+	close();
+}
+
+bool Decoder::open(const std::filesystem::path& path, std::string* error)
+{
+	close();
+
+	const std::string ext = lower_extension(path);
+	if (ext.empty())
+	{
+		set_error(error, "文件没有扩展名，无法判断音频格式");
+		return false;
+	}
+
+	if (ext == ".wav")
+	{
+		auto* wav = new drwav{};
+		if (!init_wav(wav, path))
+		{
+			delete wav;
+			set_error(error, "无法解析 WAV 文件");
+			return false;
+		}
+		kind_ = Kind::Wav;
+		file_ = wav;
+		sample_rate_ = static_cast<int>(wav->sampleRate);
+		channels_ = static_cast<int>(wav->channels);
+		total_frames_ = wav->totalPCMFrameCount;
+	}
+	else if (ext == ".mp3")
+	{
+		auto* mp3 = new drmp3{};
+		if (!init_mp3(mp3, path))
+		{
+			delete mp3;
+			set_error(error, "无法解析 MP3 文件");
+			return false;
+		}
+		kind_ = Kind::Mp3;
+		file_ = mp3;
+		sample_rate_ = static_cast<int>(mp3->sampleRate);
+		channels_ = static_cast<int>(mp3->channels);
+		total_frames_ = drmp3_get_pcm_frame_count(mp3);
+	}
+	else if (ext == ".flac")
+	{
+		drflac* flac = open_flac(path);
+		if (!flac)
+		{
+			set_error(error, "无法解析 FLAC 文件");
+			return false;
+		}
+		kind_ = Kind::Flac;
+		file_ = flac;
+		sample_rate_ = static_cast<int>(flac->sampleRate);
+		channels_ = static_cast<int>(flac->channels);
+		total_frames_ = flac->totalPCMFrameCount;
+	}
+	else
+	{
+		set_error(error, "暂不支持该音频格式: " + ext);
+		return false;
+	}
+
+	if (sample_rate_ <= 0)
+	{
+		close();
+		set_error(error, "音频采样率无效");
+		return false;
+	}
+	if (channels_ <= 0)
+	{
+		close();
+		set_error(error, "音频声道数无效");
+		return false;
+	}
+	// 部分流式文件无法预先得知总帧数，仍允许播放；时长显示为 0。
+	return true;
+}
+
+void Decoder::close()
+{
+	switch (kind_)
+	{
+	case Kind::Wav:
+	{
+		auto* wav = static_cast<drwav*>(file_);
+		if (wav)
+		{
+			drwav_uninit(wav);
+			delete wav;
+		}
+		break;
+	}
+	case Kind::Mp3:
+	{
+		auto* mp3 = static_cast<drmp3*>(file_);
+		if (mp3)
+		{
+			drmp3_uninit(mp3);
+			delete mp3;
+		}
+		break;
+	}
+	case Kind::Flac:
+		if (file_)
+			drflac_close(static_cast<drflac*>(file_));
+		break;
+	case Kind::None:
+		break;
+	}
+
+	kind_ = Kind::None;
+	file_ = nullptr;
+	sample_rate_ = 0;
+	channels_ = 0;
+	total_frames_ = 0;
+	scratch_.clear();
+}
+
+double Decoder::duration_ms() const
+{
+	if (sample_rate_ <= 0 || total_frames_ == 0)
+		return 0.0;
+	return static_cast<double>(total_frames_) * 1000.0 / static_cast<double>(sample_rate_);
+}
+
+std::uint64_t Decoder::read_stereo(float* out, std::uint64_t frames)
+{
+	if (!is_open() || !out || frames == 0)
+		return 0;
+
+	scratch_.resize(static_cast<std::size_t>(frames) * static_cast<std::size_t>(channels_));
+	std::uint64_t got = 0;
+	switch (kind_)
+	{
+	case Kind::Wav:
+		got = drwav_read_pcm_frames_f32(static_cast<drwav*>(file_), frames, scratch_.data());
+		break;
+	case Kind::Mp3:
+		got = drmp3_read_pcm_frames_f32(static_cast<drmp3*>(file_), frames, scratch_.data());
+		break;
+	case Kind::Flac:
+		got = drflac_read_pcm_frames_f32(static_cast<drflac*>(file_), frames, scratch_.data());
+		break;
+	case Kind::None:
+		return 0;
+	}
+
+	if (got == 0)
+		return 0;
+
+	const float* src = scratch_.data();
+	if (channels_ == 1)
+	{
+		for (std::uint64_t i = 0; i < got; ++i)
+		{
+			out[i * 2] = src[i];
+			out[i * 2 + 1] = src[i];
+		}
+	}
+	else if (channels_ == 2)
+	{
+		std::memcpy(out, src, static_cast<std::size_t>(got) * 2 * sizeof(float));
+	}
+	else
+	{
+		// 多声道源取前两个声道；后续可替换为规范下混。
+		for (std::uint64_t i = 0; i < got; ++i)
+		{
+			out[i * 2] = src[i * static_cast<std::size_t>(channels_)];
+			out[i * 2 + 1] = src[i * static_cast<std::size_t>(channels_) + 1];
+		}
+	}
+	return got;
+}
+
+bool Decoder::seek(std::uint64_t frame)
+{
+	if (!is_open())
+		return false;
+	if (total_frames_ > 0 && frame > total_frames_)
+		frame = total_frames_;
+
+	switch (kind_)
+	{
+	case Kind::Wav:
+		return drwav_seek_to_pcm_frame(static_cast<drwav*>(file_), frame) != 0;
+	case Kind::Mp3:
+		return drmp3_seek_to_pcm_frame(static_cast<drmp3*>(file_), frame) != 0;
+	case Kind::Flac:
+		return drflac_seek_to_pcm_frame(static_cast<drflac*>(file_), frame) != 0;
+	case Kind::None:
+		return false;
+	}
+	return false;
+}
+
+} // namespace music::audio

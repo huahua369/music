@@ -1,0 +1,46 @@
+#pragma once
+
+#include <cstdint>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+namespace music::audio {
+
+// 统一解码接口：无论源格式如何，都向播放层输出 float32 立体声交错帧。
+// 源采样率与声道数通过查询接口获得，由调用方决定重采样策略。
+class Decoder {
+public:
+	Decoder();
+	~Decoder();
+
+	Decoder(const Decoder&) = delete;
+	Decoder& operator=(const Decoder&) = delete;
+	Decoder(Decoder&& other) noexcept;
+	Decoder& operator=(Decoder&& other) noexcept;
+
+	bool open(const std::filesystem::path& path, std::string* error = nullptr);
+	void close();
+	bool is_open() const { return kind_ != Kind::None; }
+
+	int sample_rate() const { return sample_rate_; }
+	int channels() const { return channels_; }
+	std::uint64_t total_frames() const { return total_frames_; }
+	double duration_ms() const;
+
+	// 读取并转换为双声道交错 float32。返回实际读取的帧数，0 表示结束或出错。
+	std::uint64_t read_stereo(float* out, std::uint64_t frames);
+	bool seek(std::uint64_t frame);
+
+private:
+	enum class Kind { None, Wav, Mp3, Flac };
+
+	Kind kind_ = Kind::None;
+	void* file_ = nullptr;
+	int sample_rate_ = 0;
+	int channels_ = 0;
+	std::uint64_t total_frames_ = 0;
+	std::vector<float> scratch_;
+};
+
+} // namespace music::audio

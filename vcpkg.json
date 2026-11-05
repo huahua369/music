@@ -11,6 +11,10 @@
       ]
     },
     {
+      "name": "drlibs",
+      "version>=": "2026-03-03"
+    },
+    {
       "name": "pkgconf"
     },
     {

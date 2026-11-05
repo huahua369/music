@@ -2,12 +2,18 @@
 //
 #include "VguiHost.h"
 
+#include "audio/AudioEngine.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <string>
 
 #include <vgui/backend/vgui_sdl3.h>
+#include <vgui/file_dialog.h>
 #include <vgui/vgui.h>
 
 namespace music::ui {
@@ -112,35 +118,229 @@ vgui_widget* add_nav_button(vgui_widget* parent, const char* text)
 }
 
 struct Shell {
+	music::audio::AudioEngine* audio = nullptr;
 	vgui_widget* play_button = nullptr;
 	vgui_widget* now_playing = nullptr;
 	vgui_widget* status = nullptr;
-	bool playing = false;
+	vgui_widget* seek = nullptr;
+	vgui_widget* time = nullptr;
+	vgui_widget* volume = nullptr;
+
+	bool seeking = false;
+	double slider_duration_ms = -1.0;
+	std::string shown_title;
+	std::string shown_status;
+	std::string shown_time;
+	std::string shown_play;
+	std::string notice;
+	Uint64 notice_until = 0;
 };
+
+std::string format_time(double ms)
+{
+	if (ms < 0.0 || !std::isfinite(ms))
+		ms = 0.0;
+
+	const long long total_seconds = static_cast<long long>(ms / 1000.0 + 0.5);
+	const long long hours = total_seconds / 3600;
+	const long long minutes = (total_seconds % 3600) / 60;
+	const long long seconds = total_seconds % 60;
+
+	char buffer[32];
+	if (hours > 0)
+		std::snprintf(buffer, sizeof(buffer), "%lld:%02lld:%02lld",
+			hours, minutes, seconds);
+	else
+		std::snprintf(buffer, sizeof(buffer), "%02lld:%02lld", minutes, seconds);
+	return buffer;
+}
+
+// vgui_widget_set_text() 会让控件重新排版；只在文本变化时写入。
+void set_text(vgui_widget* widget, std::string& cache, const std::string& text)
+{
+	if (cache == text)
+		return;
+	cache = text;
+	vgui_widget_set_text(widget, text.c_str());
+}
+
+void show_notice(Shell& shell, std::string text, Uint64 duration_ms = 2500)
+{
+	shell.notice = std::move(text);
+	shell.notice_until = SDL_GetTicks() + duration_ms;
+}
+
+void refresh_player(Shell& shell)
+{
+	if (!shell.audio)
+		return;
+
+	const music::audio::Snapshot snap = shell.audio->snapshot();
+
+	set_text(shell.now_playing, shell.shown_title,
+		snap.title.empty() ? "未在播放" : snap.title);
+
+	std::string status;
+	const bool notice_active =
+		!shell.notice.empty() && SDL_GetTicks() < shell.notice_until;
+	if (snap.state == music::audio::PlayerState::Error)
+		status = snap.error.empty() ? "播放出错" : "错误：" + snap.error;
+	else if (notice_active)
+		status = shell.notice;
+	else
+	{
+		switch (snap.state)
+		{
+		case music::audio::PlayerState::Stopped:
+			status = "选择一首歌曲开始";
+			break;
+		case music::audio::PlayerState::Loading:
+			status = "正在加载…";
+			break;
+		case music::audio::PlayerState::Playing:
+			status = "播放中";
+			break;
+		case music::audio::PlayerState::Paused:
+			status = "已暂停";
+			break;
+		case music::audio::PlayerState::Ended:
+			status = "播放结束";
+			break;
+		case music::audio::PlayerState::Error:
+			break;
+		}
+	}
+	set_text(shell.status, shell.shown_status, status);
+
+	const bool active = snap.state == music::audio::PlayerState::Playing ||
+		snap.state == music::audio::PlayerState::Loading;
+	set_text(shell.play_button, shell.shown_play,
+		active ? "暂停" : (snap.state == music::audio::PlayerState::Ended ? "重播" : "播放"));
+
+	if (snap.duration_ms > 0.0)
+	{
+		if (std::fabs(shell.slider_duration_ms - snap.duration_ms) > 0.5)
+		{
+			shell.slider_duration_ms = snap.duration_ms;
+			vgui_widget_set_range(shell.seek, 0.0f,
+				static_cast<float>(snap.duration_ms));
+		}
+		if (!shell.seeking)
+			vgui_widget_set_value(shell.seek,
+				static_cast<float>(std::clamp(snap.position_ms, 0.0, snap.duration_ms)));
+	}
+	else if (shell.slider_duration_ms != 0.0)
+	{
+		shell.slider_duration_ms = 0.0;
+		vgui_widget_set_range(shell.seek, 0.0f, 1.0f);
+		vgui_widget_set_value(shell.seek, 0.0f);
+	}
+
+	double shown_position = snap.position_ms;
+	if (shell.seeking && snap.duration_ms > 0.0)
+		shown_position = vgui_widget_get_value(shell.seek);
+	set_text(shell.time, shell.shown_time,
+		format_time(shown_position) + " / " + format_time(snap.duration_ms));
+}
+
+void pick_audio_file(Shell& shell)
+{
+	vgui::file_dialog_options options;
+	options.title = "打开音频文件";
+	options.accept_label = "打开";
+	options.cancel_label = "取消";
+	options.filters = {
+		{ "音频文件", "*.wav;*.mp3;*.flac" },
+		{ "所有文件", "*" },
+	};
+
+	Shell* target = &shell;
+	const bool shown = vgui::open_file(options,
+		[target](const vgui::file_dialog_result& result)
+		{
+			if (result.failed())
+			{
+				show_notice(*target, "打开文件失败：" + result.error, 4000);
+				return;
+			}
+			if (!result.ok())
+				return;
+			if (target->audio)
+				target->audio->play_file(result.path());
+		});
+	if (!shown)
+		show_notice(shell, "系统文件对话框不可用", 4000);
+}
+
+void on_open_click(vgui_widget* widget, const vgui_event* event, void* user)
+{
+	(void)widget;
+	if (event->type != VGUI_EVENT_CLICK)
+		return;
+	pick_audio_file(*static_cast<Shell*>(user));
+}
 
 void on_play_click(vgui_widget* widget, const vgui_event* event, void* user)
 {
 	(void)widget;
 	auto* shell = static_cast<Shell*>(user);
-	if (!shell || event->type != VGUI_EVENT_CLICK)
+	if (!shell || !shell->audio || event->type != VGUI_EVENT_CLICK)
 		return;
 
-	shell->playing = !shell->playing;
-	vgui_widget_set_text(shell->play_button, shell->playing ? "暂停" : "播放");
-	vgui_widget_set_text(shell->status, shell->playing ? "演示状态：播放中" : "演示状态：已暂停");
+	const music::audio::PlayerState state = shell->audio->snapshot().state;
+	if (state == music::audio::PlayerState::Stopped ||
+		state == music::audio::PlayerState::Error)
+	{
+		pick_audio_file(*shell);
+		return;
+	}
+	shell->audio->toggle_pause();
 }
 
 void on_scan_click(vgui_widget* widget, const vgui_event* event, void* user)
 {
 	(void)widget;
-	auto* shell = static_cast<Shell*>(user);
-	if (!shell || event->type != VGUI_EVENT_CLICK)
+	if (event->type != VGUI_EVENT_CLICK)
 		return;
-	vgui_widget_set_text(shell->status, "扫描功能将在曲库阶段接入");
+	show_notice(*static_cast<Shell*>(user), "曲库扫描将在曲库里程碑接入", 3000);
+}
+
+void on_seek_event(vgui_widget* widget, const vgui_event* event, void* user)
+{
+	auto* shell = static_cast<Shell*>(user);
+	if (!shell || !shell->audio)
+		return;
+
+	if (event->type == VGUI_EVENT_MOUSE_DOWN)
+	{
+		shell->seeking = true;
+	}
+	else if (event->type == VGUI_EVENT_VALUE_CHANGED && shell->seeking)
+	{
+		// 拖动期间只预览时间，松开后再真正 seek，避免反复清空音频队列。
+		const music::audio::Snapshot snap = shell->audio->snapshot();
+		set_text(shell->time, shell->shown_time,
+			format_time(vgui_widget_get_value(widget)) +
+			" / " + format_time(snap.duration_ms));
+	}
+	else if (event->type == VGUI_EVENT_MOUSE_UP && shell->seeking)
+	{
+		shell->seeking = false;
+		shell->audio->seek(vgui_widget_get_value(widget));
+	}
+}
+
+void on_volume_value(vgui_widget* widget, float value, void* user)
+{
+	(void)widget;
+	auto* shell = static_cast<Shell*>(user);
+	if (shell && shell->audio)
+		shell->audio->set_volume(value / 100.0f);
 }
 
 void build_shell(vgui_context* ui, Shell& shell)
-{	vgui_widget* root = vgui_root(ui);
+{
+	vgui_widget* root = vgui_root(ui);
 	vgui_widget_set_layout(root, VGUI_LAYOUT_COLUMN);
 	vgui_widget_set_align_items(root, VGUI_ALIGN_STRETCH);
 	vgui_widget_set_gap(root, 0.0f);
@@ -161,9 +361,15 @@ void build_shell(vgui_context* ui, Shell& shell)
 	vgui_widget* top_spacer = vgui_widget_add(top, VGUI_PANEL, nullptr);
 	vgui_widget_set_grow(top_spacer, 1.0f);
 
+	vgui_widget* open_button = vgui_widget_add(top, VGUI_BUTTON, "打开音频");
+	vgui_widget_set_size(open_button, 100.0f, 32.0f);
+	vgui_widget_set_rounding(open_button, 8.0f);
+	vgui_widget_on_event(open_button, on_open_click, &shell);
+
 	vgui_widget* scan_button = vgui_widget_add(top, VGUI_BUTTON, "扫描曲库");
 	vgui_widget_set_size(scan_button, 96.0f, 32.0f);
 	vgui_widget_set_rounding(scan_button, 8.0f);
+	vgui_widget_on_event(scan_button, on_scan_click, &shell);
 
 	// ---- 主体：侧边栏 + 内容区 ----
 	vgui_widget* body = vgui_widget_add(root, VGUI_PANEL, nullptr);
@@ -197,7 +403,7 @@ void build_shell(vgui_context* ui, Shell& shell)
 	vgui_widget_set_background(content, kBackground);
 
 	add_label(content, "欢迎使用 music", 28.0f, kText);
-	add_label(content, "vgui 已接管窗口、输入与 GPU 绘制。下一步接入音频内核与曲库。",
+	add_label(content, "本地播放已就绪：WAV / MP3 / FLAC，支持进度跳转与音量调节。",
 		14.0f, kMuted);
 
 	vgui_widget* card = vgui_widget_add(content, VGUI_PANEL, nullptr);
@@ -209,8 +415,14 @@ void build_shell(vgui_context* ui, Shell& shell)
 	vgui_widget_set_background(card, kCard);
 	vgui_widget_set_rounding(card, 12.0f);
 
-	add_label(card, "曲库为空", 20.0f, kText);
-	add_label(card, "点击右上角“扫描曲库”，或把音乐文件拖进窗口", 13.0f, kMuted);
+	add_label(card, "从本地文件开始播放", 20.0f, kText);
+	add_label(card, "支持 WAV / MP3 / FLAC，点击下方按钮选择文件", 13.0f, kMuted);
+
+	vgui_widget* card_open = vgui_widget_add(card, VGUI_BUTTON, "打开音频文件");
+	vgui_widget_set_size(card_open, 132.0f, 36.0f);
+	vgui_widget_set_margin(card_open, 0.0f, 10.0f, 0.0f, 0.0f);
+	vgui_widget_set_rounding(card_open, 8.0f);
+	vgui_widget_on_event(card_open, on_open_click, &shell);
 
 	// ---- 底部播放栏 ----
 	vgui_widget* bar = vgui_widget_add(root, VGUI_PANEL, nullptr);
@@ -239,22 +451,31 @@ void build_shell(vgui_context* ui, Shell& shell)
 	shell.now_playing = add_label(info, "未在播放", 15.0f, kText);
 	shell.status = add_label(info, "选择一首歌曲开始", 12.0f, kMuted);
 
-	vgui_widget* seek = vgui_widget_add(bar, VGUI_SLIDER, nullptr);
-	vgui_widget_set_size(seek, 220.0f, 20.0f);
-	vgui_widget_set_range(seek, 0.0f, 100.0f);
-	vgui_widget_set_step(seek, 0.1f);
-	vgui_widget_set_value(seek, 18.0f);
-	vgui_widget_set_accent(seek, kAccent);
+	shell.seek = vgui_widget_add(bar, VGUI_SLIDER, nullptr);
+	vgui_widget_set_size(shell.seek, 250.0f, 20.0f);
+	vgui_widget_set_range(shell.seek, 0.0f, 1.0f);
+	vgui_widget_set_step(shell.seek, 0.0f);
+	vgui_widget_set_value(shell.seek, 0.0f);
+	vgui_widget_set_accent(shell.seek, kAccent);
+	vgui_widget_on_event(shell.seek, on_seek_event, &shell);
 
-	vgui_widget* time = add_label(bar, "00:00 / 00:00", 12.0f, kMuted);
-	vgui_widget_set_size(time, 112.0f, 20.0f);
-	vgui_widget_set_text_align(time, 0.5f, 0.5f);
+	shell.time = add_label(bar, "00:00 / 00:00", 12.0f, kMuted);
+	vgui_widget_set_size(shell.time, 112.0f, 20.0f);
+	vgui_widget_set_text_align(shell.time, 0.5f, 0.5f);
+
+	add_label(bar, "音量", 12.0f, kMuted);
+	shell.volume = vgui_widget_add(bar, VGUI_SLIDER, nullptr);
+	vgui_widget_set_size(shell.volume, 96.0f, 20.0f);
+	vgui_widget_set_range(shell.volume, 0.0f, 100.0f);
+	vgui_widget_set_step(shell.volume, 1.0f);
+	vgui_widget_set_value(shell.volume, 80.0f);
+	vgui_widget_set_accent(shell.volume, kAccent);
+	vgui_widget_on_value(shell.volume, on_volume_value, &shell);
 
 	shell.play_button = vgui_widget_add(bar, VGUI_BUTTON, "播放");
 	vgui_widget_set_size(shell.play_button, 80.0f, 38.0f);
 	vgui_widget_set_rounding(shell.play_button, 8.0f);
 	vgui_widget_on_event(shell.play_button, on_play_click, &shell);
-	vgui_widget_on_event(scan_button, on_scan_click, &shell);
 }
 
 } // namespace
@@ -267,6 +488,7 @@ struct VguiHost::Impl {
 	os_window* window = nullptr;
 	vgui_context* ui = nullptr;
 	Shell shell;
+	music::audio::AudioEngine audio;
 	int width = 0;
 	int height = 0;
 	bool running = false;
@@ -277,7 +499,15 @@ struct VguiHost::Impl {
 	{
 		(void)ctx;
 		auto* self = static_cast<Impl*>(user);
-		if (self && down && key == 'Q' && (mods & VGUI_MOD_CTRL))
+		if (!self || !down)
+			return 0;
+
+		if ((mods & VGUI_MOD_CTRL) && (key == 'O' || key == 'o'))
+		{
+			pick_audio_file(self->shell);
+			return 1;
+		}
+		if ((mods & VGUI_MOD_CTRL) && (key == 'Q' || key == 'q'))
 		{
 			self->running = false;
 			return 1;
@@ -288,6 +518,7 @@ struct VguiHost::Impl {
 	void destroy()
 	{
 		running = false;
+		audio.shutdown();
 		if (!app)
 			return;
 
@@ -356,6 +587,7 @@ struct VguiHost::Impl {
 		}
 
 		vgui_update(ui, delta);
+		refresh_player(shell);
 
 		commands->clear(canvas);
 		commands->reset_clip(canvas, 1);
@@ -425,12 +657,29 @@ bool VguiHost::create(const char* title, int width, int height)
 
 	apply_theme(self.ui);
 	vgui_context_set_size(self.ui, width, height);
+	self.shell.audio = &self.audio;
 	build_shell(self.ui, self.shell);
 	vgui_context_add_key_handler(self.ui, &Impl::on_key, &self);
+
+	if (self.audio.initialize())
+	{
+		self.audio.set_volume(0.8f);
+	}
+	else
+	{
+		show_notice(self.shell, "音频设备初始化失败：" + self.audio.last_error(), 6000);
+	}
 
 	self.window->viewport->ui = self.ui;
 	self.running = true;
 	return true;
+}
+
+void VguiHost::play_file(const std::string& path)
+{
+	if (!impl_ || path.empty())
+		return;
+	impl_->audio.play_file(path);
 }
 
 int VguiHost::run(int max_frames)
@@ -457,7 +706,11 @@ int VguiHost::run(int max_frames)
 	}
 	if (max_frames > 0)
 	{
+		const music::audio::Snapshot snap = impl_->audio.snapshot();
 		std::printf("[smoke] rendered %d frames\n", frames);
+		std::printf("[smoke] audio %s %.0f/%.0f ms %s\n",
+			music::audio::to_string(snap.state), snap.position_ms,
+			snap.duration_ms, snap.title.c_str());
 		std::fflush(stdout);
 	}
 	return 0;
