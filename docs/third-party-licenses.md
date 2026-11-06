@@ -115,10 +115,10 @@ dist/LICENSES-MANIFEST.txt     # 清单与生成时间
 - [ ] 「关于」或 README 里写上 §4 的 FreeType 致谢原文
 - [ ] 注明 TagLib 版本与源码地址（MPL 的源码可得性要求）
 - [ ] 确认没有改动过 TagLib 源码；如有，公开那部分修改
-- [ ] 填好项目自身的 `LICENSE.txt`（当前还是 `[year] [fullname]` 模板占位符）
+- [x] 填好项目自身的 `LICENSE.txt`（已署名 `Copyright (c) 2026 hua`）
 
 ## 8. 已知缺口
 
-- `LICENSE.txt` 与 `third_party/vgui/LICENSE.txt`、`third_party/vgui/third_party/ovg/LICENSE.txt` 都还是 `[year] [fullname]` 占位符，发布前要补成真实年份与作者。
+- 无。三份自有 LICENSE（主仓库、vgui、ovg）均已署名 `Copyright (c) 2026 hua`。
 - vcpkg 的 `share/<pkg>/vcpkg.spdx.json` 里 `licenseDeclared` 全是 `NOASSERTION`，本文的许可字段取自各 port 的 `vcpkg.json`，属于上游声明而非法律审查。
 - 本机 `vulkan-loader`、`glslang`、`pkgconf` 的 port 未填 `license` 字段，表中按上游仓库的公开许可（Apache-2.0 / BSD-3-Clause / ISC）登记，正式对外发布前建议再核对一遍对应版本的 `COPYING`。
