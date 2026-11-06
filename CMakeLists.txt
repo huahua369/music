@@ -57,6 +57,14 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 # ---- 依赖 ----
 find_package(SDL3 CONFIG REQUIRED)
 
+# 曲库持久化使用 JSON 文件（nlohmann-json，header-only），不引入 SQLite。
+find_package(nlohmann_json CONFIG REQUIRED)
+
+# 真实音频标签（ID3 / Vorbis Comment / MP4 / FLAC）由 TagLib 读取。
+# 静态库在 INTERFACE_LINK_LIBRARIES 里引用 ZLIB::ZLIB，必须先解析该目标。
+find_package(ZLIB REQUIRED)
+find_package(taglib CONFIG REQUIRED)
+
 # dr_libs 是 header-only：dr_wav / dr_mp3 / dr_flac。
 find_path(DRLIBS_INCLUDE_DIR "dr_flac.h" REQUIRED)
 
@@ -78,12 +86,18 @@ add_executable(music
     "src/audio/Decoder.h"
     "src/playback/PlayQueue.cpp"
     "src/playback/PlayQueue.h"
+    "src/library/MetadataReader.cpp"
+    "src/library/MetadataReader.h"
+    "src/library/CoverArt.cpp"
+    "src/library/CoverArt.h"
+    "src/library/LibraryService.cpp"
+    "src/library/LibraryService.h"
     "src/ui/VguiHost.cpp"
     "src/ui/VguiHost.h")
 
 target_compile_features(music PRIVATE cxx_std_23)
 target_include_directories(music PRIVATE "${MUSIC_SOURCE_DIR}/src" ${DRLIBS_INCLUDE_DIR})
-target_link_libraries(music PRIVATE SDL3::SDL3 vgui::vgui)
+target_link_libraries(music PRIVATE SDL3::SDL3 vgui::vgui nlohmann_json::nlohmann_json TagLib::tag)
 
 # exe 的 PE 图标资源（assets/icons/app.ico 由 music_icon_tool 生成）。
 if(WIN32)

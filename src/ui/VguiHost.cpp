@@ -5,6 +5,7 @@
 #include "AppIcon.h"
 
 #include "audio/AudioEngine.h"
+#include "library/LibraryService.h"
 #include "playback/PlayQueue.h"
 
 #include <algorithm>
@@ -18,6 +19,7 @@
 #include <filesystem>
 #include <iterator>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -378,6 +380,47 @@ static vgui_texture* make_glyph_icon(vgui_context* ui, IconKind kind)
 	return vgui_texture_create(ui, &desc);
 }
 
+// 播放栏「无封面」占位：52×52 白色音符（alpha 覆盖度），运行时由 tint 染色。
+// 真实封面与占位共用同一个 VGUI_IMAGE，只切换纹理，避免 hidden 控件的布局歧义。
+static vgui_texture* make_note_placeholder(vgui_context* ui)
+{
+	constexpr int N = 52;
+	std::vector<std::uint8_t> px(static_cast<std::size_t>(N) * N * 4, 0);
+	for (int y = 0; y < N; ++y)
+	{
+		for (int x = 0; x < N; ++x)
+		{
+			const float fx = x + 0.5f, fy = y + 0.5f;
+			// 符头（略倾斜的椭圆）
+			const float dx = fx - 20.0f, dy = fy - 35.0f;
+			const float rx = dx * 0.866f + dy * 0.5f;
+			const float ry = -dx * 0.5f + dy * 0.866f;
+			const float head = 1.0f - (rx * rx / 56.25f + ry * ry / 30.25f);
+			// 符干
+			const float stem = (fx >= 25.5f && fx <= 28.5f &&
+				fy >= 11.0f && fy <= 35.0f) ? 1.0f : 0.0f;
+			// 符旗（斜带）
+			float flag = 0.0f;
+			if (fx >= 27.0f && fx <= 42.0f && fy >= 9.0f && fy <= 25.0f)
+			{
+				const float d = std::fabs((fy - 11.0f) - (fx - 28.0f) * 0.72f);
+				flag = std::clamp(2.5f - d, 0.0f, 1.0f);
+			}
+			const float cov = std::clamp(std::max({ head, stem, flag }), 0.0f, 1.0f);
+			auto* p = &px[(static_cast<std::size_t>(y) * N + x) * 4];
+			p[0] = p[1] = p[2] = 255;
+			p[3] = static_cast<std::uint8_t>(cov * 255.0f);
+		}
+	}
+	vgui_texture_desc desc = {};
+	desc.width = N;
+	desc.height = N;
+	desc.stride = N * 4;
+	desc.format = VGUI_TEXTURE_FORMAT_RGBA8;
+	desc.pixels = px.data();
+	return vgui_texture_create(ui, &desc);
+}
+
 // ---- 示例占位数据（真实曲库与元数据在 M3 接入）----
 struct DemoAlbum {
 	const char* title;
@@ -672,6 +715,11 @@ struct Shell {
 	vgui_texture* icon_repeat = nullptr;
 	vgui_texture* icon_speaker = nullptr;
 
+	// 专辑封面纹理：由 CPU 缩略图创建，按缓存文件名复用，跨页面/主题重建保留。
+	std::unordered_map<std::string, vgui_texture*> cover_textures;
+	vgui_texture* cover_placeholder = nullptr; // 无封面时的 ♪ 纹理
+	vgui_widget* player_cover = nullptr;      // 播放栏 52×52 的 VGUI_IMAGE
+
 	// 队列页专用控件（非队列页时置空，避免悬空引用）。
 	vgui_widget* empty_card = nullptr;
 	vgui_widget* queue_panel = nullptr;
@@ -685,6 +733,11 @@ struct Shell {
 
 	music::playback::PlayQueue queue;
 	std::vector<std::string> pending_paths;
+
+	// 曲库服务（M3）：跨页面/主题重建持久存在，不随控件销毁而丢失。
+	music::library::LibraryService library;
+	// 当前歌曲页可见曲目（过滤后）的 track id 列表，激活/菜单时据此取真实曲目。
+	std::vector<std::uint64_t> song_view;
 
 	bool seeking = false;
 	double pending_seek_ms = -1.0;
@@ -706,9 +759,37 @@ struct Shell {
 	std::string shown_time_total;
 	int shown_play_icon = -1;  // 0=播放三角, 1=暂停双竖条；避免逐帧重设纹理
 	std::string shown_queue_count;
+	std::string shown_cover;   // 播放栏当前封面 key，避免逐帧重设纹理
 	std::string notice;
 	Uint64 notice_until = 0;
 };
+
+// 缩略图 key → vgui 纹理。纹理属于 context，与控件树生命周期无关，
+// 所以页面切换 / 主题重建都不需要重新创建。载入失败也记入 map（nullptr），
+// 避免每次重建都重复读盘。
+static vgui_texture* cover_texture(Shell& shell, const std::string& key)
+{
+	if (key.empty() || !shell.ui)
+		return nullptr;
+	const auto it = shell.cover_textures.find(key);
+	if (it != shell.cover_textures.end())
+		return it->second;
+
+	vgui_texture* tex = nullptr;
+	const music::library::RgbaImage img = shell.library.covers().load(key);
+	if (!img.empty())
+	{
+		vgui_texture_desc desc = {};
+		desc.width = img.width;
+		desc.height = img.height;
+		desc.stride = img.width * 4;
+		desc.format = VGUI_TEXTURE_FORMAT_RGBA8;
+		desc.pixels = img.pixels.data();
+		tex = vgui_texture_create(shell.ui, &desc);
+	}
+	shell.cover_textures.emplace(key, tex);
+	return tex;
+}
 
 // 创建一次全部字形纹理（白字 + alpha，运行时由 image tint 染色）。
 // 纹理随进程生命周期存活，跨页面切换复用，不随控件销毁。
@@ -731,6 +812,7 @@ static void create_icons(Shell& shell, vgui_context* ui)
 	shell.icon_next = make_glyph_icon(ui, IconKind::Next);
 	shell.icon_repeat = make_glyph_icon(ui, IconKind::Repeat);
 	shell.icon_speaker = make_glyph_icon(ui, IconKind::Speaker);
+	shell.cover_placeholder = make_note_placeholder(ui);
 }
 
 std::string format_time(double ms)
@@ -867,6 +949,24 @@ void refresh_player(Shell& shell)
 
 	set_text(shell.now_playing, shell.shown_title,
 		snap.title.empty() ? "未在播放" : snap.title);
+
+	// 播放栏封面：按当前队列项的真实路径查曲库，仅在 key 变化时换纹理。
+	std::string cover_key;
+	if (const auto* cur = shell.queue.current())
+		if (const auto* t = shell.library.find_by_path(cur->path))
+			cover_key = t->cover;
+	if (cover_key != shell.shown_cover)
+	{
+		shell.shown_cover = cover_key;
+		vgui_texture* tex = cover_texture(shell, cover_key);
+		if (shell.player_cover)
+		{
+			vgui_image_set_texture(shell.player_cover,
+				tex ? tex : shell.cover_placeholder);
+			vgui_image_set_tint(shell.player_cover,
+				tex ? static_cast<vgui_color>(0xFFFFFFFFu) : kAccent);
+		}
+	}
 
 	std::string status;
 	const bool notice_active =
@@ -1114,7 +1214,30 @@ void on_scan_click(vgui_widget* widget, const vgui_event* event, void* user)
 	(void)widget;
 	if (event->type != VGUI_EVENT_CLICK)
 		return;
-	show_notice(*static_cast<Shell*>(user), "曲库扫描将在曲库里程碑（M3）接入", 3000);
+	auto* shell = static_cast<Shell*>(user);
+	vgui::file_dialog_options options;
+	options.title = "选择音乐文件夹";
+	options.accept_label = "扫描此文件夹";
+	options.cancel_label = "取消";
+	options.allow_many = true;
+	Shell* target = shell;
+	const bool shown = vgui::select_folder(options,
+		[target](const vgui::file_dialog_result& result)
+		{
+			if (result.failed())
+			{
+				show_notice(*target, "打开文件夹失败：" + result.error, 4000);
+				return;
+			}
+			if (!result.ok())
+				return;
+			for (const auto& p : result.paths)
+				target->library.add_folder(p);
+			target->library.scan_async();
+			show_notice(*target, "正在扫描曲库…", 2000);
+		});
+	if (!shown)
+		show_notice(*shell, "系统文件夹对话框不可用", 4000);
 }
 
 void on_seek_event(vgui_widget* widget, const vgui_event* event, void* user)
@@ -1366,6 +1489,13 @@ void on_track_menu_activate(vgui_widget* menu, vgui_item_id item, void* user)
 	case kMenuPlay:
 		if (t.queue_index != music::playback::PlayQueue::npos)
 			play_queue_index(*shell, t.queue_index);
+		else if (!t.path.empty())
+		{
+			// 曲库里的曲目（尚未入队）：直接入队并播放。
+			shell->queue.clear();
+			shell->queue.add(t.path);
+			play_queue_index(*shell, 0);
+		}
 		break;
 
 	case kMenuPlayNext:
@@ -1570,6 +1700,81 @@ vgui_widget* make_album_card(vgui_widget* parent, Shell& shell, const DemoAlbum&
 	return card;
 }
 
+// 由标题哈希得到稳定的封面底色（暂无真实封面，先用柔和纯色占位）。
+static vgui_color album_color(const std::string& key)
+{
+	std::uint32_t h = 2166136261u;
+	for (unsigned char c : key)
+	{
+		h ^= c;
+		h *= 16777619u;
+	}
+	const float hue = static_cast<float>(h % 360) / 360.0f;
+	const float s = 0.42f, l = 0.55f;
+	const float c = (1.0f - std::fabs(2.0f * l - 1.0f)) * s;
+	const float x = c * (1.0f - std::fabs(std::fmod(hue * 6.0f, 2.0f) - 1.0f));
+	const float m = l - c / 2.0f;
+	float r, g, b;
+	if (hue < 1.0f / 6)      { r = c; g = x; b = 0; }
+	else if (hue < 2.0f / 6) { r = x; g = c; b = 0; }
+	else if (hue < 3.0f / 6) { r = 0; g = c; b = x; }
+	else if (hue < 4.0f / 6) { r = 0; g = x; b = c; }
+	else if (hue < 5.0f / 6) { r = x; g = 0; b = c; }
+	else                      { r = c; g = 0; b = x; }
+	const int R = static_cast<int>((r + m) * 255.0f + 0.5f);
+	const int G = static_cast<int>((g + m) * 255.0f + 0.5f);
+	const int B = static_cast<int>((b + m) * 255.0f + 0.5f);
+	return static_cast<vgui_color>(0xFF000000u |
+		(static_cast<std::uint32_t>(R) << 16) |
+		(static_cast<std::uint32_t>(G) << 8) |
+		static_cast<std::uint32_t>(B));
+}
+
+// 真实专辑卡：有缩略图时叠 VGUI_IMAGE，没有则保留哈希底色 + ♪。
+vgui_widget* make_album_card(vgui_widget* parent, Shell& shell,
+	const music::library::AlbumRef& album, float size)
+{
+	vgui_widget* card = vgui_widget_add(parent, VGUI_PANEL, nullptr);
+	vgui_widget_set_layout(card, VGUI_LAYOUT_COLUMN);
+	vgui_widget_set_align_items(card, VGUI_ALIGN_CENTER);
+	vgui_widget_set_gap(card, 8.0f);
+	vgui_widget_set_size(card, size, 0.0f);
+
+	vgui_widget* art = vgui_widget_add(card, VGUI_PANEL, nullptr);
+	vgui_widget_set_layout(art, VGUI_LAYOUT_COLUMN);
+	vgui_widget_set_align_items(art, VGUI_ALIGN_CENTER);
+	vgui_widget_set_justify(art, VGUI_JUSTIFY_CENTER);
+	vgui_widget_set_padding(art, 0.0f, 0.0f, 0.0f, 0.0f);
+	vgui_widget_set_gap(art, 0.0f);
+	vgui_widget_set_size(art, size, size);
+	vgui_widget_set_rounding(art, kRadiusCover);
+	vgui_widget_set_background(art, album_color(album.title));
+
+	// CPU 缩略图纹理必须挂在显式的 VGUI_IMAGE 上（PANEL 只画底色）。
+	if (vgui_texture* tex = cover_texture(shell, album.cover))
+	{
+		vgui_widget* img = vgui_widget_add(art, VGUI_IMAGE, nullptr);
+		vgui_widget_set_size(img, size, size);
+		vgui_widget_set_rounding(img, kRadiusCover);
+		vgui_image_set_texture(img, tex);
+		vgui_image_set_fit(img, VGUI_IMAGE_FIT_COVER);
+		vgui_widget_set_border(img, kTransparent, 0.0f);
+		vgui_widget_set_input_enabled(img, 0);
+	}
+	else
+	{
+		add_label(art, "♪", 28.0f, kAccent);
+	}
+
+	vgui_widget* t = add_label(card, album.title.c_str(), 14.0f, kText);
+	vgui_widget_set_max_size(t, size, 0.0f);
+	add_label(card, album.artist.c_str(), 12.0f, kMuted);
+
+	CardTarget* ct = new CardTarget{ &shell, album.title };
+	vgui_widget_on_event(card, on_card_click, ct);
+	return card;
+}
+
 void add_table_row(vgui_widget* parent, const char* cols[4], bool header)
 {
 	vgui_widget* row = vgui_widget_add(parent, VGUI_PANEL, nullptr);
@@ -1646,8 +1851,17 @@ void build_home(Shell& shell)
 {
 	vgui_widget* c = shell.content;
 	add_label(c, greeting_now().c_str(), 24.0f, kText);
+
+	if (shell.library.tracks().empty())
+	{
+		add_label(c, shell.library.folders().empty()
+			? "还没有音乐。点击右上角「扫描曲库」，选择你的音乐文件夹即可载入真实曲库。"
+			: "正在扫描曲库…", 14.0f, kMuted);
+		return;
+	}
 	add_label(c, "继续上次的聆听，或从曲库中挑一张专辑", 14.0f, kMuted);
 
+	// 最近播放（M3 暂以专辑网格占位，播放历史在 M4 接入）。
 	vgui_widget* rp_head = vgui_widget_add(c, VGUI_PANEL, nullptr);
 	vgui_widget_set_layout(rp_head, VGUI_LAYOUT_ROW);
 	vgui_widget_set_align_items(rp_head, VGUI_ALIGN_CENTER);
@@ -1660,13 +1874,16 @@ void build_home(Shell& shell)
 	LinkTarget* albums_target = new LinkTarget{ &shell, Page::Albums };
 	add_link_button(rp_head, "查看全部", on_link_click, albums_target);
 
+	const auto albums = shell.library.albums();
 	vgui_widget* cards = vgui_widget_add(c, VGUI_PANEL, nullptr);
 	vgui_widget_set_layout(cards, VGUI_LAYOUT_ROW);
 	vgui_widget_set_align_items(cards, VGUI_ALIGN_START);
 	vgui_widget_set_gap(cards, 16.0f);
-	for (const DemoAlbum& a : kDemoAlbums)
-		make_album_card(cards, shell, a, 140.0f);
+	const int album_limit = (albums.size() > 4) ? 4 : static_cast<int>(albums.size());
+	for (int i = 0; i < album_limit; ++i)
+		make_album_card(cards, shell, albums[i], 140.0f);
 
+	// 最近添加
 	vgui_widget* ra_head = vgui_widget_add(c, VGUI_PANEL, nullptr);
 	vgui_widget_set_layout(ra_head, VGUI_LAYOUT_ROW);
 	vgui_widget_set_align_items(ra_head, VGUI_ALIGN_CENTER);
@@ -1679,6 +1896,7 @@ void build_home(Shell& shell)
 	LinkTarget* songs_target = new LinkTarget{ &shell, Page::Songs };
 	add_link_button(ra_head, "查看全部", on_link_click, songs_target);
 
+	const auto recent = shell.library.recently_added(6);
 	vgui_widget* table = vgui_widget_add(c, VGUI_PANEL, nullptr);
 	vgui_widget_set_layout(table, VGUI_LAYOUT_COLUMN);
 	vgui_widget_set_align_items(table, VGUI_ALIGN_STRETCH);
@@ -1688,21 +1906,89 @@ void build_home(Shell& shell)
 	const char* header[4] = { "标题", "艺术家", "专辑", "时长" };
 	add_table_row(table, header, true);
 	add_hairline(table);
-	for (std::size_t i = 0; i < std::size(kDemoTracks); ++i)
+	for (std::size_t i = 0; i < recent.size(); ++i)
 	{
-		const DemoTrack& t = kDemoTracks[i];
-		const char* row[4] = { t.title, t.artist, t.album, t.duration };
+		const music::library::Track& t = *recent[i];
+		const std::string dur = format_time(t.duration_ms);
+		const char* row[4] = { t.title.c_str(), t.artist.c_str(),
+			t.album.c_str(), dur.c_str() };
 		add_table_row(table, row, false);
-		if (i + 1 < std::size(kDemoTracks))
+		if (i + 1 < recent.size())
 			add_hairline(table);
 	}
+}
+
+// 从当前歌曲页可见列表（已过滤）重建播放队列，并从 clicked_id 对应的曲目开始播放。
+void replace_queue_with_library(Shell& shell, std::uint64_t clicked_id)
+{
+	std::vector<std::string> paths;
+	paths.reserve(shell.song_view.size());
+	for (std::uint64_t id : shell.song_view)
+	{
+		if (const auto* t = shell.library.find_by_id(id))
+			paths.push_back(t->path);
+	}
+	shell.queue.clear();
+	for (auto& p : paths)
+		shell.queue.add(std::move(p));
+	// 在可见列表中定位被点击的曲目，作为播放起点。
+	std::size_t pos = 0;
+	for (std::uint64_t id : shell.song_view)
+	{
+		if (id == clicked_id)
+			break;
+		++pos;
+	}
+	if (!shell.queue.empty())
+		play_queue_index(shell, std::min(pos, shell.queue.size() - 1));
+}
+
+// 歌曲页双击：替换队列并播放。列表项 user 存的是 track id。
+void on_library_song_activate(vgui_widget* widget, vgui_item_id item, void* user)
+{
+	auto* shell = static_cast<Shell*>(user);
+	const auto raw = reinterpret_cast<std::uintptr_t>(
+		vgui_list_get_item_user(widget, item));
+	if (raw == 0)
+		return;
+	replace_queue_with_library(*shell, static_cast<std::uint64_t>(raw));
+}
+
+// 歌曲页右键：取真实曲目路径，打开与队列行一致的功能菜单。
+void on_library_song_context(vgui_widget* widget, const vgui_event* event, void* user)
+{
+	if (!event || event->type != VGUI_EVENT_MOUSE_DOWN || event->button != 3 || !event->item)
+		return;
+	auto* shell = static_cast<Shell*>(user);
+	const auto raw = reinterpret_cast<std::uintptr_t>(
+		vgui_list_get_item_user(widget, event->item));
+	if (raw == 0)
+		return;
+	const auto* t = shell->library.find_by_id(static_cast<std::uint64_t>(raw));
+	if (!t)
+		return;
+	MenuTarget m;
+	m.title = t->title;
+	m.detail = t->artist + " · " + t->album;
+	m.path = t->path;
+	open_track_menu(*shell, widget, event->x, event->y, std::move(m));
 }
 
 void build_songs(Shell& shell)
 {
 	vgui_widget* c = shell.content;
 	add_label(c, "歌曲", 24.0f, kText);
-	add_label(c, "示例数据：真实曲库、元数据与搜索将在 M3 接入", 13.0f, kMuted);
+
+	const auto& all = shell.library.tracks();
+	if (all.empty())
+	{
+		add_label(c,
+			shell.library.folders().empty()
+				? "点击右上角「扫描曲库」选择音乐文件夹，即可载入真实歌曲"
+				: "正在扫描曲库…",
+			13.0f, kMuted);
+		return;
+	}
 
 	vgui_widget* list = vgui_widget_add(c, VGUI_LIST, nullptr);
 	// 列表默认宽度来自 style.list.req_width(220)，只设 grow 不会横向拉伸。
@@ -1710,35 +1996,44 @@ void build_songs(Shell& shell)
 	vgui_widget_set_size(list, 0.0f, 0.0f);
 	vgui_widget_set_grow(list, 1.0f);
 	vgui_list_set_selection_mode(list, VGUI_SELECTION_SINGLE);
-	vgui_list_set_empty_text(list, "还没有歌曲");
+	vgui_list_set_empty_text(list, "没有匹配的歌曲");
 
 	const std::string q = shell.search_query;
-	for (const DemoTrack& t : kDemoTracks)
+	shell.song_view.clear();
+	for (const music::library::Track* t : shell.library.search(q))
 	{
-		const std::string hay = to_lower(std::string(t.title) + t.artist + t.album);
-		if (!q.empty() && hay.find(q) == std::string::npos)
-			continue;
-		std::string detail = std::string(t.artist) + " · " + t.album + " · " + t.duration;
-		vgui_list_add_item(list, t.title, nullptr);
-		vgui_list_set_item_detail(list,
-			vgui_list_get_item_at(list, vgui_list_get_count(list) - 1),
-			detail.c_str());
+		shell.song_view.push_back(t->id);
+		const std::string detail =
+			t->artist + " · " + t->album + " · " + format_time(t->duration_ms);
+		const vgui_item_id item = vgui_list_add_item(
+			list, t->title.c_str(), reinterpret_cast<void*>(t->id));
+		vgui_list_set_item_detail(list, item, detail.c_str());
 	}
-	vgui_list_on_activate(list, on_demo_activate, &shell);
-	vgui_widget_on_event(list, on_demo_context, &shell);
+	vgui_list_on_activate(list, on_library_song_activate, &shell);
+	vgui_widget_on_event(list, on_library_song_context, &shell);
 }
+
 void build_albums(Shell& shell)
 {
 	vgui_widget* c = shell.content;
 	add_label(c, "专辑", 24.0f, kText);
-	add_label(c, "封面网格；点击专辑查看详情（M3 接入）", 13.0f, kMuted);
+
+	const auto albums = shell.library.albums();
+	if (albums.empty())
+	{
+		add_label(c, shell.library.folders().empty()
+			? "点击「扫描曲库」载入音乐后，这里会显示专辑网格"
+			: "正在扫描曲库…", 13.0f, kMuted);
+		return;
+	}
+	add_label(c, "点击专辑查看详情（M3 接入）", 13.0f, kMuted);
 
 	vgui_widget* grid = vgui_widget_add(c, VGUI_PANEL, nullptr);
 	vgui_widget_set_layout(grid, VGUI_LAYOUT_WRAP);
 	vgui_widget_set_align_items(grid, VGUI_ALIGN_START);
 	vgui_widget_set_gap(grid, 16.0f);
 	vgui_widget_set_grow(grid, 1.0f);
-	for (const DemoAlbum& a : kDemoAlbums)
+	for (const auto& a : albums)
 		make_album_card(grid, shell, a, 140.0f);
 }
 
@@ -1746,21 +2041,23 @@ void build_artists(Shell& shell)
 {
 	vgui_widget* c = shell.content;
 	add_label(c, "艺术家", 24.0f, kText);
-	add_label(c, "艺术家列表；详情页在 M3 接入", 13.0f, kMuted);
+
+	const auto artists = shell.library.artists();
+	if (artists.empty())
+	{
+		add_label(c, shell.library.folders().empty()
+			? "点击「扫描曲库」载入音乐后，这里会显示艺术家列表"
+			: "正在扫描曲库…", 13.0f, kMuted);
+		return;
+	}
+	add_label(c, "详情页在 M3 接入", 13.0f, kMuted);
 
 	vgui_widget* list = vgui_widget_add(c, VGUI_LIST, nullptr);
 	vgui_widget_set_grow(list, 1.0f);
 	vgui_list_set_selection_mode(list, VGUI_SELECTION_SINGLE);
 	vgui_list_set_empty_text(list, "暂无艺术家");
-	std::vector<std::string> seen;
-	for (const DemoAlbum& a : kDemoAlbums)
-	{
-		bool dup = false;
-		for (const auto& s : seen) if (s == a.artist) { dup = true; break; }
-		if (dup) continue;
-		seen.push_back(a.artist);
-		vgui_list_add_item(list, a.artist, nullptr);
-	}
+	for (const auto& a : artists)
+		vgui_list_add_item(list, a.name.c_str(), nullptr);
 	vgui_list_on_activate(list, on_simple_activate, &shell);
 }
 
@@ -1847,7 +2144,19 @@ void build_settings(Shell& shell)
 {
 	vgui_widget* c = shell.content;
 	add_label(c, "设置", 24.0f, kText);
-	add_label(c, "主题切换即时生效；其余选项为占位，持久化在 M7 接入", 13.0f, kMuted);
+	add_label(c, "曲库与扫描结果保存在 JSON 文件；其余选项为占位", 13.0f, kMuted);
+
+	// 曲库：让用户直观看到持久化是否生效（数量、目录、数据文件位置）。
+	vgui_widget* lib = add_section_card(c, "曲库");
+	const std::string summary = "已入库 " +
+		std::to_string(shell.library.tracks().size()) + " 首 · " +
+		std::to_string(shell.library.folders().size()) + " 个目录";
+	add_label(lib, summary.c_str(), 14.0f, kText);
+	const std::string path = "数据文件：" +
+		music::library::path_to_utf8(shell.library.storage_path());
+	vgui_widget* path_label = add_label(lib, path.c_str(), 12.0f, kMuted);
+	vgui_widget_set_max_size(path_label, 620.0f, 0.0f);
+	add_label(lib, "扫描后自动写入，重启自动恢复；另有 .bak 备份", 12.0f, kMuted);
 
 	vgui_widget* appear = add_section_card(c, "外观");
 	add_switch_row(appear, "暗色主题", shell.dark, on_theme_toggle, &shell, false);
@@ -2022,10 +2331,20 @@ void build_player_bar(vgui_context* ui, Shell& shell)
 	vgui_widget_set_layout(cover, VGUI_LAYOUT_COLUMN);
 	vgui_widget_set_align_items(cover, VGUI_ALIGN_CENTER);
 	vgui_widget_set_justify(cover, VGUI_JUSTIFY_CENTER);
+	vgui_widget_set_padding(cover, 0.0f, 0.0f, 0.0f, 0.0f);
+	vgui_widget_set_gap(cover, 0.0f);
 	vgui_widget_set_size(cover, 52.0f, 52.0f);
 	vgui_widget_set_background(cover, pick(0xFF233046, 0xFFDCE7FF));
 	vgui_widget_set_rounding(cover, kRadiusCover);
-	add_label(cover, "♪", 22.0f, kAccent);
+
+	shell.player_cover = vgui_widget_add(cover, VGUI_IMAGE, nullptr);
+	vgui_widget_set_size(shell.player_cover, 52.0f, 52.0f);
+	vgui_widget_set_rounding(shell.player_cover, kRadiusCover);
+	vgui_image_set_texture(shell.player_cover, shell.cover_placeholder);
+	vgui_image_set_tint(shell.player_cover, kAccent);
+	vgui_image_set_fit(shell.player_cover, VGUI_IMAGE_FIT_COVER);
+	vgui_widget_set_border(shell.player_cover, kTransparent, 0.0f);
+	vgui_widget_set_input_enabled(shell.player_cover, 0);
 
 	vgui_widget* info = vgui_widget_add(left, VGUI_PANEL, nullptr);
 	vgui_widget_set_layout(info, VGUI_LAYOUT_COLUMN);
@@ -2197,6 +2516,7 @@ void reset_ui_refs(Shell& shell)
 	shell.repeat_button = nullptr;
 	shell.content = nullptr;
 	shell.search_edit = nullptr;
+	shell.player_cover = nullptr;
 	for (NavRow& r : shell.nav_rows)
 	{
 		r.row = nullptr;
@@ -2219,6 +2539,7 @@ void reset_ui_refs(Shell& shell)
 	}
 
 	shell.shown_title.clear();
+	shell.shown_cover.clear();
 	shell.shown_status.clear();
 	shell.shown_time_cur.clear();
 	shell.shown_time_total.clear();
@@ -2421,6 +2742,25 @@ struct VguiHost::Impl {
 		}
 
 		vgui_update(ui, delta);
+		// 后台扫描完成后，刷新当前页并提示；同时请求重建以免停留在空状态。
+		if (shell.library.consume_dirty())
+		{
+			const auto stats = shell.library.last_scan_stats();
+			std::string msg = "曲库已保存：" +
+				std::to_string(shell.library.tracks().size()) + " 首";
+			if (stats.added || stats.updated || stats.removed)
+			{
+				msg += "（新增 " + std::to_string(stats.added) +
+					" / 更新 " + std::to_string(stats.updated) +
+					" / 移除 " + std::to_string(stats.removed) + "）";
+			}
+			else if (stats.unchanged)
+			{
+				msg += "（全部未变化，已复用）";
+			}
+			show_notice(shell, msg, 3500);
+			shell.pending_ui_rebuild = true;
+		}
 		// 需要重建 UI 的操作（如切换主题）推迟到这里执行：此时已脱离事件
 		// 回调栈，销毁旧控件是安全的。
 		if (shell.pending_ui_rebuild)
@@ -2504,6 +2844,14 @@ bool VguiHost::create(const char* title, int width, int height)
 	vgui_context_set_size(self.ui, width, height);
 	self.shell.audio = &self.audio;
 	create_icons(self.shell, self.ui);
+	// 启动即从 JSON 恢复曲库与目录；文件不存在/损坏时保持空曲库，不阻塞启动。
+	if (self.shell.library.load())
+	{
+		std::printf("[library] restored %zu tracks from %s\n",
+			self.shell.library.tracks().size(),
+			music::library::path_to_utf8(
+				self.shell.library.storage_path()).c_str());
+	}
 	build_layout(self.ui, self.shell);
 	vgui_context_add_key_handler(self.ui, &Impl::on_key, &self);
 

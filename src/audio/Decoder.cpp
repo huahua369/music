@@ -1,5 +1,11 @@
-// Decoder.cpp: 基于 dr_libs 的 MP3 / FLAC / WAV 解码实现。
+// Decoder.cpp: 基于 dr_libs 的 WAV / MP3 / FLAC 与 stb_vorbis 的 OGG 解码实现。
 #include "Decoder.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <cstring>
+#include <limits>
 
 #define DR_WAV_IMPLEMENTATION
 #define DR_MP3_IMPLEMENTATION
@@ -8,12 +14,41 @@
 #include <dr_mp3.h>
 #include <dr_wav.h>
 
-#include <algorithm>
-#include <cctype>
-#include <cstring>
+// stb_vorbis 是 header-only（vcpkg 的 stb 端口直接提供 .c）。在本 TU 内展开实现；
+// 不定义 STB_VORBIS_NO_STDIO，以便用 FILE* 流式读取（大文件无需整块载入内存）。
+// 其实现内部有一处 MSVC 的 C4701 误报，仅在这个 include 期间关闭，不影响本项目代码。
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4701)
+#endif
+#define STB_VORBIS_IMPLEMENTATION
+#include <stb_vorbis.c>
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 
 namespace music::audio {
 namespace {
+
+// OGG 句柄：stb_vorbis 以 close_on_free=0 打开，FILE* 由 Decoder 自己持有并释放，
+// 避免「打开失败时谁负责 fclose」的歧义。
+struct OggHandle {
+	stb_vorbis* decoder = nullptr;
+	FILE* file = nullptr;
+};
+
+FILE* open_binary_file(const std::filesystem::path& path)
+{
+#if defined(_WIN32)
+	FILE* f = nullptr;
+	// MSVC 下 path.c_str() 是 const wchar_t*，中文/Unicode 路径不走本地代码页。
+	if (_wfopen_s(&f, path.c_str(), L"rb") != 0)
+		return nullptr;
+	return f;
+#else
+	return std::fopen(path.c_str(), "rb");
+#endif
+}
 
 std::string lower_extension(const std::filesystem::path& path)
 {
@@ -156,6 +191,32 @@ bool Decoder::open(const std::filesystem::path& path, std::string* error)
 		channels_ = static_cast<int>(flac->channels);
 		total_frames_ = flac->totalPCMFrameCount;
 	}
+	else if (ext == ".ogg" || ext == ".oga")
+	{
+		FILE* f = open_binary_file(path);
+		if (!f)
+		{
+			set_error(error, "无法打开 OGG 文件");
+			return false;
+		}
+		int vorbis_error = 0;
+		stb_vorbis* vorbis = stb_vorbis_open_file(f, 0, &vorbis_error, nullptr);
+		if (!vorbis)
+		{
+			std::fclose(f);
+			set_error(error, "无法解析 OGG Vorbis 文件");
+			return false;
+		}
+		const stb_vorbis_info info = stb_vorbis_get_info(vorbis);
+		auto* handle = new OggHandle{ vorbis, f };
+		kind_ = Kind::Ogg;
+		file_ = handle;
+		sample_rate_ = static_cast<int>(info.sample_rate);
+		channels_ = info.channels;
+		total_frames_ = stb_vorbis_stream_length_in_samples(vorbis);
+		// 计算总长度会移动解码位置，显式回到开头。
+		stb_vorbis_seek_start(vorbis);
+	}
 	else
 	{
 		set_error(error, "暂不支持该音频格式: " + ext);
@@ -206,6 +267,19 @@ void Decoder::close()
 		if (file_)
 			drflac_close(static_cast<drflac*>(file_));
 		break;
+	case Kind::Ogg:
+	{
+		auto* handle = static_cast<OggHandle*>(file_);
+		if (handle)
+		{
+			if (handle->decoder)
+				stb_vorbis_close(handle->decoder);
+			if (handle->file)
+				std::fclose(handle->file);
+			delete handle;
+		}
+		break;
+	}
 	case Kind::None:
 		break;
 	}
@@ -243,6 +317,17 @@ std::uint64_t Decoder::read_stereo(float* out, std::uint64_t frames)
 	case Kind::Flac:
 		got = drflac_read_pcm_frames_f32(static_cast<drflac*>(file_), frames, scratch_.data());
 		break;
+	case Kind::Ogg:
+	{
+		// 返回的是「每声道样本数」，即帧数；num_floats 是总共要写的 float 数。
+		const std::size_t cap = std::min<std::size_t>(
+			scratch_.size(), static_cast<std::size_t>(std::numeric_limits<int>::max()));
+		auto* handle = static_cast<OggHandle*>(file_);
+		const int n = stb_vorbis_get_samples_float_interleaved(
+			handle->decoder, channels_, scratch_.data(), static_cast<int>(cap));
+		got = n > 0 ? static_cast<std::uint64_t>(n) : 0;
+		break;
+	}
 	case Kind::None:
 		return 0;
 	}
@@ -290,6 +375,13 @@ bool Decoder::seek(std::uint64_t frame)
 		return drmp3_seek_to_pcm_frame(static_cast<drmp3*>(file_), frame) != 0;
 	case Kind::Flac:
 		return drflac_seek_to_pcm_frame(static_cast<drflac*>(file_), frame) != 0;
+	case Kind::Ogg:
+	{
+		const auto capped = std::min<std::uint64_t>(
+			frame, static_cast<std::uint64_t>(std::numeric_limits<unsigned int>::max()));
+		auto* handle = static_cast<OggHandle*>(file_);
+		return stb_vorbis_seek(handle->decoder, static_cast<unsigned int>(capped)) != 0;
+	}
 	case Kind::None:
 		return false;
 	}

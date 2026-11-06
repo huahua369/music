@@ -33,7 +33,7 @@ public:
 	bool seek(std::uint64_t frame);
 
 private:
-	enum class Kind { None, Wav, Mp3, Flac };
+	enum class Kind { None, Wav, Mp3, Flac, Ogg };
 
 	Kind kind_ = Kind::None;
 	void* file_ = nullptr;

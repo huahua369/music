@@ -28,6 +28,9 @@
       "name": "nlohmann-json"
     },
     {
+      "name": "taglib"
+    },
+    {
       "name": "glslang"
     },
     {
@@ -55,6 +58,13 @@
     },
     {
       "name": "clipper2"
+    }
+  ],
+  "overrides": [
+    {
+      "name": "taglib",
+      "version": "2.0",
+      "port-version": 2
     }
   ]
 }

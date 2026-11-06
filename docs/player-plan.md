@@ -60,7 +60,7 @@
 
 | 功能 | 优先级 | 说明 |
 | --- | --- | --- |
-| 格式支持 | P0 | MP3、FLAC、WAV、OGG Vorbis、Opus |
+| 格式支持 | P0 | MP3、FLAC、WAV、OGG Vorbis（已落地）、Opus（待 opusfile 依赖） |
 | 格式扩展 | P1 | M4A/AAC（Windows Media Foundation）、AIFF |
 | 基本控制 | P0 | 播放/暂停/停止、上一首/下一首、进度拖动、音量/静音 |
 | 播放模式 | P0 | 顺序、列表循环、单曲循环、随机 |
@@ -82,8 +82,8 @@
 | 添加/移除音乐文件夹 | P0 | 支持多个根目录，递归扫描 |
 | 全量/增量扫描 | P0 | 按路径 + 文件大小 + mtime 判断变化 |
 | 元数据读取 | P0 | 标题、艺术家、专辑、专辑艺术家、音轨号、碟号、年份、流派、时长 |
-| 内嵌封面 | P0 | ID3 APIC、FLAC Picture、MP4 covr；回退到 `folder.jpg` / `cover.jpg` |
-| 封面缓存 | P0 | 缩略图缓存，LRU 内存缓存 |
+| 内嵌封面 | P0 | ID3 APIC、FLAC Picture、MP4 covr / Vorbis Picture；回退到 `folder.jpg` / `cover.jpg`（已落地） |
+| 封面缓存 | P0 | 256px PNG 磁盘缓存（已落地）；LRU 内存淘汰待做 |
 | 搜索 | P0 | 歌曲/专辑/艺术家/歌单，支持中文与英文 |
 | 排序/筛选 | P0 | 标题、艺术家、专辑、时长、添加时间、播放次数 |
 | 专辑/艺术家页 | P0 | 专辑网格、专辑详情、艺术家详情 |
@@ -169,11 +169,11 @@
 | --- | --- | --- |
 | 设置页 | P0 | 曲库、播放、音频、外观、快捷键、关于 |
 | 配置持久化 | P0 | JSON 配置文件，原子写入 |
-| 数据库 | P0 | SQLite，WAL 模式，版本迁移 |
+| 曲库持久化 | P0 | **单个 JSON 文件**（nlohmann-json），原子写入 + `.bak` 备份，`schema_version` 版本演进；不引入 SQLite |
 | 日志 | P0 | 滚动日志，崩溃时保留上下文 |
 | 崩溃转储 | P1 | Windows MiniDump |
 | 备份/恢复 | P2 | 导出歌单与设置 |
-| 便携模式 | P2 | 配置与数据库放在程序目录 |
+| 便携模式 | P2 | 配置与曲库 JSON 放在程序目录（检测 `portable.flag`） |
 
 ---
 
@@ -260,11 +260,11 @@
 | 渲染 | vgui / OVG（SDL3 GPU 后端） | 2D 矢量渲染、MSAA、文本与图片；无需自研渲染器 |
 | 文本 | vgui + HarfBuzz + Fontconfig | UTF-8、多字体回退、IME、CJK；不再依赖 SDL3_ttf |
 | GUI | vgui（git 子模块） | 保留模式控件树、布局、事件、主题、滚动、高 DPI 开箱即用 |
-| 解码 | dr_mp3 / dr_flac / dr_wav / libvorbisfile / opusfile | 按格式选用，控制 seek、gapless、DSP 链路 |
+| 解码 | dr_mp3 / dr_flac / dr_wav / stb_vorbis（opusfile 待接入） | 按格式选用，控制 seek、gapless、DSP 链路 |
 | 扩展格式 | Windows Media Foundation | 系统自带 AAC/M4A/WMA 解码，无额外二进制 |
-| 元数据 | TagLib 2.x | 覆盖 MP3/FLAC/OGG/MP4/WAV，读取内嵌封面 |
-| 数据库 | SQLite3 | 事务、索引、FTS5、稳定；适合大曲库 |
-| 封面解码 | stb_image + stb_image_resize2 + stb_image_write | 单头文件，足够 |
+| 元数据 | TagLib 2.0（vcpkg overrides 锁定） | 覆盖 MP3/FLAC/OGG/WAV 标签与音频属性；内嵌封面由 `complexProperties("PICTURE")` 统一读取 |
+| 曲库持久化 | nlohmann-json（JSON 文件） | 单用户离线场景无并发写需求；可读、易备份、零服务依赖；字段演进用 `schema_version` |
+| 封面解码 | stb_image + stb_image_resize2 + stb_image_write（已落地） | 实现集中在 `CoverArt.cpp`，用 STATIC 宏与 libovg 隔离符号 |
 | 频谱 | kissfft | 轻量 FFT |
 | 配置 | JSON（nlohmann/json 或自写） | 可读、易迁移 |
 | 测试 | doctest | 单头文件，编译快 |
@@ -290,7 +290,7 @@
 └───────────────┬───────────────┘   └─────────┬───────────────┘
                 │                             │
 ┌───────────────▼───────────────┐   ┌─────────▼───────────────┐
-│          Audio Engine         │   │        SQLite DB        │
+│          Audio Engine         │   │       JSON 文件         │
 │ Decoder → Resample → DSP →    │   │ tracks / albums /       │
 │ RingBuffer → Audio Callback   │   │ artists / playlists ... │
 └───────────────┬───────────────┘   └─────────────────────────┘
@@ -302,7 +302,7 @@
 └───────────────────────────────┘
 ```
 
-依赖方向：UI → Playback/Library → Audio/DB；Platform 仅被 App 层调用。禁止 UI 直接触碰解码器和数据库连接。
+依赖方向：UI → Playback/Library → Audio/持久化；Platform 仅被 App 层调用。禁止 UI 直接触碰解码器和持久化文件。
 
 ### 5.3 音频管线
 
@@ -375,133 +375,98 @@ app_mgr / os_window（SDL3 窗口、输入、DPI）
 - 封面圆角 8 px；悬停抬升 1–2 px；过渡 120–180 ms。
 - 图标使用 Lucide（ISC）或 SVG 预渲染图集，通过 `VGUI_IMAGE` 使用。
 
-### 5.5 曲库与数据库
+### 5.5 曲库与数据持久化
 
-#### 扫描流程
+> **实现决策（2026-11-06）**：曲库**不引入 SQLite**，目录与曲目统一存放在单个 JSON 文件
+> （`library.json`，nlohmann-json）。理由：离线单用户、无并发写、数据量以万首计，
+> 不需要事务/WAL；JSON 可读、易备份、零服务依赖，字段演进用 `schema_version` 管理。
+> 下述「扫描流程」「增量判断」已按此落地；原 SQL Schema 仅作为字段设计的来源保留在
+> 「JSON 结构」小节的字段表中。
 
-1. 用户添加根目录 → 写入 `folders` 表。
+#### 扫描流程（已实现）
+
+1. 用户添加根目录 → 写入 `folders` 数组。
 2. 扫描线程递归遍历，过滤隐藏/系统目录与不支持扩展名。
-3. 对每个文件读取 `size + mtime`，与数据库比对：
-   - 新文件：解析元数据 → 提取封面 → 入库。
-   - 变化：重新解析并更新。
-   - 未变化：跳过。
-4. 扫描结束后处理“本次未出现”的文件：标记缺失或删除（可配置）。
-5. 封面异步生成缩略图（256 px），写入缓存目录。
-6. 批量事务提交（每 200–500 条），批量通知 UI 刷新。
+3. 对每个文件读取 `path + size + mtime`，与 JSON 中的 `tracks` 比对：
+   - 新文件：TagLib 解析标签与音频属性（缺项由文件名启发式、解码器兜底）→ 入库。
+   - 变化：重新解析并更新，保留 `added_at` / `play_count` 等用户数据。
+   - 未变化：**复用旧记录，跳过解码**。
+4. 扫描结束后处理「本次未出现」的文件：目录可访问则删除；目录不可达（移动硬盘断开等）
+   则保留并标记 `missing`，**绝不因临时不可达清空曲库并写盘**。
+5. 结果在后台线程序列化 + 原子落盘，通过 `pending_` 交给主线程 `consume_dirty()` 应用，
+   UI 帧循环不阻塞。
+6. 封面在同一次后台扫描中生成（已落地）：TagLib `complexProperties("PICTURE")` 取内嵌图，无内嵌则找同目录 `cover.*` / `folder.*`；stb_image 解码 → 居中裁方 → stb_image_resize2 缩到 256px → PNG 写入与 `library.json` 同级的 `covers/`。文件名是 `path + size + mtime` 的哈希，无封面写 `.none` 哨兵；曲目只存文件名，二次扫描命中缓存不再解析标签。WAV 跳过内嵌解析（部分编码器产出的 RIFF/ID3v2 会让 TagLib 阻塞），统一走同目录回退。
 
-#### 搜索
+#### 搜索（当前实现）
 
-- SQLite FTS5 + `trigram` 分词器，支持中文子串搜索；不可用时回退 `LIKE`。
-- 结果分组：歌曲、专辑、艺术家、歌单；每组限制条数，支持“查看全部”。
-- 输入防抖 120 ms；搜索在后台线程执行，UI 显示旧结果直到新结果返回。
+- 内存中对标题 / 艺术家 / 专辑做 UTF-8 大小写无关子串匹配，随输入实时过滤。
+- 后续大曲库可引入索引或分词加速，不依赖 SQLite FTS5。
+- 结果分组：歌曲、专辑、艺术家、歌单；每组限制条数，支持"查看全部"（分组待实现）。
+- 输入防抖 120 ms；搜索在后台线程执行，UI 显示旧结果直到新结果返回（待实现）。
 
-#### 数据库 Schema（核心表）
+#### 数据文件（JSON）
 
-```sql
-PRAGMA journal_mode = WAL;
-PRAGMA foreign_keys = ON;
+单文件 `library.json`，UTF-8 编码，结构如下：
 
-CREATE TABLE folders (
-  id          INTEGER PRIMARY KEY,
-  path        TEXT NOT NULL UNIQUE,
-  enabled     INTEGER NOT NULL DEFAULT 1,
-  last_scan_at INTEGER
-);
-
-CREATE TABLE tracks (
-  id            INTEGER PRIMARY KEY,
-  path          TEXT NOT NULL UNIQUE,
-  title         TEXT NOT NULL,
-  artist        TEXT,
-  album         TEXT,
-  album_artist  TEXT,
-  genre         TEXT,
-  year          INTEGER,
-  track_no      INTEGER,
-  disc_no       INTEGER,
-  duration_ms   INTEGER NOT NULL,
-  sample_rate   INTEGER,
-  channels      INTEGER,
-  bitrate       INTEGER,
-  format        TEXT,
-  file_size     INTEGER,
-  mtime         INTEGER,
-  cover_id      INTEGER REFERENCES covers(id),
-  replaygain_track REAL,
-  replaygain_album REAL,
-  play_count    INTEGER NOT NULL DEFAULT 0,
-  last_played_at INTEGER,
-  added_at      INTEGER NOT NULL,
-  updated_at    INTEGER NOT NULL,
-  missing       INTEGER NOT NULL DEFAULT 0
-);
-
-CREATE TABLE albums (
-  id           INTEGER PRIMARY KEY,
-  title        TEXT NOT NULL,
-  album_artist TEXT,
-  year         INTEGER,
-  cover_id     INTEGER REFERENCES covers(id),
-  track_count  INTEGER NOT NULL DEFAULT 0,
-  duration_ms  INTEGER NOT NULL DEFAULT 0
-);
-
-CREATE TABLE artists (
-  id   INTEGER PRIMARY KEY,
-  name TEXT NOT NULL UNIQUE
-);
-
-CREATE TABLE covers (
-  id       INTEGER PRIMARY KEY,
-  hash     TEXT NOT NULL UNIQUE,
-  mime     TEXT,
-  width    INTEGER,
-  height   INTEGER,
-  thumb_path TEXT,
-  source_path TEXT
-);
-
-CREATE TABLE playlists (
-  id         INTEGER PRIMARY KEY,
-  name       TEXT NOT NULL,
-  builtin    INTEGER NOT NULL DEFAULT 0,
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
-);
-
-CREATE TABLE playlist_items (
-  playlist_id INTEGER NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
-  track_id    INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
-  position    INTEGER NOT NULL,
-  PRIMARY KEY (playlist_id, position)
-);
-
-CREATE TABLE play_history (
-  id         INTEGER PRIMARY KEY,
-  track_id   INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
-  started_at INTEGER NOT NULL,
-  played_ms  INTEGER NOT NULL DEFAULT 0,
-  completed  INTEGER NOT NULL DEFAULT 0
-);
-
-CREATE TABLE scan_errors (
-  id        INTEGER PRIMARY KEY,
-  path      TEXT NOT NULL,
-  message   TEXT,
-  occurred_at INTEGER NOT NULL
-);
+```json
+{
+  "schema_version": 1,
+  "saved_at": 1793931427,
+  "folders": ["/music", "/albums"],
+  "tracks": [
+    {
+      "path": "/music/Artist - Title.mp3",
+      "title": "Title",
+      "artist": "Artist",
+      "album": "Album",
+      "album_artist": "",
+      "genre": "",
+      "year": 2024,
+      "track_no": 1,
+      "disc_no": 1,
+      "duration_ms": 225000.0,
+      "sample_rate": 44100,
+      "channels": 2,
+      "bitrate": 0,
+      "format": ".mp3",
+      "file_size": 5242880,
+      "mtime": 1793862878,
+      "added_at": 1793931427,
+      "missing": 0,
+      "play_count": 0,
+      "last_played_at": 0
+    }
+  ]
+}
 ```
 
-- 专辑/艺术家表在扫描后重建或增量维护，避免每次浏览都全表聚合。
-- `tracks_fts` 使用外部内容表 + 触发器同步。
-- `PRAGMA user_version` 管理迁移；每个版本迁移脚本可回滚备份。
-- 所有写操作串行化；读操作使用 WAL 并发。
+| 字段组 | 说明 |
+| --- | --- |
+| 顶层 | `schema_version`（版本）、`saved_at`（写入时间）、`folders[]`（根目录）、`tracks[]`（曲目） |
+| 标识与路径 | `path`（UTF-8 绝对路径，唯一键） |
+| 元数据 | `title` / `artist` / `album` / `album_artist` / `genre` / `year` / `track_no` / `disc_no` |
+| 音频信息 | `duration_ms` / `sample_rate` / `channels` / `bitrate` / `format` |
+| 增量判断 | `file_size` + `mtime`（Unix 秒）+ `path` |
+| 用户数据 | `added_at` / `play_count` / `last_played_at` / `missing` |
+
+实现约定：
+
+- 曲目 `id` 不落盘；加载后按「专辑 → 碟号 → 曲号 → 标题」排序重新分配，保证 UI 列表稳定。
+- 中文路径与标签以 UTF-8 原样写入（不转义）；Windows 下路径字符串统一经 `u8string()` 转换，
+  避免本地代码页（GBK）污染 JSON 与播放队列。
+- 原子写入：`library.json.tmp` → 备份 `library.json.bak` → `std::filesystem::rename` 替换；
+  失败自动从 `.bak` 回滚。加载时字段缺失/类型错误回退默认值，主文件损坏回退 `.bak`，
+  `schema_version` 高于当前版本则拒绝读取。
+- 后台线程负责扫描、序列化与落盘，结果通过 `pending_` 交给主线程 `consume_dirty()` 应用；
+  主线程查询只读内存数据，无数据竞争。
+- 专辑 / 艺术家不落盘，加载后由 `tracks` 聚合得出，避免冗余与不一致。
+
 
 ### 5.6 线程模型
 
 | 线程 | 职责 | 禁止事项 |
 | --- | --- | --- |
-| UI/Main | SDL 事件、布局、绘制、命令下发 | 文件 IO、解码、数据库长查询 |
+| UI/Main | SDL 事件、布局、绘制、命令下发 | 文件 IO、解码、JSON 序列化 |
 | Audio Callback | 取环形缓冲、DSP、写设备 | 分配、锁、日志、异常 |
 | Decoder | 解码、重采样、填缓冲、提前加载下一曲 | 直接更新 UI |
 | Scanner Pool | 遍历、元数据、封面提取；2–4 线程 | 直接写共享 UI 数据 |
@@ -522,8 +487,8 @@ CREATE TABLE scan_errors (
 | 内容 | 位置 |
 | --- | --- |
 | 配置 | `%APPDATA%\MusicPlayer\config.json` |
-| 数据库 | `%APPDATA%\MusicPlayer\library.db` |
-| 封面缩略图缓存 | `%LOCALAPPDATA%\MusicPlayer\cache\covers\` |
+| 曲库数据 | `%APPDATA%\music\MusicPlayer\library.json` |
+| 封面缩略图缓存 | `%APPDATA%\music\MusicPlayer\covers\`（与 `library.json` 同级；便携模式 `.\data\covers\`） |
 | 日志 | `%LOCALAPPDATA%\MusicPlayer\logs\` |
 | 崩溃转储 | `%LOCALAPPDATA%\MusicPlayer\crash\` |
 | 歌词 | 与音频同目录的 `.lrc`，或内嵌标签 |
@@ -573,9 +538,9 @@ music/
 │  │  ├─ LibraryService.h/.cpp
 │  │  ├─ Scanner.h/.cpp
 │  │  ├─ MetadataReader.h/.cpp
-│  │  ├─ CoverCache.h/.cpp
+│  │  ├─ CoverArt.h/.cpp        # 封面提取 / 缩略图磁盘缓存
 │  │  ├─ Search.h/.cpp
-│  │  └─ Database.h/.cpp
+│  │  └─ JsonStore.h/.cpp        # library.json 读写（当前内联于 LibraryService）
 │  ├─ ui/
 │  │  ├─ VguiHost.h/.cpp       # app_mgr / viewport / vgui_context 封装
 │  │  ├─ Theme.h/.cpp
@@ -612,7 +577,7 @@ music/
 - `music_core`（静态库）：audio、playback、library、util、ui 核心，便于测试。
 - `music`（可执行）：`src/music.cpp` + 平台集成 + 资源拷贝，链接 `SDL3::SDL3`、`vgui::vgui`。
 - `music_tests`（可执行）：doctest，链接 `music_core`。
-- 依赖目标：`SDL3::SDL3`、`vgui::vgui`、`TagLib::taglib`、`SQLite::SQLite3`、`Vorbis::vorbisfile`、`Opus::opusfile`。
+- 依赖目标：`SDL3::SDL3`、`vgui::vgui`、`nlohmann_json::nlohmann_json`、`TagLib::tag`（静态，需先 `find_package(ZLIB)` 解析 `ZLIB::ZLIB`）；`stb_vorbis` 随 stb 头文件直接编译，无链接目标；`Opus::opusfile` 待接入。
 - vgui 通过 `add_subdirectory(third_party/vgui EXCLUDE_FROM_ALL)` 引入；关闭其 samples、editor kit、chart 和 install，缩短构建时间。
 - 现有 `CMakeLists.txt` 已统一为 C++23；MSVC 使用 `/W4 /permissive- /utf-8`，Debug 可选 ASan，Release 可选 LTO。
 
@@ -621,11 +586,12 @@ music/
 根目录 **vcpkg manifest**（`vcpkg.json`，baseline `45f9f39`）已声明 vgui 所需依赖：
 
 ```text
-sdl3[vulkan]、pkgconf、stb、glm、nlohmann-json、glslang、vulkan、
+sdl3[vulkan]、pkgconf、drlibs、stb、glm、nlohmann-json、taglib、glslang、vulkan、
 vulkan-memory-allocator、icu、harfbuzz[icu]、fontconfig、entt、clipper2
 ```
 
 - CMakePresets 通过 `VCPKG_ROOT` 自动使用 vcpkg 工具链，目标 triplet 为 `x64-windows-static`。
+- `taglib` 通过 `overrides` 锁定 **2.0**：该版本本机 vcpkg 缓存已有源码与二进制，可离线安装；baseline 默认的 2.3.1 需要联网下载源码。
 - vcpkg 安装目录设为 `out/vcpkg_installed`，不污染源码树。
 - 单头文件库直接放入 `third_party/`：dr_libs、stb、kissfft、doctest。
 - 若需要离线构建 SDL3，可额外提供 `MUSIC_SDL3_PATH` 缓存变量；默认走 vcpkg。
@@ -636,10 +602,10 @@ vulkan-memory-allocator、icu、harfbuzz[icu]、fontconfig、entt、clipper2
 | --- | --- | --- |
 | SDL3 | Zlib / MIT / Apache-2.0 / BSD-3 | 友好 |
 | vgui / OVG | MIT | git 子模块，保留 LICENSE |
-| TagLib | LGPL-2.1 | 闭源分发需动态链接并保留声明 |
-| SQLite | Public Domain | 友好 |
+| TagLib 2.0 | LGPL-2.1 / MPL-1.1 | 当前静态链接；闭源分发需改动态链接并保留声明 |
+| nlohmann-json | MIT | 友好（header-only） |
 | dr_libs / stb / kissfft | Public Domain / MIT / BSD | 友好 |
-| libvorbis / opusfile | BSD-3 | 友好 |
+| stb（stb_vorbis） | Public Domain / MIT | 友好，header-only；opusfile 待接入 |
 | Noto Sans SC | OFL-1.1 | 随包分发许可文本 |
 | Lucide | ISC | 友好 |
 
@@ -651,7 +617,12 @@ vulkan-memory-allocator、icu、harfbuzz[icu]、fontconfig、entt、clipper2
 
 > 按 1 名熟悉 C++/SDL 的开发者全职估算，含自测与修复；实际以验收标准为准。
 >
-> **当前进度（2026-11-05）**：M0 完成；M1 音频内核完成（WAV/MP3/FLAC、播放/暂停/seek/音量、无头测试）；M2 基本完成（主窗口、七页导航、三段式播放栏、曲目右键菜单、键盘快捷键、明暗主题切换、exe 图标；播放控制接通真实音频；主页与列表页仍用 demo 数据，真实曲库属 M3；拖拽导入与文件关联属 M6）。
+> **当前进度（2026-11-05）**：M0 完成；M1 音频内核完成（WAV/MP3/FLAC、播放/暂停/seek/音量、无头测试）；M2 基本完成（主窗口、七页导航、三段式播放栏、曲目右键菜单、键盘快捷键、明暗主题切换、exe 图标；播放控制接通真实音频）。
+> **M3 第一刀（2026-11-06）**：曲库后端（Track/LibraryService）落地，顶栏「扫描曲库」接 `vgui::select_folder` 后台递归扫描；歌曲/首页/专辑/艺术家页改为真实数据（文件名启发式元数据 + 解码器读真实时长），双击/右键菜单走真实路径播放。当时为内存存储。
+> **M3 第二刀（2026-11-06）**：持久化方案定为 **JSON 文件替代 SQLite**。`LibraryService` 增加 `load/save`（nlohmann-json、`schema_version`、原子写入 + `.bak` 回退），默认 `%APPDATA%\music\MusicPlayer\library.json`，支持 `portable.flag` 便携模式；扫描改为 `path + size + mtime` 增量判断（未变化跳过解码），目录不可达时保留记录并标记 `missing` 而非清空曲库；后台线程完成扫描/序列化/落盘，结果经 `pending_` 由主线程 `consume_dirty()` 应用，无数据竞争。统一 UTF-8 路径（`u8string()`）修复中文路径。启动自动恢复曲库，设置页显示曲目数与数据文件位置。`--library-test <dir>` 覆盖 JSON 往返、增量、目录不可达保护。
+> **M3 第三刀（2026-11-06）**：接入 **TagLib 2.0** 读取真实标签（标题/艺术家/专辑/专辑艺术家/流派/年份/音轨号/碟号/时长/采样率/声道/比特率），文件名启发式降级为只补空缺字段；`audio/Decoder` 增加 **OGG Vorbis** 分支（`stb_vorbis`，FILE* 流式 + `_wfopen` 中文路径 + seek/时长），曲库扩展名加入 `.ogg` / `.oga`。`--library-test` 增加元数据覆盖率断言；ffmpeg 生成带中文标签的 MP3/FLAC/OGG/WAV 样本，四种格式解码、中文路径播放、JSON 往返与 UI 冒烟均验证通过。
+> **M3 第四刀（2026-11-06）**：落地**封面提取与缩略图缓存**。新增 `src/library/CoverArt.{h,cpp}`：TagLib `complexProperties("PICTURE")` 跨格式统一读取内嵌图片，回退同目录 `cover.jpg` 等；stb_image 解码、居中裁方、stb_image_resize2 缩到 256×256、stb_image_write 写 PNG；缓存名按 `path+size+mtime` 哈希（纯 ASCII，中文路径安全），无封面写 `.none` 哨兵。`Track.cover` / `AlbumRef.cover` 随 JSON 持久化，专辑封面取第一首带图曲目。UI 用 `PANEL + VGUI_IMAGE` 显示专辑卡与播放栏 52×52 封面，纹理按 key 跨主题重建复用；无封面回退哈希底色 + 程序化 ♪ 纹理。`--library-test` 增加 256×256 缓存、JSON 往返、增量不重复生成、中文 sidecar 回退断言。UI 截图实测：带内嵌封面的 MP3/FLAC 在首页专辑卡与播放栏正确显示彩条封面，无封面专辑显示 ♪ 占位。
+> 仍待做：Opus 解码（需联网安装 `opusfile`）、搜索分组/防抖、扫描线程池、封面 LRU 内存淘汰、播放历史与歌单（M4）。
 
 ### M0：工程基础（2–3 天）
 
@@ -684,12 +655,13 @@ vulkan-memory-allocator、icu、harfbuzz[icu]、fontconfig、entt、clipper2
 
 ### M3：曲库（7–10 天）
 
-- SQLite 封装、迁移、Schema。
-- 扫描线程池、元数据、封面提取与缓存。
+- JSON 持久化：原子写入 + `.bak` 备份、`schema_version` 演进、损坏回退。
+- 增量扫描（`path + size + mtime`）与目录不可达保护。
+- 扫描线程池（2–4 线程）、封面 LRU 内存淘汰、Opus 解码（`opusfile` 依赖）。
 - 歌曲/专辑/艺术家页面、搜索、排序。
 - 扫描进度与错误提示。
 
-**验收**：扫描 1 万文件期间 UI 可操作；重启后曲库完整；封面与元数据正确；中文路径无乱码。
+**验收**：扫描 1 万文件期间 UI 可操作；重启后曲库完整（JSON 往返已验证）；TagLib 中文标签与音频属性正确（多格式样本已验证）；中文路径无乱码（UTF-8 已验证）；内嵌封面与同目录回退、256px 缓存、UI 显示均已实测通过。
 
 ### M4：队列与歌单（5–7 天）
 
@@ -742,7 +714,7 @@ vulkan-memory-allocator、icu、harfbuzz[icu]、fontconfig、entt、clipper2
 - 时间与字符串：毫秒格式化、长标题省略、Unicode 路径。
 - LRC：多时间戳、偏移、非法行、UTF-8/BOM。
 - EQ：滤波器系数、频响 sanity、参数平滑。
-- 数据库：迁移、事务回滚、FTS 搜索、删除级联。
+- JSON 持久化：写入/读回往返、增量判断、字段缺失容错、`.bak` 回退、目录不可达不清空。
 - 扫描：新增/修改/删除/重命名/无权限目录。
 
 ### 8.2 集成测试
@@ -752,7 +724,7 @@ vulkan-memory-allocator、icu、harfbuzz[icu]、fontconfig、entt、clipper2
 - gapless 边界连续性（样本级）。
 - `SDL_AUDIODRIVER=dummy` 下完整播放流程。
 - 扫描 1 万文件耗时与内存。
-- 数据库迁移从 v1 → 最新版本。
+- `schema_version` 从 1 → 最新版本的加载兼容。
 
 ### 8.3 手工验收
 
@@ -769,7 +741,7 @@ vulkan-memory-allocator、icu、harfbuzz[icu]、fontconfig、entt、clipper2
 | --- | --- |
 | UI 帧时间 | < 16.6 ms（复杂页面 < 25 ms） |
 | 音频回调 | < 2 ms（48 kHz / 256 帧） |
-| 封面纹理内存 | LRU 上限 128 MB |
+| 封面纹理内存 | LRU 上限 128 MB（当前按 key 全缓存，LRU 淘汰待做） |
 | 列表行对象 | 仅可视区域 + 少量缓冲 |
 | 启动时 DB 查询 | < 100 ms（先显示骨架，再异步加载） |
 | 扫描吞吐 | ≥ 300 文件/秒（SSD，读取元数据） |
@@ -786,11 +758,11 @@ vulkan-memory-allocator、icu、harfbuzz[icu]、fontconfig、entt、clipper2
 | 音频爆音/卡顿 | 核心体验失败 | 无锁环形缓冲、增益平滑、回调零分配、欠载计数与日志 |
 | Gapless/交叉淡化复杂 | 专辑听感差 | 先实现普通播放；gapless 作为独立模块 + 样本级测试；交叉淡化默认关闭 |
 | 格式覆盖不足 | 用户文件无法播放 | v1 明确支持列表；AAC 走 Media Foundation；后续可引入 FFmpeg 作为可选后端 |
-| TagLib LGPL | 分发合规 | 动态链接；保留许可与源码获取说明；发布前法务确认 |
+| TagLib LGPL（当前静态） | 分发合规 | 发布前改动态链接；保留许可与源码获取说明；发布前法务确认 |
 | Windows 媒体集成 | 系统体验缺失 | SMTC/托盘隔离在 `platform/win32`，可独立开关；先做媒体键 |
 | 自绘标题栏 Snap 布局 | Win11 体验不完整 | 首版用原生标题栏；自绘标题栏需验证 `WM_NCHITTEST`/DWM 方案 |
 | 字体版权 | 无法分发 | 仅使用 OFL/Apache 字体并附许可 |
-| 数据库损坏 | 曲库丢失 | WAL、定期备份、启动完整性检查、损坏时重建索引 |
+| JSON 文件损坏 | 曲库丢失 | 原子写入、`.bak` 自动回退、字段容错、启动时 `schema_version` 校验 |
 | 长时间运行内存增长 | 稳定性问题 | 封面 LRU、纹理释放、事件队列上限、8 小时压测 |
 
 ---
