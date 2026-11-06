@@ -87,6 +87,10 @@ struct AudioEngine::Impl {
 	std::uint64_t fed_frames = 0;
 	double seek_base_ms = 0.0;
 	bool eof = false;
+	// 到结尾后等待设备放完尾部缓冲：记录上次剩余帧数，用来区分「还在放」
+	// 和「设备卡住」；只有明显停滞才兜底判定 Ended。
+	std::uint64_t eof_last_queued = 0;
+	int eof_stalls = 0;
 	std::vector<float> stereo;
 
 	void run();
@@ -141,6 +145,8 @@ void AudioEngine::Impl::clear_track()
 	fed_frames = 0;
 	seek_base_ms = 0.0;
 	eof = false;
+	eof_last_queued = 0;
+	eof_stalls = 0;
 	position_ms = 0.0;
 	duration_ms = 0.0;
 	title.clear();
@@ -177,6 +183,8 @@ void AudioEngine::Impl::apply_seek(double target_ms)
 	fed_frames = 0;
 	seek_base_ms = static_cast<double>(frame) * 1000.0 / static_cast<double>(sample_rate);
 	eof = false;
+	eof_last_queued = 0;
+	eof_stalls = 0;
 	if (state == PlayerState::Ended)
 	{
 		state = PlayerState::Paused;
@@ -254,6 +262,8 @@ void AudioEngine::Impl::run()
 			fed_frames = 0;
 			seek_base_ms = 0.0;
 			eof = false;
+			eof_last_queued = 0;
+			eof_stalls = 0;
 
 			SDL_AudioSpec spec = {};
 			spec.format = SDL_AUDIO_F32;
@@ -310,6 +320,8 @@ void AudioEngine::Impl::run()
 				fed_frames = 0;
 				seek_base_ms = 0.0;
 				eof = false;
+				eof_last_queued = 0;
+				eof_stalls = 0;
 				state = PlayerState::Playing;
 				SDL_ResumeAudioStreamDevice(stream);
 				update_position();
@@ -343,8 +355,34 @@ void AudioEngine::Impl::run()
 		if (eof)
 		{
 			update_position();
-			if (queued_frames() == 0)
+			// SDL 的设备缓冲里可能还压着近一秒音频，严格等队列归零会让状态
+			// 永远停在 Playing（自动下一首永不触发）；但一刀切地提前判定又
+			// 会截掉结尾。这里等到队列真正见底，只有连续 0.4 秒不再减少
+			// （设备停摆）才兜底。
+			const std::uint64_t queued = queued_frames();
+			const std::uint64_t tail = sample_rate > 0
+				? static_cast<std::uint64_t>(sample_rate / 50) : 1;   // 约 20ms
+			bool finish = queued <= tail;
+			if (!finish)
 			{
+				if (queued < eof_last_queued)
+				{
+					eof_last_queued = queued;   // 还在消费
+					eof_stalls = 0;
+				}
+				else if (eof_last_queued == 0)
+				{
+					eof_last_queued = queued;
+				}
+				else
+				{
+					finish = ++eof_stalls > 40;
+				}
+			}
+			if (finish)
+			{
+				eof_last_queued = 0;
+				eof_stalls = 0;
 				SDL_PauseAudioStreamDevice(stream);
 				position_ms = duration_ms;
 				state = PlayerState::Ended;

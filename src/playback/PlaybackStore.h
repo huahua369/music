@@ -1,0 +1,126 @@
+#pragma once
+
+// M4：歌单、播放历史与「上次播放」会话状态的 JSON 持久化。
+//
+// 与曲库 library.json 分开存放，避免播放历史/进度这类高频变更反复重写
+// 几万首曲目的大文件。所有接口只在 UI 主线程调用，内部不加锁。
+
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+namespace music::playback {
+
+struct Playlist {
+	std::uint64_t id = 0;
+	std::string name;
+	bool favorite = false;              // 内置「我喜欢的音乐」，不可删除
+	std::uint64_t created_at = 0;
+	std::vector<std::string> paths;      // UTF-8 绝对路径
+};
+
+struct HistoryEntry {
+	std::string path;                    // UTF-8 绝对路径（唯一键）
+	std::string title;
+	std::uint64_t played_at = 0;         // 最近一次播放（Unix 秒）
+	int play_count = 0;
+};
+
+// 循环模式：关闭 / 列表循环 / 单曲循环。落盘时写 0/1/2，
+// 旧版本文件里的 "repeat": 1 会被自然解释成列表循环。
+enum class RepeatMode {
+	Off = 0,
+	All = 1,
+	One = 2,
+};
+
+inline RepeatMode repeat_from_int(int v)
+{
+	if (v <= 0)
+		return RepeatMode::Off;
+	if (v >= 2)
+		return RepeatMode::One;
+	return RepeatMode::All;
+}
+
+// 退出时保存、启动时恢复的播放现场。
+struct SessionState {
+	std::vector<std::string> queue;      // UTF-8 路径，顺序即队列顺序
+	std::int64_t current_index = -1;     // -1 表示无当前曲目
+	double position_ms = 0.0;
+	float volume = 0.8f;
+	bool shuffle = false;
+	RepeatMode repeat = RepeatMode::Off;
+	bool muted = false;
+};
+
+class PlaybackStore {
+public:
+	static constexpr int kMaxHistory = 200;
+
+	// 默认与 library.json 同目录：%APPDATA%\music\MusicPlayer\playback.json；
+	// 程序目录下有 portable.flag 时走 .\data\playback.json。
+	static std::filesystem::path default_storage_path();
+
+	void set_storage_path(std::filesystem::path p);
+	const std::filesystem::path& storage_path() const { return storage_path_; }
+
+	// 启动时读取。文件不存在/损坏时尝试 .bak；即使没读到数据也会初始化
+	// 内置收藏歌单，保证 UI 可以直接使用。
+	bool load();
+	// 原子写：.tmp → 旧文件备份为 .bak → rename 替换，失败从 .bak 回滚。
+	bool save() const;
+	bool loaded() const { return loaded_; }
+
+	// ---- 歌单 ----
+	const std::vector<Playlist>& playlists() const { return playlists_; }
+	const Playlist* find_playlist(std::uint64_t id) const;
+	std::uint64_t favorite_id() const;
+
+	std::uint64_t create_playlist(std::string name);
+	bool rename_playlist(std::uint64_t id, std::string name);
+	bool delete_playlist(std::uint64_t id);
+	// 追加曲目，按路径去重；返回实际新增数量。
+	int add_tracks(std::uint64_t id, const std::vector<std::string>& paths);
+	bool remove_track(std::uint64_t id, std::size_t index);
+	bool move_track(std::uint64_t id, std::size_t from, std::size_t to);
+	// 撤销用：把路径插回指定位置（index 越界则追加到末尾）。
+	// 路径已存在时返回 false，不产生重复项。
+	bool insert_track(std::uint64_t id, std::size_t index, const std::string& path);
+	// 撤销用：把删除掉的歌单（含原始 id 与曲目）整份放回。
+	bool restore_playlist(Playlist playlist);
+
+	bool toggle_favorite(const std::string& path);
+	bool is_favorite(const std::string& path) const;
+
+	// 曲目文件被移动/重命名后，把歌单、播放历史与会话队列里的旧路径统一
+	// 换掉（否则下次启动还是指向已不存在的文件）。换完会合并因此产生的
+	// 重复条目。返回被改写的条目数，0 表示没有任何地方用到这个路径。
+	int replace_path(const std::string& old_path, const std::string& new_path);
+
+	// ---- 播放历史 ----
+	void record_play(const std::string& path, const std::string& title);
+	// 按最近播放倒序，max <= 0 表示全部。
+	std::vector<HistoryEntry> history(int max) const;
+	int play_count(const std::string& path) const;
+	std::size_t total_plays() const;
+
+	// ---- 播放现场 ----
+	const SessionState& session() const { return session_; }
+	void set_session(SessionState s) { session_ = std::move(s); }
+
+private:
+	void ensure_favorite();
+	std::filesystem::path resolve_path() const;
+
+	std::filesystem::path storage_path_;
+	std::vector<Playlist> playlists_;
+	std::vector<HistoryEntry> history_;
+	SessionState session_;
+	std::uint64_t next_id_ = 1;
+	bool loaded_ = false;
+};
+
+} // namespace music::playback
