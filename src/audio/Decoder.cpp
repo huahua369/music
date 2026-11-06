@@ -1,4 +1,5 @@
-// Decoder.cpp: 基于 dr_libs 的 WAV / MP3 / FLAC 与 stb_vorbis 的 OGG 解码实现。
+// Decoder.cpp: 基于 dr_libs 的 WAV / MP3 / FLAC、stb_vorbis 的 OGG Vorbis
+// 与 opusfile 的 Opus 解码实现。
 #include "Decoder.h"
 
 #include <algorithm>
@@ -13,6 +14,11 @@
 #include <dr_flac.h>
 #include <dr_mp3.h>
 #include <dr_wav.h>
+
+// opusfile 只用来解 .opus（内部自带 libopus + libogg）；Opus 的解码输出
+// 固定 48 kHz，op_read_float_stereo() 直接给交错 float32 立体声。
+// vcpkg 的头文件在 include/opus/ 下（与 TagLib 的 opusfile.h 不同）。
+#include <opus/opusfile.h>
 
 // stb_vorbis 是 header-only（vcpkg 的 stb 端口直接提供 .c）。在本 TU 内展开实现；
 // 不定义 STB_VORBIS_NO_STDIO，以便用 FILE* 流式读取（大文件无需整块载入内存）。
@@ -35,6 +41,76 @@ namespace {
 struct OggHandle {
 	stb_vorbis* decoder = nullptr;
 	FILE* file = nullptr;
+};
+
+// opusfile 的流包装：它按 C 回调读写一段不透明流，并在 op_free 时调用 close。
+// closed 标志用来兜住「open 失败时到底关没关」的歧义 —— 无论哪条路径，
+// 关两次都不会出事。
+struct OpusStream {
+	FILE* file = nullptr;
+	bool closed = false;
+};
+
+struct OpusHandle {
+	OggOpusFile* of = nullptr;
+	OpusStream* stream = nullptr;
+};
+
+int opus_stream_read(void* stream, unsigned char* ptr, int nbytes)
+{
+	auto* st = static_cast<OpusStream*>(stream);
+	if (!st || !st->file || nbytes <= 0)
+		return 0;
+	const std::size_t got = std::fread(ptr, 1, static_cast<std::size_t>(nbytes), st->file);
+	if (got == 0 && std::ferror(st->file))
+		return -1;
+	return static_cast<int>(got);
+}
+
+int opus_stream_seek(void* stream, opus_int64 offset, int whence)
+{
+	auto* st = static_cast<OpusStream*>(stream);
+	if (!st || !st->file)
+		return -1;
+#if defined(_WIN32)
+	return _fseeki64(st->file, offset, whence) == 0 ? 0 : -1;
+#else
+	return fseeko(st->file, static_cast<off_t>(offset), whence) == 0 ? 0 : -1;
+#endif
+}
+
+opus_int64 opus_stream_tell(void* stream)
+{
+	auto* st = static_cast<OpusStream*>(stream);
+	if (!st || !st->file)
+		return -1;
+#if defined(_WIN32)
+	return static_cast<opus_int64>(_ftelli64(st->file));
+#else
+	return static_cast<opus_int64>(ftello(st->file));
+#endif
+}
+
+int opus_stream_close(void* stream)
+{
+	auto* st = static_cast<OpusStream*>(stream);
+	if (!st)
+		return 0;
+	if (st->file)
+	{
+		std::fclose(st->file);
+		st->file = nullptr;
+	}
+	st->closed = true;
+	return 0;
+}
+
+// 只给 opusfile 用，不导出符号。
+const OpusFileCallbacks kOpusCallbacks = {
+	opus_stream_read,
+	opus_stream_seek,
+	opus_stream_tell,
+	opus_stream_close,
 };
 
 FILE* open_binary_file(const std::filesystem::path& path)
@@ -191,31 +267,19 @@ bool Decoder::open(const std::filesystem::path& path, std::string* error)
 		channels_ = static_cast<int>(flac->channels);
 		total_frames_ = flac->totalPCMFrameCount;
 	}
-	else if (ext == ".ogg" || ext == ".oga")
+	else if (ext == ".ogg" || ext == ".oga" || ext == ".opus")
 	{
-		FILE* f = open_binary_file(path);
-		if (!f)
+		// .ogg 里也可能装的是 Opus（不少编码器与下载源就这么命名），
+		// 先按 Vorbis 试，失败再换 opusfile；.opus 直接走 opusfile。
+		bool opened = false;
+		if (ext != ".opus")
+			opened = open_vorbis(path, error);
+		if (!opened && !open_opus(path, error))
 		{
-			set_error(error, "无法打开 OGG 文件");
+			if (ext != ".opus")
+				set_error(error, "无法解析 OGG 文件：既不是 Vorbis 也不是 Opus");
 			return false;
 		}
-		int vorbis_error = 0;
-		stb_vorbis* vorbis = stb_vorbis_open_file(f, 0, &vorbis_error, nullptr);
-		if (!vorbis)
-		{
-			std::fclose(f);
-			set_error(error, "无法解析 OGG Vorbis 文件");
-			return false;
-		}
-		const stb_vorbis_info info = stb_vorbis_get_info(vorbis);
-		auto* handle = new OggHandle{ vorbis, f };
-		kind_ = Kind::Ogg;
-		file_ = handle;
-		sample_rate_ = static_cast<int>(info.sample_rate);
-		channels_ = info.channels;
-		total_frames_ = stb_vorbis_stream_length_in_samples(vorbis);
-		// 计算总长度会移动解码位置，显式回到开头。
-		stb_vorbis_seek_start(vorbis);
 	}
 	else
 	{
@@ -236,6 +300,68 @@ bool Decoder::open(const std::filesystem::path& path, std::string* error)
 		return false;
 	}
 	// 部分流式文件无法预先得知总帧数，仍允许播放；时长显示为 0。
+	return true;
+}
+
+bool Decoder::open_vorbis(const std::filesystem::path& path, std::string* error)
+{
+	FILE* f = open_binary_file(path);
+	if (!f)
+	{
+		set_error(error, "无法打开 OGG 文件");
+		return false;
+	}
+	int vorbis_error = 0;
+	stb_vorbis* vorbis = stb_vorbis_open_file(f, 0, &vorbis_error, nullptr);
+	if (!vorbis)
+	{
+		std::fclose(f);
+		set_error(error, "不是 OGG Vorbis 流");
+		return false;
+	}
+	const stb_vorbis_info info = stb_vorbis_get_info(vorbis);
+	kind_ = Kind::Ogg;
+	file_ = new OggHandle{ vorbis, f };
+	sample_rate_ = static_cast<int>(info.sample_rate);
+	channels_ = info.channels;
+	total_frames_ = stb_vorbis_stream_length_in_samples(vorbis);
+	// 计算总长度会移动解码位置，显式回到开头。
+	stb_vorbis_seek_start(vorbis);
+	return true;
+}
+
+bool Decoder::open_opus(const std::filesystem::path& path, std::string* error)
+{
+	auto* stream = new OpusStream{};
+	stream->file = open_binary_file(path);
+	if (!stream->file)
+	{
+		delete stream;
+		set_error(error, "无法打开 Opus 文件");
+		return false;
+	}
+
+	int opus_error = 0;
+	OggOpusFile* of = op_open_callbacks(stream, &kOpusCallbacks,
+		nullptr, 0, &opus_error);
+	if (!of)
+	{
+		// open 失败时流未必被 opusfile 关闭，靠 closed 标志兜底，关两次也安全。
+		if (!stream->closed)
+			opus_stream_close(stream);
+		delete stream;
+		set_error(error, "不是 Opus 流（错误码 " + std::to_string(opus_error) + "）");
+		return false;
+	}
+
+	kind_ = Kind::Opus;
+	file_ = new OpusHandle{ of, stream };
+	// Opus 解码输出固定 48 kHz；op_read_float_stereo() 永远给双声道。
+	sample_rate_ = 48000;
+	channels_ = 2;
+	const opus_int64 frames = op_pcm_total(of, -1);
+	// 流式源可能报不出总长，保留 0 表示「未知」，仍可播放。
+	total_frames_ = frames > 0 ? static_cast<std::uint64_t>(frames) : 0;
 	return true;
 }
 
@@ -280,6 +406,24 @@ void Decoder::close()
 		}
 		break;
 	}
+	case Kind::Opus:
+	{
+		auto* handle = static_cast<OpusHandle*>(file_);
+		if (handle)
+		{
+			// op_free 会回调 opus_stream_close 关掉 FILE*，这里只补「没关成」的情况。
+			if (handle->of)
+				op_free(handle->of);
+			if (handle->stream)
+			{
+				if (!handle->stream->closed)
+					opus_stream_close(handle->stream);
+				delete handle->stream;
+			}
+			delete handle;
+		}
+		break;
+	}
 	case Kind::None:
 		break;
 	}
@@ -303,6 +447,17 @@ std::uint64_t Decoder::read_stereo(float* out, std::uint64_t frames)
 {
 	if (!is_open() || !out || frames == 0)
 		return 0;
+
+	// Opus 直接让 opusfile 写交错立体声，跳过下面的声道转换。
+	if (kind_ == Kind::Opus)
+	{
+		auto* handle = static_cast<OpusHandle*>(file_);
+		const std::uint64_t max_frames =
+			static_cast<std::uint64_t>(std::numeric_limits<int>::max() / 2);
+		const int want = static_cast<int>(std::min(frames, max_frames));
+		const int got = op_read_float_stereo(handle->of, out, want * 2);
+		return got > 0 ? static_cast<std::uint64_t>(got) : 0;
+	}
 
 	scratch_.resize(static_cast<std::size_t>(frames) * static_cast<std::size_t>(channels_));
 	std::uint64_t got = 0;
@@ -329,6 +484,7 @@ std::uint64_t Decoder::read_stereo(float* out, std::uint64_t frames)
 		break;
 	}
 	case Kind::None:
+	case Kind::Opus:   // 已在函数开头单独处理
 		return 0;
 	}
 
@@ -381,6 +537,11 @@ bool Decoder::seek(std::uint64_t frame)
 			frame, static_cast<std::uint64_t>(std::numeric_limits<unsigned int>::max()));
 		auto* handle = static_cast<OggHandle*>(file_);
 		return stb_vorbis_seek(handle->decoder, static_cast<unsigned int>(capped)) != 0;
+	}
+	case Kind::Opus:
+	{
+		auto* handle = static_cast<OpusHandle*>(file_);
+		return op_pcm_seek(handle->of, static_cast<opus_int64>(frame)) == 0;
 	}
 	case Kind::None:
 		return false;

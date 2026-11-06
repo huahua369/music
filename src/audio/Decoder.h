@@ -33,7 +33,11 @@ public:
 	bool seek(std::uint64_t frame);
 
 private:
-	enum class Kind { None, Wav, Mp3, Flac, Ogg };
+	enum class Kind { None, Wav, Mp3, Flac, Ogg, Opus };
+
+	// .ogg / .oga 里既可能装 Vorbis 也可能装 Opus，分开尝试。
+	bool open_vorbis(const std::filesystem::path& path, std::string* error);
+	bool open_opus(const std::filesystem::path& path, std::string* error);
 
 	Kind kind_ = Kind::None;
 	void* file_ = nullptr;
