@@ -65,6 +65,10 @@ struct AudioEngine::Impl {
 	bool owns_audio = false;
 
 	SDL_AudioStream* stream = nullptr;
+	// 逻辑音频设备：显式 SDL_OpenAudioDevice 打开（不能用
+	// SDL_OpenAudioDeviceStream——它禁止再绑第二条流，交叉淡化需要
+	// 把淡入流绑到同一设备做混音）。shutdown 时 SDL_CloseAudioDevice。
+	SDL_AudioDeviceID device = 0;
 
 	// 命令（受 mutex 保护）
 	bool play_requested = false;
@@ -83,6 +87,16 @@ struct AudioEngine::Impl {
 	double duration_ms = 0.0;
 	std::string title;
 	std::string error;
+	// 当前正在播放的文件（UTF-8 路径）；交叉淡化转正后即下一首的路径，
+	// UI 据此把播放队列对齐到引擎实际播放的曲目。
+	std::string active_path;
+	// 交叉淡化自动切歌计数（snapshot 可见）。
+	std::uint64_t advance_seq = 0;
+
+	// 交叉淡化命令（受 mutex 保护）
+	bool crossfade_enabled = false;
+	double crossfade_seconds = 4.0;
+	std::string next_path;              // UI 指定的下一首；空 = 无
 
 	// 仅解码线程访问
 	Decoder decoder;
@@ -99,19 +113,42 @@ struct AudioEngine::Impl {
 	int eof_stalls = 0;
 	std::vector<float> stereo;
 
+	// ---- 交叉淡化（worker 线程内部状态）----
+	// 喂料流：当前曲目写入的流。绝大多数时候就是设备宿主流 stream；
+	// 一次淡化转正后指向原来的淡入流。宿主流由 SDL_OpenAudioDeviceStream
+	// 创建（销毁它会连设备一起关掉），因此永远保持绑定、绝不销毁。
+	SDL_AudioStream* active = nullptr;
+	// 淡入流：淡化开始时创建、绑到同一设备（SDL 自动混音 + 重采样，
+	// 两首采样率不同也能淡），转正后成为 active。
+	SDL_AudioStream* fade_stream = nullptr;
+	Decoder next_decoder;
+	int next_rate = 0;
+	double next_duration_ms = 0.0;
+	std::string next_title;
+	std::string next_promote_path;      // 淡化目标路径（转正时写入 active_path）
+	std::uint64_t next_fed_frames = 0;
+	bool fading = false;
+	double fade_total_ms = 0.0;
+	Equalizer eq_fade;                  // 淡入声道独立滤波，避免两路互相污染状态
+	std::vector<float> stereo_next;
+
 	void run();
 	void clear_track();
 	void apply_seek(double target_ms);
 	void update_position();
 	std::uint64_t queued_frames() const;
 	std::int64_t target_bytes() const;
+	void cancel_fade();
+	void reset_feeding();
+	void fade_step(std::unique_lock<std::mutex>& lock);
+	void promote_fade();
 };
 
 std::uint64_t AudioEngine::Impl::queued_frames() const
 {
-	if (!stream)
+	if (!active)
 		return 0;
-	const int queued = SDL_GetAudioStreamQueued(stream);
+	const int queued = SDL_GetAudioStreamQueued(active);
 	if (queued <= 0)
 		return 0;
 	return static_cast<std::uint64_t>(queued) / kBytesPerStereoFrame;
@@ -144,8 +181,7 @@ void AudioEngine::Impl::update_position()
 
 void AudioEngine::Impl::clear_track()
 {
-	if (stream)
-		SDL_ClearAudioStream(stream);
+	reset_feeding();
 	decoder.close();
 	sample_rate = 0;
 	fed_frames = 0;
@@ -156,14 +192,57 @@ void AudioEngine::Impl::clear_track()
 	position_ms = 0.0;
 	duration_ms = 0.0;
 	title.clear();
+	active_path.clear();
 	error.clear();
 	state = PlayerState::Stopped;
+}
+
+// 放弃进行中的淡化：销毁淡入流与下一首解码器，恢复当前流增益。
+void AudioEngine::Impl::cancel_fade()
+{
+	if (fade_stream)
+	{
+		SDL_UnbindAudioStream(fade_stream);
+		SDL_DestroyAudioStream(fade_stream);
+		fade_stream = nullptr;
+	}
+	next_decoder.close();
+	next_rate = 0;
+	next_duration_ms = 0.0;
+	next_title.clear();
+	next_promote_path.clear();
+	next_fed_frames = 0;
+	eq_fade = Equalizer{};
+	if (fading && active)
+		SDL_SetAudioStreamGain(active, volume);   // 淡出中途放弃：增益复位
+	fading = false;
+}
+
+// 停掉淡化并把喂料流归位到设备宿主流（开始播新曲目时用；宿主流的
+// 输入格式随后会按新曲目重设）。
+void AudioEngine::Impl::reset_feeding()
+{
+	cancel_fade();
+	if (active && active != stream)
+	{
+		SDL_UnbindAudioStream(active);
+		SDL_DestroyAudioStream(active);
+	}
+	active = stream;
+	if (stream)
+	{
+		SDL_ClearAudioStream(stream);
+		SDL_SetAudioStreamGain(stream, volume);
+	}
 }
 
 void AudioEngine::Impl::apply_seek(double target_ms)
 {
 	if (!decoder.is_open() || sample_rate <= 0)
 		return;
+
+	// 淡化进行中 seek：视为用户对当前曲的干预，放弃这次淡化。
+	cancel_fade();
 
 	if (target_ms < 0.0)
 		target_ms = 0.0;
@@ -178,6 +257,8 @@ void AudioEngine::Impl::apply_seek(double target_ms)
 
 	if (stream)
 		SDL_ClearAudioStream(stream);
+	if (active && active != stream)
+		SDL_ClearAudioStream(active);
 	if (!decoder.seek(frame))
 	{
 		error = "跳转失败";
@@ -198,6 +279,144 @@ void AudioEngine::Impl::apply_seek(double target_ms)
 		SDL_PauseAudioStreamDevice(stream);
 	}
 	position_ms = seek_base_ms;
+	update_position();
+}
+
+// 淡化推进：两路补水 + 按可听位置推进增益斜坡 + 完成判定。
+void AudioEngine::Impl::fade_step(std::unique_lock<std::mutex>& lock)
+{
+	constexpr std::uint64_t kFadeChunkFrames = 1024;   // ~21ms，增益台阶更细
+	bool did_work = false;
+
+	// 旧曲：还没喂完就继续补（小块，让淡出斜坡跟得上）。
+	if (!eof && active &&
+		static_cast<std::int64_t>(queued_frames() * kBytesPerStereoFrame) <
+			target_bytes())
+	{
+		const std::uint64_t got =
+			decoder.read_stereo(stereo.data(), kFadeChunkFrames);
+		if (got == 0)
+			eof = true;
+		else
+		{
+			if (eq_dirty)
+			{
+				eq.configure(sample_rate, eq_next);
+				if (next_rate > 0)
+					eq_fade.configure(next_rate, eq_next);
+				eq_dirty = false;
+			}
+			eq.process(stereo.data(), got);
+			SDL_PutAudioStreamData(active, stereo.data(),
+				static_cast<int>(got * kBytesPerStereoFrame));
+			fed_frames += got;
+			did_work = true;
+		}
+	}
+
+	// 新曲：往淡入流里补水。
+	if (fade_stream && next_decoder.is_open())
+	{
+		const std::int64_t fade_target = next_rate > 0
+			? static_cast<std::int64_t>(static_cast<double>(next_rate) *
+				static_cast<double>(kBytesPerStereoFrame) * kBufferSeconds)
+			: 0;
+		const int fade_queued_bytes = SDL_GetAudioStreamQueued(fade_stream);
+		if (static_cast<std::int64_t>(fade_queued_bytes) < fade_target)
+		{
+			const std::uint64_t got = next_decoder.read_stereo(
+				stereo_next.data(), kFadeChunkFrames);
+			if (got > 0)
+			{
+				eq_fade.process(stereo_next.data(), got);
+				SDL_PutAudioStreamData(fade_stream, stereo_next.data(),
+					static_cast<int>(got * kBytesPerStereoFrame));
+				next_fed_frames += got;
+				did_work = true;
+			}
+		}
+	}
+
+	update_position();
+
+	// 斜坡按「可听位置」推进：流增益在设备取数时才生效，已喂进缓冲的
+	// 帧并不携带增益，所以用 fed-queued 计算进度，否则斜坡会超前。
+	double progress = 0.0;
+	if (fade_stream && next_rate > 0 && fade_total_ms > 0.0)
+	{
+		const int fq = SDL_GetAudioStreamQueued(fade_stream);
+		const std::uint64_t fade_queued = fq > 0
+			? static_cast<std::uint64_t>(fq) / kBytesPerStereoFrame : 0;
+		const std::uint64_t played = next_fed_frames > fade_queued
+			? next_fed_frames - fade_queued : 0;
+		progress = static_cast<double>(played) * 1000.0 /
+			static_cast<double>(next_rate) / fade_total_ms;
+	}
+
+	// 旧曲已放空：立即转正（正常情况下 progress 到 1 时旧曲刚好放完；
+	// 触发偏晚时斜坡没走完也直接补满增益，避免主声道静音等待）。
+	const bool cur_drained = eof && sample_rate > 0 &&
+		queued_frames() <= static_cast<std::uint64_t>(sample_rate / 100);
+	if (progress >= 1.0 || (cur_drained && next_fed_frames > 0))
+	{
+		promote_fade();
+		return;
+	}
+
+	const float g = static_cast<float>(std::clamp(progress, 0.0, 1.0));
+	if (active)
+		SDL_SetAudioStreamGain(active, volume * (1.0f - g));
+	if (fade_stream)
+		SDL_SetAudioStreamGain(fade_stream, volume * g);
+
+	if (!did_work)
+		cv.wait_for(lock, std::chrono::milliseconds(10));
+}
+
+// 淡化完成：淡入流转正为喂料流，解码器/时长/标题切换到新曲。
+void AudioEngine::Impl::promote_fade()
+{
+	// 旧流若是设备宿主流（首次淡化）只清数据、保持绑定——宿主流由
+	// SDL_OpenAudioDeviceStream 创建，销毁它会连设备一起关掉。
+	if (active == stream)
+	{
+		if (stream)
+			SDL_ClearAudioStream(stream);
+	}
+	else if (active)
+	{
+		SDL_UnbindAudioStream(active);
+		SDL_DestroyAudioStream(active);
+	}
+	active = fade_stream;
+	fade_stream = nullptr;
+	if (active)
+		SDL_SetAudioStreamGain(active, volume);
+
+	decoder = std::move(next_decoder);
+	sample_rate = next_rate;
+	duration_ms = next_duration_ms;
+	title = next_title;
+	active_path = next_promote_path;
+	seek_base_ms = 0.0;
+	fed_frames = next_fed_frames;
+	eof = false;
+	eof_last_queued = 0;
+	eof_stalls = 0;
+	// 淡入声道的滤波状态无缝接管（两路各自滤波，互不污染）。
+	eq = std::move(eq_fade);
+	eq_fade = Equalizer{};
+	next_rate = 0;
+	next_duration_ms = 0.0;
+	next_title.clear();
+	next_promote_path.clear();
+	next_fed_frames = 0;
+	fading = false;
+	// 消费掉这次「下一首」指令：UI 检测到 advance_seq 后会把队列对齐
+	// 并推来新的下一首。不清空的话，转正后立刻又满足触发窗口，会把
+	// 刚转正的这首再淡入一遍。
+	next_path.clear();
+	++advance_seq;
 	update_position();
 }
 
@@ -225,14 +444,14 @@ void AudioEngine::Impl::run()
 			std::string decode_error;
 			bool ok = false;
 			double next_duration = 0.0;
-			int next_rate = 0;
+			int opened_rate = 0;
 			try
 			{
 				ok = next.open(path_from_utf8(path), &decode_error);
 				if (ok)
 				{
 					next_duration = next.duration_ms();
-					next_rate = next.sample_rate();
+					opened_rate = next.sample_rate();
 				}
 			}
 			catch (const std::exception& error)
@@ -261,11 +480,13 @@ void AudioEngine::Impl::run()
 				continue;
 			}
 
-			if (stream)
-				SDL_ClearAudioStream(stream);
+			// 上一首可能正处于交叉淡化：停掉并把喂料流归位到宿主流
+			// （内部会清空宿主流缓冲并复位增益）。
+			reset_feeding();
 			decoder = std::move(next);
-			sample_rate = next_rate;
+			sample_rate = opened_rate;
 			duration_ms = next_duration;
+			active_path = path;
 			fed_frames = 0;
 			seek_base_ms = 0.0;
 			eof = false;
@@ -325,16 +546,18 @@ void AudioEngine::Impl::run()
 			restart_requested = false;
 			if (decoder.is_open())
 			{
-			if (stream)
-				SDL_ClearAudioStream(stream);
-			decoder.seek(0);
-			fed_frames = 0;
-			seek_base_ms = 0.0;
-			eof = false;
-			eof_last_queued = 0;
-			eof_stalls = 0;
-			eq.reset();
-			state = PlayerState::Playing;
+				// 重播视为用户干预：放弃进行中的淡化（喂料流保持，格式不变）。
+				cancel_fade();
+				if (active)
+					SDL_ClearAudioStream(active);
+				decoder.seek(0);
+				fed_frames = 0;
+				seek_base_ms = 0.0;
+				eof = false;
+				eof_last_queued = 0;
+				eof_stalls = 0;
+				eq.reset();
+				state = PlayerState::Playing;
 				SDL_ResumeAudioStreamDevice(stream);
 				update_position();
 			}
@@ -364,7 +587,124 @@ void AudioEngine::Impl::run()
 			cv.wait_for(lock, std::chrono::milliseconds(50));
 			continue;
 		}
-		if (eof)
+		if (fading)
+		{
+			fade_step(lock);
+			continue;
+		}
+
+		// 交叉淡化触发：本曲「可听」剩余时长进入淡化窗口即开始准备
+		// 下一首。喂料比播放最多超前 1.5 秒缓冲，短曲会早早解码到头
+		// （eof），但缓冲里还有没放完的声音——因此触发不能要求 !eof，
+		// 且必须放在 eof 分支之前，否则会被自然结束检测抢走。
+		// 没有可听剩余（position 已到头）时不触发。
+		if (crossfade_enabled && !next_path.empty() &&
+			decoder.is_open() && duration_ms > 0.0 && sample_rate > 0)
+		{
+			const double fade_ms = crossfade_seconds * 1000.0;
+			if (fade_ms > 0.0 && duration_ms > fade_ms * 1.5 &&
+				duration_ms - position_ms <= fade_ms &&
+				duration_ms - position_ms > 0.0)
+			{
+				const std::string fade_target = next_path;
+				// 打开下一首可能较慢（MP3 解析），不要持锁阻塞 UI。
+				lock.unlock();
+				Decoder nd;
+				std::string nd_error;
+				bool nd_ok = false;
+				double nd_duration = 0.0;
+				int nd_rate = 0;
+				try
+				{
+					nd_ok = nd.open(path_from_utf8(fade_target), &nd_error);
+					if (nd_ok)
+					{
+						nd_duration = nd.duration_ms();
+						nd_rate = nd.sample_rate();
+					}
+				}
+				catch (const std::exception& e)
+				{
+					nd_error = std::string("无法解析文件路径: ") + e.what();
+					nd.close();
+					nd_ok = false;
+				}
+				lock.lock();
+
+				if (quit)
+				{
+					nd.close();
+					break;
+				}
+				// 打开期间来了其它命令（切歌/停止/seek/暂停/重播）或
+				// 下一首目标已被换掉：放弃这次淡化，交给下一轮循环。
+				// 注意 eof 是预期状态（短曲早已解码到头），不算失效。
+				const bool still_valid = !play_requested && !stop_requested &&
+					!restart_requested && !pause_requested &&
+					seek_request_ms < 0.0 && !fading &&
+					decoder.is_open() && state == PlayerState::Playing &&
+					fade_target == next_path;
+				if (!still_valid)
+				{
+					nd.close();
+					continue;
+				}
+				if (!nd_ok || nd_rate <= 0)
+				{
+					// 下一首打不开：清掉目标，走自然结束（UI 的 Ended
+					// 流程会给出提示）。
+					next_path.clear();
+					continue;
+				}
+
+				// 建第二条流绑到同一设备：SDL 自动做两路混音与重采样，
+				// 两首采样率不同也能交叉淡化。目标格式取逻辑设备的格式
+				// （即初始化时申请的 F32/2/48k）。
+				SDL_AudioStream* fade = nullptr;
+				if (device != 0)
+				{
+					SDL_AudioSpec dev_spec = {};
+					int dev_frames = 0;
+					if (SDL_GetAudioDeviceFormat(device, &dev_spec, &dev_frames))
+					{
+						SDL_AudioSpec in = {};
+						in.format = SDL_AUDIO_F32;
+						in.channels = 2;
+						in.freq = nd_rate;
+						fade = SDL_CreateAudioStream(&in, &dev_spec);
+						if (fade && !SDL_BindAudioStream(device, fade))
+						{
+							SDL_DestroyAudioStream(fade);
+							fade = nullptr;
+						}
+					}
+				}
+				if (!fade)
+				{
+					next_path.clear();
+					continue;
+				}
+
+				SDL_SetAudioStreamGain(fade, 0.0f);
+				fade_stream = fade;
+				next_decoder = std::move(nd);
+				next_rate = nd_rate;
+				next_duration_ms = nd_duration;
+				next_title = display_name(fade_target);
+				next_promote_path = fade_target;
+				next_fed_frames = 0;
+				stereo_next.resize(static_cast<std::size_t>(kChunkFrames) * 2);
+				eq_fade.configure(next_rate, eq_next);
+				eq_fade.reset();
+				fade_total_ms = fade_ms;
+				fading = true;
+				continue;
+			}
+		}
+
+		// 自然结束检测：交叉淡化不可用（未开/无下一首/打开失败/曲目太短）
+		// 时走这里，语义与旧版完全一致。
+		if (eof && !fading)
 		{
 			update_position();
 			// SDL 的设备缓冲里可能还压着近一秒音频，严格等队列归零会让状态
@@ -405,6 +745,7 @@ void AudioEngine::Impl::run()
 			}
 			continue;
 		}
+
 		if (static_cast<std::int64_t>(queued_frames() * kBytesPerStereoFrame) >=
 			target_bytes())
 		{
@@ -426,7 +767,7 @@ void AudioEngine::Impl::run()
 			eq_dirty = false;
 		}
 		eq.process(stereo.data(), got);
-		SDL_PutAudioStreamData(stream, stereo.data(),
+		SDL_PutAudioStreamData(active, stereo.data(),
 			static_cast<int>(got * kBytesPerStereoFrame));
 		fed_frames += got;
 		update_position();
@@ -463,9 +804,12 @@ bool AudioEngine::initialize()
 	spec.format = SDL_AUDIO_F32;
 	spec.channels = 2;
 	spec.freq = 48000;
-	self.stream = SDL_OpenAudioDeviceStream(
-		SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
-	if (!self.stream)
+	// 不用 SDL_OpenAudioDeviceStream：它打开的设备禁止再绑定第二条流
+	// （交叉淡化的淡入流需要绑到同一设备混音）。手动开逻辑设备 + 建流
+	// 绑定，设备格式固定为 F32 / 双声道 / 48 kHz，采样率转换由流完成。
+	self.device = SDL_OpenAudioDevice(
+		SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec);
+	if (self.device == 0)
 	{
 		self.state = PlayerState::Error;
 		self.error = std::string("打开音频设备失败: ") + SDL_GetError();
@@ -476,8 +820,29 @@ bool AudioEngine::initialize()
 		}
 		return false;
 	}
+	self.stream = SDL_CreateAudioStream(&spec, &spec);
+	if (!self.stream || !SDL_BindAudioStream(self.device, self.stream))
+	{
+		const std::string reason = self.stream
+			? std::string("绑定音频流失败: ") + SDL_GetError()
+			: std::string("创建音频流失败: ") + SDL_GetError();
+		if (self.stream)
+			SDL_DestroyAudioStream(self.stream);
+		self.stream = nullptr;
+		SDL_CloseAudioDevice(self.device);
+		self.device = 0;
+		self.state = PlayerState::Error;
+		self.error = reason;
+		if (self.owns_audio)
+		{
+			SDL_QuitSubSystem(SDL_INIT_AUDIO);
+			self.owns_audio = false;
+		}
+		return false;
+	}
 
 	SDL_SetAudioStreamGain(self.stream, self.volume);
+	self.active = self.stream;
 	self.stereo.resize(static_cast<std::size_t>(kChunkFrames) * 2);
 	self.worker = std::thread([&self] { self.run(); });
 	self.initialized = true;
@@ -496,10 +861,28 @@ void AudioEngine::shutdown()
 	}
 	if (self.worker.joinable())
 		self.worker.join();
+	// 先拆掉绑在设备上的所有流（淡入流/转正后的喂料流/主流），再关
+	// 逻辑设备，最后退出音频子系统。
+	{
+		std::lock_guard lock(self.mutex);
+		self.cancel_fade();
+		if (self.active && self.active != self.stream)
+		{
+			SDL_UnbindAudioStream(self.active);
+			SDL_DestroyAudioStream(self.active);
+		}
+		self.active = nullptr;
+	}
 	if (self.stream)
 	{
+		SDL_UnbindAudioStream(self.stream);
 		SDL_DestroyAudioStream(self.stream);
 		self.stream = nullptr;
+	}
+	if (self.device != 0)
+	{
+		SDL_CloseAudioDevice(self.device);
+		self.device = 0;
 	}
 	{
 		std::lock_guard lock(self.mutex);
@@ -588,8 +971,32 @@ void AudioEngine::set_volume(float volume)
 	volume = std::clamp(volume, 0.0f, 1.0f);
 	std::lock_guard lock(self.mutex);
 	self.volume = volume;
-	if (self.stream)
-		SDL_SetAudioStreamGain(self.stream, volume);
+	// 淡化期间两路增益由 worker 按斜坡每轮重设（最多滞后 10ms），
+	// 这里只改非淡化期的喂料流，避免把斜坡砸平。
+	if (!self.fading)
+	{
+		if (self.active)
+			SDL_SetAudioStreamGain(self.active, volume);
+		if (self.stream && self.active != self.stream)
+			SDL_SetAudioStreamGain(self.stream, volume);
+	}
+}
+
+void AudioEngine::set_crossfade(bool enabled, double seconds)
+{
+	Impl& self = *impl_;
+	std::lock_guard lock(self.mutex);
+	self.crossfade_enabled = enabled;
+	self.crossfade_seconds = std::clamp(seconds, 0.5, 12.0);
+	self.cv.notify_all();
+}
+
+void AudioEngine::set_next_file(std::string path)
+{
+	Impl& self = *impl_;
+	std::lock_guard lock(self.mutex);
+	self.next_path = std::move(path);
+	self.cv.notify_all();
 }
 
 void AudioEngine::set_equalizer(const EqSettings& settings)
@@ -612,6 +1019,8 @@ Snapshot AudioEngine::snapshot() const
 	result.volume = self.volume;
 	result.title = self.title;
 	result.error = self.error;
+	result.advance_seq = self.advance_seq;
+	result.advance_path = self.active_path;
 	return result;
 }
 

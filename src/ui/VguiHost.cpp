@@ -818,6 +818,18 @@ struct Shell {
 	vgui_widget* settings_scroll = nullptr;
 	float settings_scroll_y = 0.0f;
 
+	// ---- 交叉淡化（自动切歌平滑过渡）----
+	// crossfade 是工作副本（同 eq）：UI 改动写这里，经 apply_crossfade
+	// 同步到 store 与引擎。engine_next_path 记录最近推给引擎的下一首，
+	// 用于避免逐帧重推；last_advance_seq 记住引擎已处理到的自动切歌
+	// 序号，变化即代表引擎已无缝切到下一首。
+	music::playback::CrossfadeSettings crossfade;
+	std::string engine_next_path;
+	std::uint64_t last_advance_seq = 0;
+	vgui_widget* crossfade_sec_slider = nullptr;
+	vgui_widget* crossfade_sec_label = nullptr;
+	std::string shown_crossfade_sec;
+
 	// ---- M4：歌单 / 播放历史 / 播放现场 ----
 	// 与 library.json 分开的 playback.json，跨页面与主题重建持久存在。
 	music::playback::PlaybackStore store;
@@ -1099,6 +1111,43 @@ void update_next_up(Shell& shell)
 	set_text(shell.next_up, shell.shown_next_up, next);
 }
 
+// 把「按当前循环/随机规则得出的下一首」推给引擎，供交叉淡化提前解码。
+// 每帧调用：随机模式下 PlayQueue 会缓存一次抽选（重复询问不换目标），
+// 这里只在结果变化时才真正通知引擎。
+void push_next_to_engine(Shell& shell)
+{
+	if (!shell.audio)
+		return;
+	std::string next;
+	if (shell.crossfade.enabled && !shell.queue.empty())
+	{
+		const auto repeat = shell.repeat_mode;
+		const std::size_t cur = shell.queue.current_index();
+		if (repeat == music::playback::RepeatMode::One &&
+			cur != music::playback::PlayQueue::npos)
+		{
+			// 单曲循环：下一首就是自己（淡出后从开头淡入）。
+			next = shell.queue.at(cur).path;
+		}
+		else if (shell.shuffle_on)
+		{
+			if (const auto* t = shell.queue.peek_next(
+					true, repeat == music::playback::RepeatMode::All))
+				next = t->path;
+		}
+		else if (const auto* t = shell.queue.peek_next(
+				false, repeat == music::playback::RepeatMode::All))
+		{
+			next = t->path;
+		}
+	}
+	if (next != shell.engine_next_path)
+	{
+		shell.engine_next_path = next;
+		shell.audio->set_next_file(next);
+	}
+}
+
 // 把当前播放现场写进 store（尚未落盘）；退出或定时刷新时由 save_session 落盘。
 void capture_session(Shell& shell, const music::audio::Snapshot& snap)
 {
@@ -1141,6 +1190,28 @@ void persist_now(Shell& shell)
 	if (shell.audio)
 		capture_session(shell, shell.audio->snapshot());
 	shell.store.save();
+}
+
+// 引擎已通过交叉淡化无缝切到下一首（advance_seq 变化）：把播放队列、
+// 历史记录对齐过去。不调用 play_queue_index——那会让引擎重新打开文件、
+// 打断正在进行的播放。
+void adopt_engine_advance(Shell& shell, const music::audio::Snapshot& snap)
+{
+	shell.last_advance_seq = snap.advance_seq;
+	const std::string promoted = snap.advance_path;
+	if (promoted.empty())
+		return;
+	const std::string prev_path = shell.queue.current()
+		? shell.queue.current()->path : std::string();
+	bool adopted = shell.queue.adopt_peeked();
+	if (!adopted)
+		adopted = shell.queue.adopt_path(promoted, shell.shuffle_on);
+	if (!adopted)
+		return;
+	// 单曲循环的原地重播不重复记历史（与自然结束时的语义一致）。
+	if (promoted != prev_path)
+		shell.store.record_play(promoted, display_title(shell, promoted));
+	persist_now(shell);
 }
 
 void play_queue_index(Shell& shell, std::size_t index)
@@ -1587,6 +1658,11 @@ void refresh_player(Shell& shell)
 	set_text(shell.time_cur, shell.shown_time_cur, format_time(shown_position));
 	set_text(shell.time_total, shell.shown_time_total, format_time(snap.duration_ms));
 
+	// 交叉淡化：引擎已无缝切到下一首，把队列与历史对齐过去。
+	// 放在 Ended 处理之前——淡化切歌不经过 Ended 状态。
+	if (snap.advance_seq != shell.last_advance_seq)
+		adopt_engine_advance(shell, snap);
+
 	if (snap.state == music::audio::PlayerState::Ended &&
 		shell.last_state != music::audio::PlayerState::Ended)
 	{
@@ -1627,6 +1703,9 @@ void refresh_player(Shell& shell)
 			play_queue_index(shell, shell.queue.current_index());
 	}
 	shell.last_state = snap.state;
+	// 交叉淡化：放在最后——前面的 Ended 处理与引擎转正对齐都可能刚改过
+	// 队列/当前曲目，这里推给引擎的必须是最终状态（无变化时零开销）。
+	push_next_to_engine(shell);
 	// 播放现场每 5 秒节流写盘；结构性变更由 persist_now() 立即落盘。
 	save_session(shell, snap, false);
 }
@@ -4124,6 +4203,48 @@ void on_eq_preset(vgui_widget* widget, const vgui_event* event, void* user)
 	shell.pending_content_rebuild = true;
 }
 
+// 交叉淡化设置变化：写 store（内存）+ 通知引擎。滑杆拖动靠 5 秒节流
+// 落盘；开关是结构性设置，切换立即落盘。
+void apply_crossfade(Shell& shell)
+{
+	shell.store.set_crossfade(shell.crossfade);
+	if (shell.audio)
+		shell.audio->set_crossfade(shell.crossfade.enabled,
+			shell.crossfade.seconds);
+}
+
+std::string format_crossfade_sec(double seconds)
+{
+	char buf[32];
+	std::snprintf(buf, sizeof(buf), "%.1f 秒", seconds);
+	return buf;
+}
+
+void on_crossfade_toggle(vgui_widget* widget, float value, void* user)
+{
+	(void)widget;
+	auto* shell = static_cast<Shell*>(user);
+	if (!shell)
+		return;
+	shell->crossfade.enabled = value > 0.5f;
+	apply_crossfade(*shell);
+	persist_now(*shell);
+	// 提示行文案（生效中/已关闭）要跟着变。
+	shell->pending_content_rebuild = true;
+}
+
+void on_crossfade_seconds(vgui_widget* widget, float value, void* user)
+{
+	(void)widget;
+	auto* shell = static_cast<Shell*>(user);
+	if (!shell)
+		return;
+	shell->crossfade.seconds = value;
+	apply_crossfade(*shell);
+	set_text(shell->crossfade_sec_label, shell->shown_crossfade_sec,
+		format_crossfade_sec(value));
+}
+
 void build_settings(Shell& shell)
 {
 	// 设置页本身不画封面，先结算一次缓存再显示数字，页面上的张数才和实际一致
@@ -4132,7 +4253,7 @@ void build_settings(Shell& shell)
 
 	vgui_widget* c = shell.content;
 	add_label(c, "设置", 24.0f, kText);
-	add_label(c, "曲库与扫描结果保存在 JSON 文件；其余选项为占位", 13.0f, kMuted);
+	add_label(c, "曲库与扫描结果保存在 JSON 文件；均衡器/交叉淡化即时生效", 13.0f, kMuted);
 
 	// 卡片放进可纵向滚动的内层面板：加入均衡器后设置页远超一屏，
 	// 固定布局会直接截掉底部卡片。
@@ -4195,7 +4316,33 @@ void build_settings(Shell& shell)
 	add_switch_row(appear, "减少动画", false);
 
 	vgui_widget* playback = add_section_card(c, "播放");
-	add_switch_row(playback, "交叉淡化", false, nullptr, nullptr, false);
+	add_switch_row(playback, "交叉淡化（自动切歌平滑过渡）",
+		shell.crossfade.enabled, on_crossfade_toggle, &shell, false);
+	add_label(playback, shell.crossfade.enabled
+		? "当前生效：本曲临近结尾时下一首淡入、本曲淡出，无缝衔接"
+		: "已关闭：每首播完停止片刻再切下一首", 12.0f, kMuted);
+	{
+		// 淡化时长：太短听不出效果，太长会把安静的尾奏盖掉，0.5–12 秒。
+		vgui_widget* row = vgui_widget_add(playback, VGUI_PANEL, nullptr);
+		vgui_widget_set_layout(row, VGUI_LAYOUT_ROW);
+		vgui_widget_set_align_items(row, VGUI_ALIGN_CENTER);
+		vgui_widget_set_gap(row, 12.0f);
+		vgui_widget_set_size(row, 0.0f, 30.0f);
+		make_flat(row);
+		add_label(row, "时长", 13.0f, kText);
+		shell.crossfade_sec_slider = vgui_widget_add(row, VGUI_SLIDER, nullptr);
+		vgui_widget_set_grow(shell.crossfade_sec_slider, 1.0f);
+		vgui_widget_set_range(shell.crossfade_sec_slider, 0.5f, 12.0f);
+		vgui_widget_set_step(shell.crossfade_sec_slider, 0.5f);
+		vgui_widget_set_value(shell.crossfade_sec_slider,
+			static_cast<float>(shell.crossfade.seconds));
+		vgui_widget_set_accent(shell.crossfade_sec_slider, kAccent);
+		vgui_widget_on_value(shell.crossfade_sec_slider,
+			on_crossfade_seconds, &shell);
+		shell.crossfade_sec_label = add_label(row,
+			format_crossfade_sec(shell.crossfade.seconds).c_str(), 12.0f, kMuted);
+		shell.shown_crossfade_sec.clear();
+	}
 	add_switch_row(playback, "睡眠定时", false);
 
 	// 均衡器：启用开关 + 预设 + 前级 + 十段滑杆。滑杆拖动只改内存与
@@ -5142,6 +5289,10 @@ bool VguiHost::create(const char* title, int width, int height)
 	// 均衡器设置随 playback.json 恢复，直接交给引擎（无需等待播放）。
 	self.shell.eq = self.shell.store.eq();
 	self.audio.set_equalizer(self.shell.eq);
+	// 交叉淡化设置同理。
+	self.shell.crossfade = self.shell.store.crossfade();
+	self.audio.set_crossfade(self.shell.crossfade.enabled,
+		self.shell.crossfade.seconds);
 	self.window->viewport->ui = self.ui;
 	self.running = true;
 	self.created = true;

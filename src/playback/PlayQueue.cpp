@@ -117,11 +117,13 @@ const Track* PlayQueue::current() const
 void PlayQueue::set_current(std::size_t index)
 {
 	current_ = index < tracks_.size() ? index : npos;
+	peeked_ = npos;
 	reset_shuffle();
 }
 
 bool PlayQueue::next()
 {
+	peeked_ = npos;
 	if (tracks_.empty())
 		return false;
 	if (current_ == npos)
@@ -137,6 +139,7 @@ bool PlayQueue::next()
 
 bool PlayQueue::previous()
 {
+	peeked_ = npos;
 	if (tracks_.empty())
 		return false;
 	if (current_ == npos)
@@ -156,10 +159,12 @@ void PlayQueue::reset_shuffle()
 	shuffle_played_.assign(tracks_.size(), 0);
 	if (current_ != npos && current_ < tracks_.size())
 		shuffle_played_[current_] = 1;
+	peeked_ = npos;
 }
 
 bool PlayQueue::next_shuffle(bool repeat_all)
 {
+	peeked_ = npos;
 	if (tracks_.empty())
 		return false;
 	if (shuffle_played_.size() != tracks_.size())
@@ -203,6 +208,7 @@ bool PlayQueue::next_shuffle(bool repeat_all)
 
 bool PlayQueue::previous_shuffle()
 {
+	peeked_ = npos;
 	if (shuffle_history_.empty())
 		return false;
 	const std::size_t previous = shuffle_history_.back();
@@ -211,6 +217,101 @@ bool PlayQueue::previous_shuffle()
 		return false;
 	current_ = previous;
 	return true;
+}
+
+// ---- 交叉淡化预取 ----
+
+const Track* PlayQueue::peek_next(bool shuffle, bool repeat_all)
+{
+	if (tracks_.empty())
+		return nullptr;
+
+	if (!shuffle)
+	{
+		// 顺序模式：下一首是确定性的，不需要缓存。
+		std::size_t at = current_ == npos ? 0 : current_ + 1;
+		if (at >= tracks_.size())
+			at = repeat_all ? 0 : npos;
+		return at == npos ? nullptr : &tracks_[at];
+	}
+
+	// 随机模式：缓存一次抽选，重复询问不换目标。
+	if (peeked_ != npos && peeked_ < tracks_.size() && peeked_shuffle_)
+		return &tracks_[peeked_];
+
+	if (shuffle_played_.size() != tracks_.size())
+	{
+		shuffle_history_.clear();
+		shuffle_played_.assign(tracks_.size(), 0);
+		if (current_ != npos && current_ < tracks_.size())
+			shuffle_played_[current_] = 1;
+	}
+
+	std::vector<std::size_t> candidates;
+	candidates.reserve(tracks_.size());
+	for (std::size_t i = 0; i < tracks_.size(); ++i)
+		if (!shuffle_played_[i])
+			candidates.push_back(i);
+	if (candidates.empty())
+	{
+		if (!repeat_all)
+			return nullptr;   // 一轮放完，不重复
+		// 新一轮：与 next_shuffle 相同的语义——重新允许所有曲目，
+		// 仅排除当前这首避免两轮撞车。
+		shuffle_played_.assign(tracks_.size(), 0);
+		if (current_ != npos && current_ < tracks_.size())
+			shuffle_played_[current_] = 1;
+		for (std::size_t i = 0; i < tracks_.size(); ++i)
+			if (!shuffle_played_[i])
+				candidates.push_back(i);
+		if (candidates.empty())
+			return nullptr;   // 队列只有一首
+	}
+
+	std::uniform_int_distribution<std::size_t> dist(0, candidates.size() - 1);
+	peeked_ = candidates[dist(rng_)];
+	peeked_shuffle_ = true;
+	return &tracks_[peeked_];
+}
+
+void PlayQueue::adopt_index(std::size_t index, bool shuffle)
+{
+	if (shuffle && index < shuffle_played_.size())
+	{
+		if (current_ != npos && current_ < tracks_.size())
+			shuffle_history_.push_back(current_);
+		shuffle_played_[index] = 1;
+	}
+	current_ = index;
+	peeked_ = npos;
+}
+
+bool PlayQueue::adopt_peeked()
+{
+	if (peeked_ == npos || peeked_ >= tracks_.size())
+	{
+		peeked_ = npos;
+		return false;
+	}
+	// 采纳的是预取结果：按预取时的模式标记。
+	const bool shuffle = peeked_shuffle_;
+	const std::size_t pick = peeked_;
+	peeked_ = npos;
+	adopt_index(pick, shuffle);
+	return true;
+}
+
+bool PlayQueue::adopt_path(const std::string& path, bool shuffle)
+{
+	if (path.empty())
+		return false;
+	for (std::size_t i = 0; i < tracks_.size(); ++i)
+		if (tracks_[i].path == path)
+		{
+			adopt_index(i, shuffle);
+			return true;
+		}
+	return false;
 }
 
 } // namespace music::playback

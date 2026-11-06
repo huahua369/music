@@ -83,6 +83,8 @@ cmake --build --preset x64-release
 
 **均衡器**：设置页内置十段图形 EQ（31 Hz–16 kHz，±12 dB，RBJ peaking 双二阶级联）与前级增益，附 8 个预设（平直/流行/摇滚/爵士/古典/电子/低音增强/人声，带提升的预设自动配负前级防削波）。设置随 `playback.json` 持久化，增益调整即时生效（重算系数但保留滤波状态，无咔嗒声）；关闭时逐位直通。`--dsp-test` 对中心增益、频段隔离、前级、限幅做纯数学自测。
 
+**交叉淡化**：设置页可开启（默认关闭）并调 0.5–12 秒淡化时长。当前曲目临近结尾时，下一首提前淡入、本曲淡出，两首无缝重叠——走双 SDL 音频流混音，两首采样率不同（如 MP3 44.1 kHz → Opus 48 kHz）也能平滑过渡；均衡器对两路各自生效，转正后滤波状态无缝接管。随机模式会提前抽选下一首参与淡化（一轮内仍不重复）；单曲循环表现为无缝自我衔接，且不重复记播放历史。手动切歌 / seek / 停止会立即取消进行中的淡化。`--crossfade-test` 用两段不同采样率的正弦波验证无缝切歌、不经「结束」状态与第二首自然播完。
+
 ## 曲库数据与持久化
 
 曲库不依赖数据库服务，全部保存在一个 JSON 文件中（使用 vcpkg 的 `nlohmann-json`，header-only）：
@@ -165,6 +167,13 @@ $env:SDL_AUDIODRIVER = 'dummy'
 ```powershell
 $env:SDL_AUDIODRIVER = 'dummy'
 .\out\bin\x64d\music.exe --audio-test .\out\test-tone.wav
+```
+
+无窗口交叉淡化测试（自动生成两段不同采样率的正弦波，1.5 秒淡化连续播放，验证无缝转正与自然结束）：
+
+```powershell
+$env:SDL_AUDIODRIVER = 'dummy'
+.\out\bin\x64d\music.exe --crossfade-test
 ```
 
 注意在 PowerShell 中单独设置 `SDL_AUDIODRIVER`。`cmd` 的 `set X=y &` 会把尾随空格带进变量，SDL 会报 `Audio target 'dummy ' not available`。

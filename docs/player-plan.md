@@ -708,7 +708,19 @@ vulkan-memory-allocator、icu、harfbuzz[icu]、fontconfig、entt、clipper2
 > - **设置页滚动**：加入 EQ 后设置页远超一屏 —— 内容套 `vgui_panel_set_scrollable(page,0,1)`；点预设/开关会整页重建，重建前 `vgui_panel_get_scroll` 存进 Shell、建完 `set_scroll` 恢复。**坑**：内层面板指针随内容区销毁，重建开头若对悬垂指针 `get_scroll` 直接崩溃（实测）—— `vgui_widget_clear` 后必须置空。
 > - **WRAP 布局坑**：预设按钮行用 WRAP 会按初始宽度预留换行高度，留出一大块空白；八个短按钮定宽 78px 用 ROW + 固定行高即可。
 > - **测试**：新增 `--dsp-test`（纯数学、无音频设备）：关闭逐位直通、1 kHz 中心 +6 dB 实测 6.00 dB、62 Hz 段拉满对 8 kHz 信号 +0.00 dB（隔离）、前级 -6 dB 精确、reset 确定性、大增益限幅；`--store-test` 加 eq 往返断言。UI 实测：预设点击 → 滑杆/标签/开关/JSON 全联动，重启后设置恢复，滚动位置保持。
-> 仍待做：交叉淡化（设置页占位）、睡眠定时、歌词、gapless。
+> 仍待做：睡眠定时、歌词、gapless。
+
+> **M4 第十一刀（2026-11-06 晚）**：交叉淡化（crossfade）。
+> - **双流混音**：设备用 `SDL_OpenAudioDevice` + `SDL_CreateAudioStream` 显式打开（**不能用 `SDL_OpenAudioDeviceStream`——它打开的设备禁止再绑第二条流**，实测报 "Cannot change stream bindings"）。淡化开始时为下一首建第二条流绑到同一设备，SDL 自动做两路混音与重采样——**两首采样率不同（44.1k→48k）也能淡**。淡入流转正后成为喂料流，旧流解绑销毁；设备流只在 shutdown 时 `SDL_CloseAudioDevice`。
+> - **喂料流抽象**：`active` 指针指向当前曲目写入的流（平时=主流，转正后=原淡入流）；`queued_frames()`/喂料都走 `active`。EQ 两路各自一份（`eq`/`eq_fade`），转正时 `std::move` 接管滤波状态，互不污染。
+> - **触发按「可听位置」**：喂料比播放最多超前 1.5 秒缓冲，短曲会早早解码到头（`eof`）但缓冲里还有没放完的声音——触发条件不能要求 `!eof`，且必须放在自然结束检测**之前**（否则被 Ended 分支抢走，实测踩坑）。触发窗口 `duration - position <= fade 秒` 且仍有可听剩余。
+> - **斜坡按可听时间推进**：流增益在设备取数时才生效（已入缓冲的帧不携带增益），进度用 `fed-queued` 而不是已喂帧数，否则斜坡超前 1.5 秒。淡化期间小块喂数（1024 帧 ≈21ms）让台阶更细。
+> - **转正后清空 `next_path`**：否则转正后立刻又满足触发窗口，把刚转正的这首再淡入一遍（实测踩坑）。UI 检测到 `advance_seq` 变化后把队列对齐并推来新的下一首。
+> - **取消路径**：切歌/停止/seek/重播一律 `cancel_fade()`（销毁淡入流 + 关下一首解码器 + 复位增益）；淡化启动的解锁窗口内来任何命令都放弃本次淡化（`still_valid` 校验，注意 eof 是预期状态不算失效）。
+> - **队列对齐**：`PlayQueue` 新增 `peek_next(shuffle,repeat_all)`（顺序=确定性的下一首；随机=缓存一次抽选，重复询问不换目标，队列/当前曲目一变即失效）与 `adopt_peeked()` / `adopt_path(path,shuffle)`（引擎已播预取曲时对齐：不走 `set_current`——那会重置随机状态丢掉本轮已播标记）。UI `adopt_engine_advance`：记录播放历史（单曲循环原地重播除外）、`persist_now`。`push_next_to_engine` 放在 refresh_player **最后**——Ended 处理与转正对齐都可能刚改过队列。
+> - **持久化**：`playback.json` 顶层 `crossfade {enabled, seconds}`（读入钳制 0.5–12）。
+> - **UI**：设置页「播放」卡片：交叉淡化开关（切时提示行变文案+立即落盘）、时长滑杆 0.5–12 秒（0.5 步进，拖动走 5 秒节流）。单曲循环=淡出自己淡入自己（无缝循环）；随机模式预取的下一首参与淡化。
+> - **测试**：新增 `--crossfade-test`（内嵌 WAV 生成器）：440Hz@44.1k + 880Hz@48k 各 3 秒、1.5 秒淡化——断言转正时仍 Playing（无缝）、标题/时长/advance_path 已换、不经 Ended、第二首自然播完。UI 便携模式实测（30s+120s、8 秒淡化连拍）：alpha 到 0:30/0:30 时仍是「播放中」（自然结束必现「播放结束」），转正后 beta 显示 0:11（重叠已消耗 8s）——无缝链路实证。`--store-test` 加 crossfade 往返+钳制断言。回归全绿（crossfade/store/dsp/五格式 audio/smoke）。
 
 > **M4 第九刀（2026-11-06 晚）**：大曲库（10 万首）压测与优化。
 > - **基线**：Debug `/Od` 加载 10 万首 JSON（约 40 MB）要 38 秒 —— 打点定位：解析 14.7s、字段 5.7s、排序 5.2s。Release 实际只要 1.5 秒，大头是 Debug 优化缺失 + MTd 调试堆。

@@ -147,6 +147,179 @@ int run_audio_test(const std::string& path)
 	return 0;
 }
 
+// 写一个 16-bit PCM 单声道正弦波 WAV（交叉淡化自测的素材）。
+bool write_pcm16_wav(const std::filesystem::path& path, double hz,
+	double seconds, int rate)
+{
+	std::ofstream f(path, std::ios::binary);
+	if (!f)
+		return false;
+	const auto put32 = [&f](std::uint32_t v)
+	{ f.write(reinterpret_cast<const char*>(&v), 4); };
+	const auto put16 = [&f](std::uint16_t v)
+	{ f.write(reinterpret_cast<const char*>(&v), 2); };
+	const std::uint32_t frames =
+		static_cast<std::uint32_t>(seconds * static_cast<double>(rate));
+	const std::uint32_t data_bytes = frames * 2;
+	f.write("RIFF", 4);
+	put32(36 + data_bytes);
+	f.write("WAVE", 4);
+	f.write("fmt ", 4);
+	put32(16);
+	put16(1);          // PCM
+	put16(1);          // 单声道
+	put32(static_cast<std::uint32_t>(rate));
+	put32(static_cast<std::uint32_t>(rate) * 2);
+	put16(2);
+	put16(16);
+	f.write("data", 4);
+	put32(data_bytes);
+	for (std::uint32_t i = 0; i < frames; ++i)
+	{
+		const double t = static_cast<double>(i) / static_cast<double>(rate);
+		const double v = 0.6 * std::sin(6.283185307179586 * hz * t);
+		const std::int16_t s = static_cast<std::int16_t>(v * 32767.0);
+		f.write(reinterpret_cast<const char*>(&s), 2);
+	}
+	return f.good();
+}
+
+// 交叉淡化端到端自测：两段不同频率、不同采样率的正弦波，开 1.5 秒
+// 淡化连续播放。断言：引擎无缝切到第二首（advance_seq 递增、切歌瞬间
+// 仍是 Playing、标题/时长换新、不经 Ended），第二首自然播完进 Ended。
+int run_crossfade_test()
+{
+	namespace fs = std::filesystem;
+	const fs::path dir = fs::absolute("out");
+	std::error_code ec;
+	fs::create_directories(dir, ec);
+	const fs::path a = dir / "crossfade-a.wav";   // 440 Hz @ 44.1 kHz
+	const fs::path b = dir / "crossfade-b.wav";   // 880 Hz @ 48 kHz
+	if (!write_pcm16_wav(a, 440.0, 3.0, 44100) ||
+		!write_pcm16_wav(b, 880.0, 3.0, 48000))
+	{
+		std::fprintf(stderr, "[crossfade-test] 无法生成测试音频\n");
+		return 1;
+	}
+	const std::string a_u8 = music::library::path_to_utf8(a);
+	const std::string b_u8 = music::library::path_to_utf8(b);
+
+	music::audio::AudioEngine engine;
+	if (!engine.initialize())
+	{
+		std::fprintf(stderr, "[crossfade-test] 初始化失败: %s\n",
+			engine.last_error().c_str());
+		return 1;
+	}
+	engine.set_volume(0.3f);
+	engine.set_crossfade(true, 1.5);
+	engine.set_next_file(b_u8);
+	engine.play_file(a_u8);
+
+	auto wait_state = [&engine](music::audio::PlayerState want, int timeout_ms)
+	{
+		const auto deadline = std::chrono::steady_clock::now() +
+			std::chrono::milliseconds(timeout_ms);
+		music::audio::Snapshot snap = engine.snapshot();
+		while (std::chrono::steady_clock::now() < deadline)
+		{
+			snap = engine.snapshot();
+			if (snap.state == want || snap.state == music::audio::PlayerState::Error)
+				return snap;
+			std::this_thread::sleep_for(10ms);
+		}
+		return snap;
+	};
+
+	music::audio::Snapshot snap =
+		wait_state(music::audio::PlayerState::Playing, 5000);
+	if (snap.state != music::audio::PlayerState::Playing)
+	{
+		std::fprintf(stderr, "[crossfade-test] 播放启动失败: %s (%s)\n",
+			music::audio::to_string(snap.state), snap.error.c_str());
+		return 1;
+	}
+	if (snap.advance_seq != 0)
+	{
+		std::fprintf(stderr, "[crossfade-test] 尚未到切换点 advance_seq 已非 0\n");
+		return 1;
+	}
+
+	// 等淡化触发并转正（3 秒曲 + 1.5 秒淡化 → 约 3 秒处转正）。
+	music::audio::Snapshot promoted;
+	bool advanced = false;
+	const auto deadline = std::chrono::steady_clock::now() +
+		std::chrono::milliseconds(12000);
+	while (std::chrono::steady_clock::now() < deadline)
+	{
+		promoted = engine.snapshot();
+		if (promoted.state == music::audio::PlayerState::Error)
+		{
+			std::fprintf(stderr, "[crossfade-test] 播放出错: %s\n",
+				promoted.error.c_str());
+			return 1;
+		}
+		if (promoted.advance_seq >= 1)
+		{
+			advanced = true;
+			break;
+		}
+		std::this_thread::sleep_for(10ms);
+	}
+	if (!advanced)
+	{
+		std::fprintf(stderr, "[crossfade-test] 淡化转正未发生（advance_seq=%llu）\n",
+			static_cast<unsigned long long>(promoted.advance_seq));
+		return 1;
+	}
+	std::printf("[crossfade-test] promoted: state=%s title=%s pos=%.0f/%.0f ms\n",
+		music::audio::to_string(promoted.state), promoted.title.c_str(),
+		promoted.position_ms, promoted.duration_ms);
+	// 切歌瞬间必须仍在播放（无缝），标题与时长已是第二首。
+	if (promoted.state != music::audio::PlayerState::Playing)
+	{
+		std::fprintf(stderr, "[crossfade-test] 转正时状态异常: %s\n",
+			music::audio::to_string(promoted.state));
+		return 1;
+	}
+	if (promoted.title != "crossfade-b" || promoted.advance_path != b_u8)
+	{
+		std::fprintf(stderr, "[crossfade-test] 转正后曲目不对: title=%s path=%s\n",
+			promoted.title.c_str(), promoted.advance_path.c_str());
+		return 1;
+	}
+	if (promoted.duration_ms < 2900.0 || promoted.duration_ms > 3100.0)
+	{
+		std::fprintf(stderr, "[crossfade-test] 第二首时长异常: %.0f ms\n",
+			promoted.duration_ms);
+		return 1;
+	}
+
+	// 第二首自然播完。
+	snap = wait_state(music::audio::PlayerState::Ended, 10000);
+	std::printf("[crossfade-test] end: state=%s title=%s pos=%.0f/%.0f ms\n",
+		music::audio::to_string(snap.state), snap.title.c_str(),
+		snap.position_ms, snap.duration_ms);
+	if (snap.state != music::audio::PlayerState::Ended ||
+		snap.position_ms < snap.duration_ms - 60.0)
+	{
+		std::fprintf(stderr, "[crossfade-test] 第二首自然结束未被正确检测\n");
+		return 1;
+	}
+
+	engine.stop();
+	snap = wait_state(music::audio::PlayerState::Stopped, 1000);
+	if (snap.state != music::audio::PlayerState::Stopped)
+	{
+		std::fprintf(stderr, "[crossfade-test] 停止失败: %s\n",
+			music::audio::to_string(snap.state));
+		return 1;
+	}
+
+	std::printf("[crossfade-test] ok\n");
+	return 0;
+}
+
 // 无头曲库自测：扫描 → 写 JSON → 模拟重启读回 → 二次增量扫描，全部不建窗口。
 int run_library_test(const std::string& dir)
 {
@@ -773,6 +946,37 @@ int run_store_test()
 		check(gains_ok, "eq: gains roundtrip");
 	}
 
+	// 交叉淡化设置往返：保存 → 新 store 读取 → 字段一致（含越界钳制）。
+	{
+		mp::PlaybackStore cf_store;
+		cf_store.set_storage_path(storage);
+		mp::CrossfadeSettings cf;
+		cf.enabled = true;
+		cf.seconds = 6.5;
+		cf_store.set_crossfade(cf);
+		check(cf_store.save(), "crossfade: save");
+
+		mp::PlaybackStore cf_back;
+		cf_back.set_storage_path(storage);
+		check(cf_back.load(), "crossfade: load");
+		const auto& cf_loaded = cf_back.crossfade();
+		check(cf_loaded.enabled == cf.enabled, "crossfade: enabled roundtrip");
+		check(cf_loaded.seconds == cf.seconds, "crossfade: seconds roundtrip");
+
+		// 越界秒数在 load 时钳制回 [0.5, 12]。
+		mp::CrossfadeSettings bad;
+		bad.enabled = true;
+		bad.seconds = 99.0;
+		cf_store.set_crossfade(bad);
+		check(cf_store.save(), "crossfade: save out-of-range");
+		mp::PlaybackStore bad_back;
+		bad_back.set_storage_path(storage);
+		check(bad_back.load(), "crossfade: load out-of-range");
+		check(bad_back.crossfade().seconds <= 12.0 &&
+			bad_back.crossfade().seconds >= 0.5,
+			"crossfade: seconds clamped");
+	}
+
 	cleanup(bak_storage);
 	cleanup(future_storage);
 	// 保留 out/store-test.json 便于人工检查实际写出的结构。
@@ -947,6 +1151,7 @@ int run_player(const std::vector<std::string>& args)
 	bool smoke_test = false;
 	bool store_test = false;
 	bool dsp_test = false;
+	bool crossfade_test = false;
 	int smoke_frames = 120;
 	const char* audio_test_file = nullptr;
 	const char* open_file = nullptr;
@@ -960,6 +1165,8 @@ int run_player(const std::vector<std::string>& args)
 			store_test = true;
 		else if (arg == "--dsp-test")
 			dsp_test = true;
+		else if (arg == "--crossfade-test")
+			crossfade_test = true;
 		else if (arg == "--frames" && i + 1 < args.size())
 			smoke_frames = std::atoi(args[++i].c_str());
 		else if (arg == "--audio-test" && i + 1 < args.size())
@@ -972,6 +1179,8 @@ int run_player(const std::vector<std::string>& args)
 	if (smoke_frames < 1)
 		smoke_frames = 1;
 
+	if (crossfade_test)
+		return run_crossfade_test();
 	if (store_test)
 		return run_store_test();
 	if (dsp_test)

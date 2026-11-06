@@ -53,10 +53,28 @@ public:
 	// 队列内容或当前曲目被外部改动后重置随机状态。
 	void reset_shuffle();
 
+	// ---- 交叉淡化的预取（引擎要提前解码下一首）----
+	// 预取下一首但不切换：顺序模式 = current+1（列表循环则回绕）；
+	// 随机模式提前做一次不重复抽选并缓存（重复询问返回同一首，不会
+	// 因每帧询问而换目标）。返回 nullptr 表示没有下一首。
+	const Track* peek_next(bool shuffle, bool repeat_all);
+	// 引擎已在播放预取的那首（淡化转正）时，把队列状态对齐过去：
+	// 设 current、随机模式标记已播。预取已失效（队列或当前曲目变过）
+	// 返回 false，不做任何改动。
+	bool adopt_peeked();
+	// adopt_peeked 失败时的兜底：按路径找到对应曲目并对齐。shuffle 为
+	// true 时同样标记已播（随机一轮内不重复）。找不到返回 false。
+	bool adopt_path(const std::string& path, bool shuffle);
+
 	// 结构变化（增删/清空）时递增，用于让列表控件重建行。
 	std::uint64_t revision() const { return revision_; }
 
 private:
+	// 采纳某个索引为当前曲目（adopt_peeked / adopt_path 共用）：
+	// 不走 set_current——那会重置随机状态，丢掉本轮的已播标记与回退历史。
+	// shuffle 为 true 时把该曲目记入本轮已播（随机一轮内不重复）。
+	void adopt_index(std::size_t index, bool shuffle);
+
 	std::vector<Track> tracks_;
 	std::size_t current_ = npos;
 	std::uint64_t revision_ = 0;
@@ -64,6 +82,9 @@ private:
 	std::vector<std::size_t> shuffle_history_;   // 本轮已播放的索引栈
 	std::vector<unsigned char> shuffle_played_;  // 按队列索引标记，队列变化即失效
 	std::mt19937 rng_;
+	// 预取的下一首（交叉淡化）。队列/当前曲目一变就失效。
+	std::size_t peeked_ = npos;
+	bool peeked_shuffle_ = false;
 };
 
 // 从 UTF-8 路径提取不带扩展名的文件名；尽量不依赖本地代码页。

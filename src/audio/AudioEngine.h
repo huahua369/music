@@ -25,6 +25,12 @@ struct Snapshot {
 	float volume = 0.8f;
 	std::string title;
 	std::string error;
+	// 交叉淡化自动切歌计数：每次「淡入的下一首转正」+1。UI 对比自己
+	// 记住的序号即可感知引擎已无缝切到下一首（不走 Ended 状态）。
+	std::uint64_t advance_seq = 0;
+	// 引擎当前实际播放的文件（UTF-8 路径）：自然播放时与 UI 传入的
+	// 一致；交叉淡化转正后是引擎自行淡入的那首，UI 据此对齐队列。
+	std::string advance_path;
 };
 
 // 后台解码 + SDL3 输出。所有命令线程安全，UI 每帧读取 snapshot()。
@@ -49,6 +55,14 @@ public:
 	// 均衡器设置（十段 peaking + 前级增益）。线程安全；应用到的是其后
 	// 解码出的音频（缓冲里已有的最多 1.5 秒旧设置）。
 	void set_equalizer(const EqSettings& settings);
+
+	// 交叉淡化设置：开启后，当前曲目临近结尾时把 set_next_file 指定的
+	// 下一首提前淡入（双流混音，两首采样率不同也可用），淡出完成后
+	// 无缝转正并递增 snapshot 的 advance_seq。
+	void set_crossfade(bool enabled, double seconds);
+	// 告诉引擎「下一首是哪首」（交叉淡化用）。传空串清除。引擎只在
+	// 淡化真正开始时才打开该文件；打开失败则退回自然结束流程。
+	void set_next_file(std::string path);
 
 	Snapshot snapshot() const;
 	std::string last_error() const;

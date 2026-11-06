@@ -47,6 +47,12 @@ inline RepeatMode repeat_from_int(int v)
 	return RepeatMode::All;
 }
 
+// 交叉淡化：自动切歌时新旧两首在淡出/淡入中重叠播放。
+struct CrossfadeSettings {
+	bool enabled = false;
+	double seconds = 4.0;               // 0.5–12 秒
+};
+
 // 退出时保存、启动时恢复的播放现场。
 struct SessionState {
 	std::vector<std::string> queue;      // UTF-8 路径，顺序即队列顺序
@@ -119,6 +125,12 @@ public:
 	const audio::EqSettings& eq() const { return eq_; }
 	void set_eq(audio::EqSettings s) { eq_ = s; }
 
+	// ---- 交叉淡化 ----
+	// 与均衡器一样只更新内存，由 5 秒节流与退出写盘带走（拖动滑杆时
+	// 不产生 IO）；开关切换属结构性设置，UI 会立即 persist_now。
+	const CrossfadeSettings& crossfade() const { return crossfade_; }
+	void set_crossfade(CrossfadeSettings s) { crossfade_ = s; }
+
 private:
 	void ensure_favorite();
 	std::filesystem::path resolve_path() const;
@@ -128,6 +140,7 @@ private:
 	std::vector<HistoryEntry> history_;
 	SessionState session_;
 	audio::EqSettings eq_;
+	CrossfadeSettings crossfade_;
 	std::uint64_t next_id_ = 1;
 	bool loaded_ = false;
 };

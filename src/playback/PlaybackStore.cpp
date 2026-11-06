@@ -256,6 +256,17 @@ bool PlaybackStore::load()
 				eq.preamp_db = std::clamp(eq.preamp_db, -12.0, 12.0);
 				eq_ = eq;
 			}
+			// 交叉淡化：顶层 "crossfade"。旧文件没有该键时保持默认（关闭、4 秒）。
+			if (const auto it = j.find("crossfade");
+				it != j.end() && it->is_object())
+			{
+				const json& c = *it;
+				CrossfadeSettings cf;
+				cf.enabled = get_or<int>(c, "enabled", 0) != 0;
+				cf.seconds = std::clamp(get_or<double>(c, "seconds", 4.0),
+					0.5, 12.0);
+				crossfade_ = cf;
+			}
 			}
 			else
 			{
@@ -305,6 +316,10 @@ bool PlaybackStore::save() const
 		e["gains"] = std::vector<double>(
 			eq_.gains_db.begin(), eq_.gains_db.end());
 		j["eq"] = std::move(e);
+		json c;
+		c["enabled"] = crossfade_.enabled ? 1 : 0;
+		c["seconds"] = crossfade_.seconds;
+		j["crossfade"] = std::move(c);
 		const std::string text = j.dump(2);
 
 		std::error_code ec;
