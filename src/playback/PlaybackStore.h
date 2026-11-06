@@ -11,6 +11,8 @@
 #include <string>
 #include <vector>
 
+#include "../audio/Dsp.h"
+
 namespace music::playback {
 
 struct Playlist {
@@ -111,6 +113,12 @@ public:
 	const SessionState& session() const { return session_; }
 	void set_session(SessionState s) { session_ = std::move(s); }
 
+	// ---- 均衡器 ----
+	// 只更新内存；由帧循环的 5 秒节流写盘与退出强制写盘带走（滑杆拖动
+	// 时每帧都可能变化，立即写盘会产生大量小 IO）。
+	const audio::EqSettings& eq() const { return eq_; }
+	void set_eq(audio::EqSettings s) { eq_ = s; }
+
 private:
 	void ensure_favorite();
 	std::filesystem::path resolve_path() const;
@@ -119,6 +127,7 @@ private:
 	std::vector<Playlist> playlists_;
 	std::vector<HistoryEntry> history_;
 	SessionState session_;
+	audio::EqSettings eq_;
 	std::uint64_t next_id_ = 1;
 	bool loaded_ = false;
 };

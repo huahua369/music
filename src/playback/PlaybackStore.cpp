@@ -224,21 +224,38 @@ bool PlaybackStore::load()
 							history_.push_back(std::move(h));
 					}
 				}
-				if (const auto it = j.find("session");
-					it != j.end() && it->is_object())
-				{
-					const json& s = *it;
-					if (const auto q = s.find("queue"); q != s.end() && q->is_array())
-						for (const auto& p : *q)
-							if (p.is_string())
-								session_.queue.push_back(p.get<std::string>());
-					session_.current_index = get_or<std::int64_t>(s, "current_index", -1);
-					session_.position_ms = get_or<double>(s, "position_ms", 0.0);
-					session_.volume = get_or<float>(s, "volume", 0.8f);
-					session_.shuffle = get_or<int>(s, "shuffle", 0) != 0;
-					session_.repeat = repeat_from_int(get_or<int>(s, "repeat", 0));
-					session_.muted = get_or<int>(s, "muted", 0) != 0;
-				}
+			if (const auto it = j.find("session");
+				it != j.end() && it->is_object())
+			{
+				const json& s = *it;
+				if (const auto q = s.find("queue"); q != s.end() && q->is_array())
+					for (const auto& p : *q)
+						if (p.is_string())
+							session_.queue.push_back(p.get<std::string>());
+				session_.current_index = get_or<std::int64_t>(s, "current_index", -1);
+				session_.position_ms = get_or<double>(s, "position_ms", 0.0);
+				session_.volume = get_or<float>(s, "volume", 0.8f);
+				session_.shuffle = get_or<int>(s, "shuffle", 0) != 0;
+				session_.repeat = repeat_from_int(get_or<int>(s, "repeat", 0));
+				session_.muted = get_or<int>(s, "muted", 0) != 0;
+			}
+			// 均衡器：顶层 "eq"。旧文件没有该键时保持默认（关闭、平直）。
+			if (const auto it = j.find("eq");
+				it != j.end() && it->is_object())
+			{
+				const json& e = *it;
+				audio::EqSettings eq;
+				eq.enabled = get_or<int>(e, "enabled", 0) != 0;
+				eq.preamp_db = get_or<double>(e, "preamp", 0.0);
+				if (const auto g = e.find("gains"); g != e.end() && g->is_array())
+					for (std::size_t i = 0; i < audio::kEqBands &&
+						i < g->size(); ++i)
+						eq.gains_db[i] = std::clamp(
+							(*g)[i].is_number() ? (*g)[i].get<double>() : 0.0,
+							-12.0, 12.0);
+				eq.preamp_db = std::clamp(eq.preamp_db, -12.0, 12.0);
+				eq_ = eq;
+			}
 			}
 			else
 			{
@@ -282,6 +299,12 @@ bool PlaybackStore::save() const
 		s["repeat"] = static_cast<int>(session_.repeat);
 		s["muted"] = session_.muted ? 1 : 0;
 		j["session"] = std::move(s);
+		json e;
+		e["enabled"] = eq_.enabled ? 1 : 0;
+		e["preamp"] = eq_.preamp_db;
+		e["gains"] = std::vector<double>(
+			eq_.gains_db.begin(), eq_.gains_db.end());
+		j["eq"] = std::move(e);
 		const std::string text = j.dump(2);
 
 		std::error_code ec;

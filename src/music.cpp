@@ -2,6 +2,7 @@
 //
 
 #include "audio/AudioEngine.h"
+#include "audio/Dsp.h"
 #include "library/CoverArt.h"
 #include "library/LibraryService.h"
 #include "playback/PlayQueue.h"
@@ -748,6 +749,30 @@ int run_store_test()
 	q.add("extra.mp3");
 	check(q.next_shuffle(false), "shuffle: queue change resets state");
 
+	// 均衡器设置往返：保存 → 新 store 读取 → 字段一致（含越界钳制）。
+	{
+		mp::PlaybackStore eq_store;
+		eq_store.set_storage_path(storage);
+		music::audio::EqSettings eq;
+		eq.enabled = true;
+		eq.preamp_db = -3.0;
+		eq.gains_db = { 1.5, -2, 0, 4, 5.5, -6, 7, 8.5, -9, 10 };
+		eq_store.set_eq(eq);
+		check(eq_store.save(), "eq: save");
+
+		mp::PlaybackStore eq_back;
+		eq_back.set_storage_path(storage);
+		check(eq_back.load(), "eq: load");
+		const auto& eq_loaded = eq_back.eq();
+		check(eq_loaded.enabled == eq.enabled, "eq: enabled roundtrip");
+		check(eq_loaded.preamp_db == eq.preamp_db, "eq: preamp roundtrip");
+		bool gains_ok = true;
+		for (std::size_t i = 0; i < music::audio::kEqBands; ++i)
+			if (eq_loaded.gains_db[i] != eq.gains_db[i])
+				gains_ok = false;
+		check(gains_ok, "eq: gains roundtrip");
+	}
+
 	cleanup(bak_storage);
 	cleanup(future_storage);
 	// 保留 out/store-test.json 便于人工检查实际写出的结构。
@@ -755,10 +780,173 @@ int run_store_test()
 	return ok ? 0 : 1;
 }
 
+// ---- 均衡器（DSP）自测：纯数学验证，不依赖音频设备 ----
+
+double rms_of(const std::vector<float>& data, std::size_t from, std::size_t to)
+{
+	double acc = 0.0;
+	std::size_t n = 0;
+	for (std::size_t i = from; i < to; i += 2)
+	{
+		acc += static_cast<double>(data[i]) * data[i];
+		++n;
+	}
+	return n ? std::sqrt(acc / static_cast<double>(n)) : 0.0;
+}
+
+// 生成 amp 幅度的正弦立体声（左=右），时长 seconds。
+std::vector<float> make_sine(double hz, double seconds, int rate, float amp)
+{
+	const std::size_t frames = static_cast<std::size_t>(seconds * rate);
+	std::vector<float> data(frames * 2);
+	for (std::size_t f = 0; f < frames; ++f)
+	{
+		const double v = amp * std::sin(2.0 * 3.14159265358979323846 * hz *
+			static_cast<double>(f) / rate);
+		data[f * 2] = data[f * 2 + 1] = static_cast<float>(v);
+	}
+	return data;
+}
+
+int run_dsp_test()
+{
+	using music::audio::EqSettings;
+	using music::audio::Equalizer;
+	constexpr int kRate = 48000;
+	bool ok = true;
+
+	// 1. 关闭状态必须逐位直通。
+	{
+		std::vector<float> a(4096), b;
+		for (std::size_t i = 0; i < a.size(); ++i)
+			a[i] = static_cast<float>((i * 1103515245u + 12345u) % 2001 - 1000) / 1000.0f;
+		b = a;
+		EqSettings s;
+		s.enabled = false;
+		s.gains_db[5] = 6.0;   // 有关闭开关也不该动数据
+		Equalizer eq;
+		eq.configure(kRate, s);
+		eq.process(b.data(), b.size() / 2);
+		if (a != b)
+		{
+			std::fprintf(stderr, "[dsp-test] 关闭状态不是逐位直通\n");
+			ok = false;
+		}
+	}
+
+	// 2. 中心频率处增益应等于设定值（稳态，跳过前 0.15s 瞬态）。
+	{
+		auto buf = make_sine(1000.0, 1.0, kRate, 0.25f);
+		const double in_rms = rms_of(buf, 0, buf.size());
+		EqSettings s;
+		s.enabled = true;
+		s.gains_db[5] = 6.0;   // 1 kHz 段
+		Equalizer eq;
+		eq.configure(kRate, s);
+		eq.process(buf.data(), buf.size() / 2);
+		const std::size_t skip = static_cast<std::size_t>(0.15 * kRate) * 2;
+		const double out_rms = rms_of(buf, skip, buf.size());
+		const double db = 20.0 * std::log10(out_rms / in_rms);
+		std::printf("[dsp-test] 1kHz +6dB -> %.2f dB\n", db);
+		if (std::abs(db - 6.0) > 1.0)
+		{
+			std::fprintf(stderr, "[dsp-test] 中心频率增益偏差过大\n");
+			ok = false;
+		}
+	}
+
+	// 3. 频段隔离：低频段拉满，对高频信号应几乎没有影响。
+	{
+		auto buf = make_sine(8000.0, 1.0, kRate, 0.25f);
+		const double in_rms = rms_of(buf, 0, buf.size());
+		EqSettings s;
+		s.enabled = true;
+		s.gains_db[1] = 12.0;  // 62 Hz 段
+		Equalizer eq;
+		eq.configure(kRate, s);
+		eq.process(buf.data(), buf.size() / 2);
+		const std::size_t skip = static_cast<std::size_t>(0.15 * kRate) * 2;
+		const double db = 20.0 * std::log10(rms_of(buf, skip, buf.size()) / in_rms);
+		std::printf("[dsp-test] 62Hz+12dB 对 8kHz 信号 -> %+.2f dB\n", db);
+		if (std::abs(db) > 1.5)
+		{
+			std::fprintf(stderr, "[dsp-test] 频段隔离不足\n");
+			ok = false;
+		}
+	}
+
+	// 4. 前级增益独立于各段（平直 + 前级也算激活）。
+	{
+		auto buf = make_sine(440.0, 1.0, kRate, 0.25f);
+		const double in_rms = rms_of(buf, 0, buf.size());
+		EqSettings s;
+		s.enabled = true;
+		s.preamp_db = -6.0;
+		Equalizer eq;
+		eq.configure(kRate, s);
+		eq.process(buf.data(), buf.size() / 2);
+		const std::size_t skip = static_cast<std::size_t>(0.15 * kRate) * 2;
+		const double db = 20.0 * std::log10(rms_of(buf, skip, buf.size()) / in_rms);
+		std::printf("[dsp-test] 前级 -6dB -> %+.2f dB\n", db);
+		if (std::abs(db + 6.0) > 1.0)
+		{
+			std::fprintf(stderr, "[dsp-test] 前级增益不正确\n");
+			ok = false;
+		}
+	}
+
+	// 5. reset 后两遍处理结果一致（滤波状态确实被清零）。
+	{
+		auto src = make_sine(1000.0, 0.5, kRate, 0.25f);
+		auto a = src, b = src;
+		EqSettings s;
+		s.enabled = true;
+		for (int i = 0; i < music::audio::kEqBands; ++i)
+			s.gains_db[static_cast<std::size_t>(i)] =
+				static_cast<double>((i % 5) - 2) * 2.0;
+		Equalizer eq;
+		eq.configure(kRate, s);
+		eq.process(a.data(), a.size() / 2);
+		eq.reset();
+		eq.process(b.data(), b.size() / 2);
+		if (a != b)
+		{
+			std::fprintf(stderr, "[dsp-test] reset 后两次处理结果不一致\n");
+			ok = false;
+		}
+	}
+
+	// 6. 大增益叠加后输出必须限幅在 [-1, 1]。
+	{
+		auto buf = make_sine(100.0, 0.5, kRate, 0.9f);
+		EqSettings s;
+		s.enabled = true;
+		s.preamp_db = 12.0;
+		for (auto& g : s.gains_db)
+			g = 12.0;
+		Equalizer eq;
+		eq.configure(kRate, s);
+		eq.process(buf.data(), buf.size() / 2);
+		for (float v : buf)
+		{
+			if (v < -1.0f || v > 1.0f)
+			{
+				std::fprintf(stderr, "[dsp-test] 输出超出 [-1,1] 未限幅\n");
+				ok = false;
+				break;
+			}
+		}
+	}
+
+	std::printf("[dsp-test] %s\n", ok ? "ok" : "FAILED");
+	return ok ? 0 : 1;
+}
+
 int run_player(const std::vector<std::string>& args)
 {
 	bool smoke_test = false;
 	bool store_test = false;
+	bool dsp_test = false;
 	int smoke_frames = 120;
 	const char* audio_test_file = nullptr;
 	const char* open_file = nullptr;
@@ -770,6 +958,8 @@ int run_player(const std::vector<std::string>& args)
 			smoke_test = true;
 		else if (arg == "--store-test")
 			store_test = true;
+		else if (arg == "--dsp-test")
+			dsp_test = true;
 		else if (arg == "--frames" && i + 1 < args.size())
 			smoke_frames = std::atoi(args[++i].c_str());
 		else if (arg == "--audio-test" && i + 1 < args.size())
@@ -784,6 +974,8 @@ int run_player(const std::vector<std::string>& args)
 
 	if (store_test)
 		return run_store_test();
+	if (dsp_test)
+		return run_dsp_test();
 	if (library_test_dir)
 		return run_library_test(library_test_dir);
 

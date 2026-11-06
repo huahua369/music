@@ -96,6 +96,8 @@ add_executable(music
     "src/audio/AudioEngine.h"
     "src/audio/Decoder.cpp"
     "src/audio/Decoder.h"
+    "src/audio/Dsp.cpp"
+    "src/audio/Dsp.h"
     "src/playback/PlayQueue.cpp"
     "src/playback/PlayQueue.h"
     "src/playback/PlaybackStore.cpp"

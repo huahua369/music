@@ -699,6 +699,17 @@ vulkan-memory-allocator、icu、harfbuzz[icu]、fontconfig、entt、clipper2
 > - 落地：新增 `docs/third-party-licenses.md`（结论、依赖许可表、两条路径对比、FreeType 义务、发布检查清单、已知缺口）与 `tools/collect-licenses.sh`（从 `share/*/copyright` 收集 30 份许可证全文 + 补 TagLib 的 `COPYING.MPL`，输出到 `dist/LICENSES/` 与清单 `dist/LICENSES-MANIFEST.txt`；`dist/` 已加入 `.gitignore`，属发布产物），README 的依赖说明改为指向该文档。
 > 仍待做：（无）格式、曲库、播放数据、合规四条线均已闭环；后续原计划项只剩把 `LICENSE.txt` 的 `[year] [fullname]` 占位符补成真实信息，以及大曲库（10 万首）压测 —— 已在 M4 第九刀完成。
 
+> **M4 第十刀（2026-11-06 晚）**：均衡器 / DSP 链路。
+> - **挂载点**：解码线程 `read_stereo()` 之后、`SDL_PutAudioStreamData()` 之前（不在音频回调里）。设置变化只影响其后解码的数据（缓冲里最多 1.5 秒旧设置）；增益变化重算系数但**保留滤波状态**（无咔嗒声），换曲/seek 时 `reset()` 丢余响。
+> - **实现**：`src/audio/Dsp.{h,cpp}` —— 10 段 peaking 双二阶（RBJ Cookbook，Q=1.1，31 Hz..16 kHz），转置直接形式 II，每段左右声道独立状态；零增益段系数置直通并在 process 里整段跳过（常见只动两三段的情形接近零开销）；输出限幅 [-1,1]。
+> - **线程模型**：`AudioEngine::set_equalizer()` 把设置拷进 `eq_next` + `eq_dirty`（mutex 保护），worker 在解码循环里检测脏标记后 `configure()`。
+> - **持久化**：`playback.json` 顶层 `eq`（enabled/preamp/gains[10]，读入时钳制 ±12）。`store.set_eq()` 只写内存 —— 滑杆拖动每帧回调，立即写盘会产生大量小 IO；由帧循环 5 秒节流写与退出强制写带走。
+> - **UI**：设置页「均衡器」卡片：启用开关（关闭=直通）、8 个预设（低音增强等带提升的预设自动配负前级）、前级滑杆、十段滑杆行（频点标签 + 滑杆 + 实时增益文本）。滑杆回调经 widget 指针反查频段；预设按钮载荷 `eq_preset_targets` 随重建回收。
+> - **设置页滚动**：加入 EQ 后设置页远超一屏 —— 内容套 `vgui_panel_set_scrollable(page,0,1)`；点预设/开关会整页重建，重建前 `vgui_panel_get_scroll` 存进 Shell、建完 `set_scroll` 恢复。**坑**：内层面板指针随内容区销毁，重建开头若对悬垂指针 `get_scroll` 直接崩溃（实测）—— `vgui_widget_clear` 后必须置空。
+> - **WRAP 布局坑**：预设按钮行用 WRAP 会按初始宽度预留换行高度，留出一大块空白；八个短按钮定宽 78px 用 ROW + 固定行高即可。
+> - **测试**：新增 `--dsp-test`（纯数学、无音频设备）：关闭逐位直通、1 kHz 中心 +6 dB 实测 6.00 dB、62 Hz 段拉满对 8 kHz 信号 +0.00 dB（隔离）、前级 -6 dB 精确、reset 确定性、大增益限幅；`--store-test` 加 eq 往返断言。UI 实测：预设点击 → 滑杆/标签/开关/JSON 全联动，重启后设置恢复，滚动位置保持。
+> 仍待做：交叉淡化（设置页占位）、睡眠定时、歌词、gapless。
+
 > **M4 第九刀（2026-11-06 晚）**：大曲库（10 万首）压测与优化。
 > - **基线**：Debug `/Od` 加载 10 万首 JSON（约 40 MB）要 38 秒 —— 打点定位：解析 14.7s、字段 5.7s、排序 5.2s。Release 实际只要 1.5 秒，大头是 Debug 优化缺失 + MTd 调试堆。
 > - **构建侧**：新增 `x64-release` preset 与 `BUILD=x64-release bash out/build.sh`（SDK 的 `bin` 目录必须进 PATH，否则 CMake 探测 rc.exe 失败；winrt 头在 SDK 的 `cppwinrt/` 子目录，INCLUDE 要单独加）。`LibraryService.cpp` 单独开 `/O2`（`set_source_files_properties` + 从 Debug flags 去掉 `/RTC1`，二者互斥 D8016）—— 曲库加载是纯数据搬运，Debug 下也该秒开。

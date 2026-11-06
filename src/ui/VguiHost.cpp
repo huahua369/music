@@ -5,6 +5,7 @@
 #include "AppIcon.h"
 
 #include "audio/AudioEngine.h"
+#include "audio/Dsp.h"
 #include "library/LibraryService.h"
 #include "playback/PlayQueue.h"
 #include "playback/PlaybackStore.h"
@@ -484,6 +485,8 @@ void prompt_new_playlist(Shell& shell);
 // 导航行不再需要 NavTarget：点击目标直接写进 NavRow（见 on_side_row_event）。
 struct LinkTarget { Shell* shell; Page page; };
 struct CardTarget { Shell* shell; std::string title; std::string artist; };
+// 均衡器预设（完整定义见 kEqPresets），Shell 的载荷容器只存指针。
+struct EqPreset;
 // 歌单页工具栏按钮：动作编号 + Shell 指针（vgui 回调只有一个 user）。
 struct PlaylistToolTarget { Shell* shell; int action; };
 // 首页「最近播放」表格行：点一下即播放该曲。
@@ -796,6 +799,24 @@ struct Shell {
 	// 专辑卡的回调载荷。vgui 只管裸指针不负责释放，卡片随内容区一起销毁，
 	// 所以由 Shell 持有，重建前统一清空（否则每次切页都漏一批）。
 	std::vector<std::unique_ptr<CardTarget>> album_card_targets;
+
+	// ---- 均衡器（十段图形 EQ） ----
+	// eq 是工作副本：UI 改动写这里，经 apply_eq 同步到 store 与引擎。
+	// 增益标签用 shown_* 文本缓存避免逐帧重设（滑杆拖动时每帧回调）。
+	music::audio::EqSettings eq;
+	vgui_widget* eq_band_sliders[music::audio::kEqBands] = {};
+	vgui_widget* eq_gain_labels[music::audio::kEqBands] = {};
+	vgui_widget* eq_preamp_slider = nullptr;
+	vgui_widget* eq_preamp_label = nullptr;
+	std::array<std::string, music::audio::kEqBands> shown_eq_gain;
+	std::string shown_eq_preamp;
+	// 预设按钮的回调载荷（Shell* + 预设指针），随设置页重建回收。
+	std::vector<std::unique_ptr<std::pair<Shell*, const EqPreset*>>>
+		eq_preset_targets;
+	// 设置页内层滚动面板与其滚动位置：点预设会整页重建，不保存的话
+	// 视口会跳回顶部，用户得重新滚下来。
+	vgui_widget* settings_scroll = nullptr;
+	float settings_scroll_y = 0.0f;
 
 	// ---- M4：歌单 / 播放历史 / 播放现场 ----
 	// 与 library.json 分开的 playback.json，跨页面与主题重建持久存在。
@@ -4003,6 +4024,106 @@ void on_theme_toggle(vgui_widget* widget, float value, void* user)
 	toggle_theme(*shell);
 }
 
+// ---- 均衡器 ----
+
+// 预设按经典图示 EQ 的听感取向给出（31 Hz..16 kHz 十段，dB）。
+// 带明显提升的预设配了负前级，避免多段叠加削波。
+struct EqPreset {
+	const char* name;
+	double preamp_db;
+	std::array<double, music::audio::kEqBands> gains_db;
+};
+
+const EqPreset kEqPresets[] = {
+	{ "平直",   0.0, { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 } },
+	{ "流行",   0.0, { -1, 1, 3, 4, 3, 1, -1, -1, 1, 2 } },
+	{ "摇滚",  -1.0, { 5, 4, 3, 1, -1, -1, 1, 3, 4, 5 } },
+	{ "爵士",   0.0, { 3, 2, 1, 2, -1, -1, 0, 1, 3, 4 } },
+	{ "古典",   0.0, { 4, 3, 2, 0, -1, -1, 0, 2, 3, 4 } },
+	{ "电子",  -1.5, { 5, 4, 1, 0, -2, 1, 1, 3, 4, 5 } },
+	{ "低音增强", -3.0, { 6, 5, 4, 2, 0, 0, 0, 0, 0, 0 } },
+	{ "人声",   0.0, { -2, -1, 0, 2, 4, 4, 3, 1, 0, -1 } },
+};
+
+// 均衡器设置变化：写 store（内存）+ 通知引擎（重算系数，保留滤波状态）。
+// 落盘由帧循环 5 秒节流与退出强制写带走，滑杆拖动不触发 IO。
+void apply_eq(Shell& shell)
+{
+	shell.store.set_eq(shell.eq);
+	if (shell.audio)
+		shell.audio->set_equalizer(shell.eq);
+}
+
+std::string format_eq_db(double db)
+{
+	char buf[32];
+	std::snprintf(buf, sizeof(buf), "%+.1f dB", db);
+	return buf;
+}
+
+void on_eq_enable_value(vgui_widget* widget, float value, void* user)
+{
+	(void)widget;
+	auto* shell = static_cast<Shell*>(user);
+	if (!shell)
+		return;
+	shell->eq.enabled = value > 0.5f;
+	apply_eq(*shell);
+	// 切换后提示行的文案要跟着变（「直通」/「生效中」）。
+	shell->pending_content_rebuild = true;
+}
+
+void on_eq_preamp_value(vgui_widget* widget, float value, void* user)
+{
+	(void)widget;
+	auto* shell = static_cast<Shell*>(user);
+	if (!shell)
+		return;
+	shell->eq.preamp_db = value;
+	apply_eq(*shell);
+	set_text(shell->eq_preamp_label, shell->shown_eq_preamp,
+		format_eq_db(value));
+}
+
+// 十个频段滑杆共用一个回调：用 widget 指针反查频段序号。指针只在
+// 设置页存活期间有效，页面重建后数组会重新填。
+void on_eq_band_value(vgui_widget* widget, float value, void* user)
+{
+	auto* shell = static_cast<Shell*>(user);
+	if (!shell)
+		return;
+	for (int i = 0; i < music::audio::kEqBands; ++i)
+	{
+		if (shell->eq_band_sliders[i] == widget)
+		{
+			shell->eq.gains_db[static_cast<std::size_t>(i)] = value;
+			apply_eq(*shell);
+			set_text(shell->eq_gain_labels[static_cast<std::size_t>(i)],
+				shell->shown_eq_gain[static_cast<std::size_t>(i)],
+				format_eq_db(value));
+			return;
+		}
+	}
+}
+
+void on_eq_preset(vgui_widget* widget, const vgui_event* event, void* user)
+{
+	(void)widget;
+	if (!event || event->type != VGUI_EVENT_CLICK)
+		return;
+	auto* target = static_cast<std::pair<Shell*, const EqPreset*>*>(user);
+	if (!target || !target->first || !target->second)
+		return;
+	Shell& shell = *target->first;
+	const EqPreset& preset = *target->second;
+	shell.eq.preamp_db = preset.preamp_db;
+	shell.eq.gains_db = preset.gains_db;
+	shell.eq.enabled = true;
+	apply_eq(shell);
+	// 滑杆与标签要全部挪到新位置，整页重建最省事。
+	shell.pending_content_rebuild = true;
+}
+
 void build_settings(Shell& shell)
 {
 	// 设置页本身不画封面，先结算一次缓存再显示数字，页面上的张数才和实际一致
@@ -4012,6 +4133,18 @@ void build_settings(Shell& shell)
 	vgui_widget* c = shell.content;
 	add_label(c, "设置", 24.0f, kText);
 	add_label(c, "曲库与扫描结果保存在 JSON 文件；其余选项为占位", 13.0f, kMuted);
+
+	// 卡片放进可纵向滚动的内层面板：加入均衡器后设置页远超一屏，
+	// 固定布局会直接截掉底部卡片。
+	vgui_widget* page = vgui_widget_add(c, VGUI_PANEL, nullptr);
+	vgui_widget_set_layout(page, VGUI_LAYOUT_COLUMN);
+	vgui_widget_set_align_items(page, VGUI_ALIGN_STRETCH);
+	vgui_widget_set_grow(page, 1.0f);
+	vgui_widget_set_gap(page, 16.0f);
+	vgui_widget_set_background(page, kTransparent);
+	vgui_panel_set_scrollable(page, 0, 1);
+	shell.settings_scroll = page;
+	c = page;
 
 	// 曲库：让用户直观看到持久化是否生效（数量、目录、数据文件位置）。
 	vgui_widget* lib = add_section_card(c, "曲库");
@@ -4065,10 +4198,94 @@ void build_settings(Shell& shell)
 	add_switch_row(playback, "交叉淡化", false, nullptr, nullptr, false);
 	add_switch_row(playback, "睡眠定时", false);
 
+	// 均衡器：启用开关 + 预设 + 前级 + 十段滑杆。滑杆拖动只改内存与
+	// 引擎系数，落盘走 5 秒节流。
+	vgui_widget* eqc = add_section_card(c, "均衡器");
+	add_switch_row(eqc, "启用均衡器（十段图形 EQ）", shell.eq.enabled,
+		on_eq_enable_value, &shell, false);
+	add_label(eqc, shell.eq.enabled
+		? "当前生效：输出先过前级增益，再逐段滤波"
+		: "已关闭：音频直通输出，不做任何处理", 12.0f, kMuted);
+
+	// 预设按钮排一行。不用 WRAP：它按初始宽度预留换行高度，会留出一大块
+	// 空白；八个短按钮定宽后一行必然放得下。
+	vgui_widget* presets = vgui_widget_add(eqc, VGUI_PANEL, nullptr);
+	vgui_widget_set_layout(presets, VGUI_LAYOUT_ROW);
+	vgui_widget_set_align_items(presets, VGUI_ALIGN_CENTER);
+	vgui_widget_set_gap(presets, 6.0f);
+	vgui_widget_set_size(presets, 0.0f, 34.0f);
+	for (const auto& preset : kEqPresets)
+	{
+		auto* target = new std::pair<Shell*, const EqPreset*>{ &shell, &preset };
+		shell.eq_preset_targets.emplace_back(target);
+		vgui_widget* button = add_outlined_button(presets, preset.name,
+			on_eq_preset, target);
+		vgui_widget_set_size(button, 78.0f, 28.0f);
+	}
+
+	// 前级：整体抬/压，通常用来给「低音增强」这类多段提升配负值防削波。
+	vgui_widget* pre_row = vgui_widget_add(eqc, VGUI_PANEL, nullptr);
+	vgui_widget_set_layout(pre_row, VGUI_LAYOUT_ROW);
+	vgui_widget_set_align_items(pre_row, VGUI_ALIGN_CENTER);
+	vgui_widget_set_gap(pre_row, 12.0f);
+	vgui_widget_set_size(pre_row, 0.0f, 30.0f);
+	make_flat(pre_row);
+	add_label(pre_row, "前级", 13.0f, kText);
+	shell.eq_preamp_slider = vgui_widget_add(pre_row, VGUI_SLIDER, nullptr);
+	vgui_widget_set_grow(shell.eq_preamp_slider, 1.0f);
+	vgui_widget_set_range(shell.eq_preamp_slider, -12.0f, 12.0f);
+	vgui_widget_set_step(shell.eq_preamp_slider, 0.5f);
+	vgui_widget_set_value(shell.eq_preamp_slider,
+		static_cast<float>(shell.eq.preamp_db));
+	vgui_widget_set_accent(shell.eq_preamp_slider, kAccent);
+	vgui_widget_on_value(shell.eq_preamp_slider, on_eq_preamp_value, &shell);
+	shell.eq_preamp_label = add_label(pre_row,
+		format_eq_db(shell.eq.preamp_db).c_str(), 12.0f, kMuted);
+	shell.shown_eq_preamp.clear();
+
+	// 十段：每行「频点 — 滑杆 — 增益」。频点标签定宽对齐，增益标签
+	// 同步显示当前值。
+	for (int i = 0; i < music::audio::kEqBands; ++i)
+	{
+		vgui_widget* row = vgui_widget_add(eqc, VGUI_PANEL, nullptr);
+		vgui_widget_set_layout(row, VGUI_LAYOUT_ROW);
+		vgui_widget_set_align_items(row, VGUI_ALIGN_CENTER);
+		vgui_widget_set_gap(row, 12.0f);
+		vgui_widget_set_size(row, 0.0f, 30.0f);
+		make_flat(row);
+		char freq[16];
+		const double f = music::audio::kEqBandFreqs[static_cast<std::size_t>(i)];
+		std::snprintf(freq, sizeof(freq), f >= 1000.0 ? "%.0f kHz" : "%.0f Hz",
+			f >= 1000.0 ? f / 1000.0 : f);
+		vgui_widget* fl = add_label(row, freq, 13.0f, kText);
+		vgui_widget_set_size(fl, 64.0f, 0.0f);
+		vgui_widget* slider = vgui_widget_add(row, VGUI_SLIDER, nullptr);
+		vgui_widget_set_grow(slider, 1.0f);
+		vgui_widget_set_range(slider, -12.0f, 12.0f);
+		vgui_widget_set_step(slider, 0.5f);
+		vgui_widget_set_value(slider,
+			static_cast<float>(shell.eq.gains_db[static_cast<std::size_t>(i)]));
+		vgui_widget_set_accent(slider, kAccent);
+		vgui_widget_on_value(slider, on_eq_band_value, &shell);
+		shell.eq_band_sliders[static_cast<std::size_t>(i)] = slider;
+		shell.eq_gain_labels[static_cast<std::size_t>(i)] = add_label(row,
+			format_eq_db(shell.eq.gains_db[static_cast<std::size_t>(i)]).c_str(),
+			12.0f, kMuted);
+		shell.shown_eq_gain[static_cast<std::size_t>(i)].clear();
+	}
+
 	vgui_widget* about = add_section_card(c, "关于");
 	add_label(about, "music — 本地音乐播放器", 14.0f, kText);
 	add_label(about, "基于 SDL3 · vgui · C++23", 12.0f, kMuted);
 	add_label(about, "设计稿：主页 / 全屏播放 / 设置（2026-11-05）", 12.0f, kMuted);
+
+	// 恢复重建前的滚动位置（点预设/开关会整页重建）。
+	if (shell.settings_scroll_y > 0.0f)
+	{
+		vgui_panel_set_scroll(page, 0.0f, shell.settings_scroll_y);
+		// 只恢复一次：之后的用户滚动以面板实际值为准。
+		shell.settings_scroll_y = 0.0f;
+	}
 }
 
 void rebuild_content(Shell& shell)
@@ -4095,9 +4312,22 @@ void rebuild_content(Shell& shell)
 	// 「可能已无人引用」，只有本轮重新请求到的才留在缓存里。
 	++shell.cover_epoch;
 
+	// 设置页滚动位置要在销毁前取走（面板即将失效）。
+	if (shell.current_page == Page::Settings && shell.settings_scroll)
+	{
+		float sx = 0.0f, sy = 0.0f;
+		vgui_panel_get_scroll(shell.settings_scroll, &sx, &sy);
+		shell.settings_scroll_y = sy;
+	}
+
 	vgui_widget_clear(shell.content);
+	// 内层滚动面板随内容区销毁：留着悬垂指针，下次进设置页在重建开头
+	// 读滚动位置会摸已释放的内存（实测崩溃）。
+	shell.settings_scroll = nullptr;
 	// 上一轮的专辑卡载荷随卡片一起失效，统一回收。
 	shell.album_card_targets.clear();
+	// 均衡器预设按钮的载荷同理。
+	shell.eq_preset_targets.clear();
 	// 可见曲目列表随页面重建：留着上一页的残量会让「本页没填列表却双击
 	// 某行」按旧列表入队。
 	shell.song_view.clear();
@@ -4909,6 +5139,9 @@ bool VguiHost::create(const char* title, int width, int height)
 	}
 
 	restore_session(self.shell);
+	// 均衡器设置随 playback.json 恢复，直接交给引擎（无需等待播放）。
+	self.shell.eq = self.shell.store.eq();
+	self.audio.set_equalizer(self.shell.eq);
 	self.window->viewport->ui = self.ui;
 	self.running = true;
 	self.created = true;

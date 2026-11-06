@@ -5,6 +5,8 @@
 
 namespace music::audio {
 
+struct EqSettings;
+
 enum class PlayerState {
 	Stopped,
 	Loading,
@@ -44,6 +46,9 @@ public:
 	void stop();
 	void seek(double position_ms);
 	void set_volume(float volume);
+	// 均衡器设置（十段 peaking + 前级增益）。线程安全；应用到的是其后
+	// 解码出的音频（缓冲里已有的最多 1.5 秒旧设置）。
+	void set_equalizer(const EqSettings& settings);
 
 	Snapshot snapshot() const;
 	std::string last_error() const;

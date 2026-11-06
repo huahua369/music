@@ -2,6 +2,7 @@
 #include "AudioEngine.h"
 
 #include "Decoder.h"
+#include "Dsp.h"
 
 #include <SDL3/SDL.h>
 
@@ -73,6 +74,8 @@ struct AudioEngine::Impl {
 	bool restart_requested = false;
 	double seek_request_ms = -1.0;
 	float volume = 0.8f;
+	EqSettings eq_next;              // 新的均衡器设置，worker 应用后清脏标记
+	bool eq_dirty = false;
 
 	// 快照（受 mutex 保护）
 	PlayerState state = PlayerState::Stopped;
@@ -87,6 +90,9 @@ struct AudioEngine::Impl {
 	std::uint64_t fed_frames = 0;
 	double seek_base_ms = 0.0;
 	bool eof = false;
+	// 均衡器：解码后、入 SDL 流之前处理。增益变化时重算系数但保留滤波
+	// 状态（平滑过渡），换曲/seek 时 reset。
+	Equalizer eq;
 	// 到结尾后等待设备放完尾部缓冲：记录上次剩余帧数，用来区分「还在放」
 	// 和「设备卡住」；只有明显停滞才兜底判定 Ended。
 	std::uint64_t eof_last_queued = 0;
@@ -185,6 +191,7 @@ void AudioEngine::Impl::apply_seek(double target_ms)
 	eof = false;
 	eof_last_queued = 0;
 	eof_stalls = 0;
+	eq.reset();
 	if (state == PlayerState::Ended)
 	{
 		state = PlayerState::Paused;
@@ -264,6 +271,10 @@ void AudioEngine::Impl::run()
 			eof = false;
 			eof_last_queued = 0;
 			eof_stalls = 0;
+			// 换曲即按新采样率重配均衡器并清状态，丢弃上一首的余响。
+			eq.configure(sample_rate, eq_next);
+			eq.reset();
+			eq_dirty = false;
 
 			SDL_AudioSpec spec = {};
 			spec.format = SDL_AUDIO_F32;
@@ -314,15 +325,16 @@ void AudioEngine::Impl::run()
 			restart_requested = false;
 			if (decoder.is_open())
 			{
-				if (stream)
-					SDL_ClearAudioStream(stream);
-				decoder.seek(0);
-				fed_frames = 0;
-				seek_base_ms = 0.0;
-				eof = false;
-				eof_last_queued = 0;
-				eof_stalls = 0;
-				state = PlayerState::Playing;
+			if (stream)
+				SDL_ClearAudioStream(stream);
+			decoder.seek(0);
+			fed_frames = 0;
+			seek_base_ms = 0.0;
+			eof = false;
+			eof_last_queued = 0;
+			eof_stalls = 0;
+			eq.reset();
+			state = PlayerState::Playing;
 				SDL_ResumeAudioStreamDevice(stream);
 				update_position();
 			}
@@ -407,6 +419,13 @@ void AudioEngine::Impl::run()
 			eof = true;
 			continue;
 		}
+		// 均衡器设置变化：重算系数但保留滤波状态，切换无咔嗒声。
+		if (eq_dirty)
+		{
+			eq.configure(sample_rate, eq_next);
+			eq_dirty = false;
+		}
+		eq.process(stereo.data(), got);
 		SDL_PutAudioStreamData(stream, stereo.data(),
 			static_cast<int>(got * kBytesPerStereoFrame));
 		fed_frames += got;
@@ -571,6 +590,15 @@ void AudioEngine::set_volume(float volume)
 	self.volume = volume;
 	if (self.stream)
 		SDL_SetAudioStreamGain(self.stream, volume);
+}
+
+void AudioEngine::set_equalizer(const EqSettings& settings)
+{
+	Impl& self = *impl_;
+	std::lock_guard lock(self.mutex);
+	self.eq_next = settings;
+	self.eq_dirty = true;
+	self.cv.notify_all();
 }
 
 Snapshot AudioEngine::snapshot() const
