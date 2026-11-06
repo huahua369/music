@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -61,16 +62,17 @@ public:
 	// UI 用：读取缩略图 RGBA，失败返回空。
 	RgbaImage load(std::string_view key) const;
 
-	std::size_t generated() const { return generated_; }
-	std::size_t reused() const { return reused_; }
-	std::size_t missing() const { return missing_; }
-	void reset_counters() { generated_ = reused_ = missing_ = 0; }
+	// 计数器：扫描线程池里会被并发累加，故用原子变量。
+	std::size_t generated() const { return generated_.load(); }
+	std::size_t reused() const { return reused_.load(); }
+	std::size_t missing() const { return missing_.load(); }
+	void reset_counters() { generated_ = 0; reused_ = 0; missing_ = 0; }
 
 private:
 	std::filesystem::path root_;
-	std::size_t generated_ = 0;
-	std::size_t reused_ = 0;
-	std::size_t missing_ = 0;
+	std::atomic<std::size_t> generated_{0};
+	std::atomic<std::size_t> reused_{0};
+	std::atomic<std::size_t> missing_{0};
 };
 
 } // namespace music::library

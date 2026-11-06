@@ -4,6 +4,9 @@
 #include "audio/AudioEngine.h"
 #include "library/CoverArt.h"
 #include "library/LibraryService.h"
+#include "playback/PlayQueue.h"
+#include "playback/PlaybackStore.h"
+#include "playback/PlaylistIO.h"
 #include "ui/VguiHost.h"
 
 #include <SDL3/SDL.h>
@@ -13,6 +16,7 @@
 #include <windows.h>
 #endif
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -21,6 +25,7 @@
 #include <cwchar>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <thread>
 #include <vector>
@@ -112,6 +117,19 @@ int run_audio_test(const std::string& path)
 	if (snap.position_ms < target - 50.0)
 	{
 		std::fprintf(stderr, "[audio-test] seek 未生效\n");
+		return 1;
+	}
+
+	// 结尾判定：seek 到中段后必须能自然播完并进入 Ended。
+	// 设备缓冲里还压着尾部音频时不能提前判结束（会截歌），
+	// 但也不能永远停在 Playing（否则自动切歌 / 单曲循环都不会触发）。
+	snap = wait_state(music::audio::PlayerState::Ended, 8000);
+	std::printf("[audio-test] end: state=%s pos=%.0f/%.0f ms\n",
+		music::audio::to_string(snap.state), snap.position_ms, snap.duration_ms);
+	if (snap.state != music::audio::PlayerState::Ended ||
+		snap.position_ms < snap.duration_ms - 60.0)
+	{
+		std::fprintf(stderr, "[audio-test] 播放结束未被正确检测\n");
 		return 1;
 	}
 
@@ -278,6 +296,93 @@ int run_library_test(const std::string& dir)
 		sidecar_ok ? "yes" : "no");
 	std::filesystem::remove_all(sidecar_dir, ec);
 
+	// ---- 重新定位：换路径但记录不丢，非法目标全部拒绝 ----
+	// 用独立实例 + 独立 JSON：临时目录的曲目不能混进主测试的曲库统计里。
+	bool relocate_ok = false;
+	{
+		const auto from_dir = std::filesystem::absolute("out/library-relocate-a");
+		const auto to_dir = std::filesystem::absolute("out/library-relocate-b");
+		const auto rel_json = std::filesystem::absolute("out/library-relocate.json");
+		std::filesystem::remove_all(from_dir, ec);
+		std::filesystem::remove_all(to_dir, ec);
+		std::filesystem::remove(rel_json, ec);
+		std::filesystem::create_directories(from_dir, ec);
+		std::filesystem::create_directories(to_dir, ec);
+
+		// 借曲库里的真实文件当样本：relocate 会重新读标签，空壳文件读不出元数据。
+		std::vector<std::filesystem::path> seeds;
+		for (const auto& t : lib.tracks())
+		{
+			if (!t.missing && !t.path.empty())
+				seeds.push_back(mlib::path_from_utf8(t.path));
+			if (seeds.size() >= 2)
+				break;
+		}
+
+		bool moved_ok = false;
+		bool reject_missing = false;
+		bool reject_ext = false;
+		bool reject_taken = false;
+		if (seeds.size() >= 2)
+		{
+			const auto a1 = from_dir / mlib::path_from_utf8(
+				"原位置一" + mlib::path_to_utf8(seeds[0].extension()));
+			const auto a2 = from_dir / mlib::path_from_utf8(
+				"原位置二" + mlib::path_to_utf8(seeds[1].extension()));
+			std::filesystem::copy_file(seeds[0], a1,
+				std::filesystem::copy_options::overwrite_existing, ec);
+			std::filesystem::copy_file(seeds[1], a2,
+				std::filesystem::copy_options::overwrite_existing, ec);
+
+			mlib::LibraryService rl;
+			rl.set_storage_path(rel_json);
+			rl.add_folder(mlib::path_to_utf8(from_dir));
+			rl.scan_blocking();
+			const std::string old1 = mlib::path_to_utf8(a1);
+			const std::string old2 = mlib::path_to_utf8(a2);
+			const mlib::Track* before = rl.find_by_path(old1);
+			const std::uint64_t added_before = before ? before->added_at : 0;
+			const double duration_before = before ? before->duration_ms : 0.0;
+			const std::size_t n_before = rl.tracks().size();
+
+			// 模拟用户把文件挪到另一个文件夹，再指给播放器。
+			const auto moved = to_dir / mlib::path_from_utf8(
+				"新位置一" + mlib::path_to_utf8(a1.extension()));
+			std::filesystem::rename(a1, moved, ec);
+			const std::string moved_u8 = mlib::path_to_utf8(moved);
+
+			std::string rel_err;
+			const bool relocated = rl.relocate(old1, moved_u8, &rel_err);
+			const mlib::Track* after = rl.find_by_path(moved_u8);
+			moved_ok = relocated && after && !after->missing &&
+				after->added_at == added_before &&
+				std::abs(after->duration_ms - duration_before) < 1.0 &&
+				rl.tracks().size() == n_before && !rl.find_by_path(old1);
+
+			// 三种必须拒绝的目标：不存在、不是音频、已被别的记录占用。
+			reject_missing = !rl.relocate(moved_u8,
+				mlib::path_to_utf8(to_dir / "nope.mp3"), &rel_err);
+			const auto txt = to_dir / "note.txt";
+			{
+				std::ofstream note(txt, std::ios::binary | std::ios::trunc);
+				note << "x";
+			}
+			reject_ext = !rl.relocate(moved_u8, mlib::path_to_utf8(txt), &rel_err);
+			reject_taken = !rl.relocate(moved_u8, old2, &rel_err);
+		}
+
+		relocate_ok = moved_ok && reject_missing && reject_ext && reject_taken;
+		std::printf("[library-test] relocate: moved=%s reject(missing/ext/taken)=%d/%d/%d\n",
+			moved_ok ? "yes" : "no", reject_missing ? 1 : 0, reject_ext ? 1 : 0,
+			reject_taken ? 1 : 0);
+
+		// 临时媒体必须清掉，否则后续 --library-test out 会把它当曲库内容扫进去。
+		std::filesystem::remove_all(from_dir, ec);
+		std::filesystem::remove_all(to_dir, ec);
+		std::filesystem::remove(rel_json, ec);
+		std::filesystem::remove(std::filesystem::path(
+			mlib::path_to_utf8(rel_json) + ".bak"), ec);
+	}
 	// UTF-8 路径统计（不依赖控制台代码页，只看非 ASCII 字节）。
 	int utf8_paths = 0;
 	for (const auto& t : lib.tracks())
@@ -294,14 +399,366 @@ int run_library_test(const std::string& dir)
 	const bool metadata_ok = with_duration == count1 && with_audio == count1;
 	const bool ok = json_size > 0 && loaded && count2 == count1 &&
 		s2.added == 0 && lib2.tracks().size() == count1 && kept &&
-		metadata_ok && cover_ok && sidecar_ok;
+		metadata_ok && cover_ok && sidecar_ok && relocate_ok;
 	std::printf("[library-test] %s\n", ok ? "ok" : "FAILED");
+	return ok ? 0 : 1;
+}
+
+// 无头 M4 自测：歌单 CRUD / 播放历史 / 会话恢复 / JSON 容错 / 随机队列。
+int run_store_test()
+{
+	namespace mp = music::playback;
+	namespace fs = std::filesystem;
+	const fs::path storage = fs::absolute("out/store-test.json");
+	const fs::path bak_storage = fs::absolute("out/store-test-bak.json");
+	const fs::path future_storage = fs::absolute("out/store-test-future.json");
+	auto cleanup = [](const fs::path& p)
+	{
+		std::error_code e;
+		fs::remove(p, e);
+		fs::remove(fs::path(p.u8string() + u8".bak"), e);
+		fs::remove(fs::path(p.u8string() + u8".tmp"), e);
+	};
+	cleanup(storage);
+	cleanup(bak_storage);
+	cleanup(future_storage);
+
+	bool ok = true;
+	auto check = [&](bool cond, const char* what)
+	{
+		if (!cond)
+		{
+			std::printf("[store-test] FAIL: %s\n", what);
+			ok = false;
+		}
+	};
+
+	const std::string p1 = "E:/音乐/夜航西飞.mp3";
+	const std::string p2 = "E:/音乐/落日漫游.flac";
+	const std::string p3 = "E:/music/test.ogg";
+
+	// ---- 歌单 / 收藏 ----
+	mp::PlaybackStore s;
+	s.set_storage_path(storage);
+	const bool first_load = s.load();   // 文件不存在，但内置收藏歌单已就绪
+	const auto fav = s.favorite_id();
+	check(!first_load, "first load should report no file");
+	check(fav != 0 && s.playlists().size() == 1, "builtin favorite playlist");
+	check(!s.delete_playlist(fav), "favorite cannot be deleted");
+	check(!s.rename_playlist(fav, "改名"), "favorite cannot be renamed");
+
+	const auto pl = s.create_playlist("深夜电台");
+	check(s.add_tracks(pl, { p1, p2, p1 }) == 2, "dedup when adding tracks");
+	check(s.find_playlist(pl) && s.find_playlist(pl)->paths.size() == 2,
+		"playlist tracks");
+	check(s.rename_playlist(pl, "深夜电台 · 中文"), "rename playlist");
+	check(s.move_track(pl, 0, 1) && s.find_playlist(pl)->paths.front() == p2,
+		"move track");
+	check(s.remove_track(pl, 0) && s.find_playlist(pl)->paths.size() == 1,
+		"remove track");
+	s.add_tracks(pl, { p2 });
+
+	// ---- 撤销移除（数据层）：原位插回、去重、越界追加 ----
+	check(s.remove_track(pl, 0) && s.find_playlist(pl)->paths.front() == p2,
+		"remove head track");
+	check(s.insert_track(pl, 0, p1) && s.find_playlist(pl)->paths.front() == p1,
+		"insert track back at original position");
+	check(!s.insert_track(pl, 0, p1), "insert refuses duplicates");
+	check(s.insert_track(pl, 99, "E:/音乐/末尾.mp3") &&
+		s.find_playlist(pl)->paths.back() == "E:/音乐/末尾.mp3",
+		"insert clamps out-of-range index");
+	check(!s.insert_track(9999, 0, p3), "insert into missing playlist fails");
+	check(s.remove_track(pl, s.find_playlist(pl)->paths.size() - 1),
+		"cleanup inserted tail");
+
+	check(!s.is_favorite(p1), "favorite starts empty");
+	check(s.toggle_favorite(p1), "toggle favorite on");
+	check(s.is_favorite(p1) && s.find_playlist(fav)->paths.size() == 1,
+		"favorite added");
+	check(!s.toggle_favorite(p1) && !s.is_favorite(p1), "toggle favorite off");
+	s.toggle_favorite(p1);
+
+	// ---- 播放历史 ----
+	s.record_play(p1, "夜航西飞");
+	s.record_play(p2, "落日漫游");
+	s.record_play(p1, "夜航西飞");
+	check(s.play_count(p1) == 2 && s.play_count(p2) == 1,
+		"history dedup + play count");
+	check(s.history(0).front().path == p1, "most recent first");
+	check(s.total_plays() == 3, "total plays");
+
+	// ---- 播放现场 ----
+	mp::SessionState st;
+	st.queue = { p1, p2, p3 };
+	st.current_index = 1;
+	st.position_ms = 12345.5;
+	st.volume = 0.42f;
+	st.shuffle = true;
+	st.repeat = mp::RepeatMode::One;
+	st.muted = true;
+	s.set_session(st);
+	check(s.save(), "save playback.json");
+	std::error_code ec;
+	const std::uintmax_t bytes = fs::file_size(storage, ec);
+	std::printf("[store-test] json: %llu bytes, playlists=%zu history=%zu\n",
+		static_cast<unsigned long long>(ec ? 0 : bytes),
+		s.playlists().size(), s.history(0).size());
+
+	mp::PlaybackStore r;
+	r.set_storage_path(storage);
+	check(r.load(), "reload playback.json");
+	check(r.playlists().size() == 2, "playlists round-trip");
+	check(r.find_playlist(pl) &&
+		r.find_playlist(pl)->name == "深夜电台 · 中文", "utf8 name round-trip");
+	check(r.find_playlist(pl) && r.find_playlist(pl)->paths.size() == 2,
+		"utf8 track paths round-trip");
+	check(r.is_favorite(p1), "favorite round-trip");
+	check(r.history(0).size() == 2 && r.play_count(p1) == 2,
+		"history round-trip");
+	const auto& rs = r.session();
+	check(rs.queue.size() == 3 && rs.queue[0] == p1 && rs.current_index == 1 &&
+		std::fabs(rs.position_ms - 12345.5) < 0.01 &&
+		std::fabs(rs.volume - 0.42f) < 0.001 &&
+		rs.shuffle && rs.repeat == mp::RepeatMode::One && rs.muted,
+		"session round-trip");
+	// ---- 重新定位：歌单 / 历史 / 会话队列里的旧路径一起换掉 ----
+	{
+		const fs::path replace_storage = fs::absolute("out/store-test-replace.json");
+		mp::PlaybackStore rp;
+		rp.set_storage_path(replace_storage);
+		rp.load();
+		const auto rpl = rp.create_playlist("搬家");
+		rp.add_tracks(rpl, { p3, p1 });
+		rp.record_play(p1, "夜航西飞");
+		rp.record_play("E:/音乐/夜航西飞-改名.mp3", "夜航西飞");
+		mp::SessionState sr;
+		sr.queue = { p1, p2 };
+		rp.set_session(sr);
+
+		const std::string renamed = "E:/音乐/夜航西飞-改名.mp3";
+		check(rp.replace_path(p1, renamed) > 0, "replace_path reports changes");
+		const auto* view = rp.find_playlist(rpl);
+		check(view && view->paths.size() == 2 && view->paths[0] == p3 &&
+			view->paths[1] == renamed, "replace_path rewrites playlist");
+		// 新路径本来就听过时，两条历史要合并成一条（次数相加），不能各留一份。
+		check(rp.play_count(renamed) == 2 && rp.play_count(p1) == 0,
+			"replace_path merges history");
+		check(rp.session().queue.size() == 2 && rp.session().queue[0] == renamed &&
+			rp.session().queue[1] == p2, "replace_path rewrites session queue");
+		check(rp.replace_path(p1, renamed) == 0, "replace_path is idempotent");
+		cleanup(replace_storage);
+	}
+
+	// ---- 撤销删除歌单：整份放回，且新 id 不会撞号 ----
+	{
+		const mp::Playlist doomed = *r.find_playlist(pl);
+		check(r.delete_playlist(pl) && r.playlists().size() == 1,
+			"delete playlist");
+		check(r.restore_playlist(doomed) && r.find_playlist(pl) &&
+			r.find_playlist(pl)->paths.size() == 2, "restore deleted playlist");
+		check(!r.restore_playlist(doomed), "restore refuses duplicate id");
+		mp::Playlist renamed_fav = *r.find_playlist(r.favorite_id());
+		renamed_fav.id = 99999;
+		check(!r.restore_playlist(renamed_fav), "restore refuses favorite flag");
+		const std::uint64_t fresh = r.create_playlist("恢复后新建");
+		check(fresh > pl, "new playlist id stays above restored id");
+		check(r.delete_playlist(fresh) && r.delete_playlist(pl), "cleanup");
+	}
+	check(r.save(), "save after delete");
+
+	// ---- 队列内移动（拖拽排序的数据层）----
+	{
+		music::playback::PlayQueue q;
+		q.add("a.mp3");
+		q.add("b.mp3");
+		q.add("c.mp3");
+		q.add("d.mp3");
+		q.set_current(1);   // b
+		check(q.move(0, 2), "queue move forward");
+		check(q.at(0).path == "b.mp3" && q.at(2).path == "a.mp3",
+			"queue order after move");
+		check(q.current_index() == 0, "current follows the moved track");
+		check(q.move(3, 0), "queue move backward");
+		check(q.at(0).path == "d.mp3" && q.at(1).path == "b.mp3",
+			"queue order after backward move");
+		check(q.current_index() == 1, "current shifts when a row lands before it");
+		check(!q.move(1, 1), "no-op move returns false");
+
+		// 重新定位后队列里的旧路径要换掉，且当前索引与顺序不能动。
+		const auto rev_before = q.revision();
+		q.replace_path("d.mp3", "d-改名.mp3");
+		check(q.at(0).path == "d-改名.mp3" && q.at(1).path == "b.mp3" &&
+			q.current_index() == 1, "queue replace_path keeps order and current");
+		check(q.revision() == rev_before, "queue replace_path is not a structural change");
+	}
+
+	// ---- M3U8 导入导出 ----
+	{
+		const fs::path m3u = fs::absolute("out/store-test.m3u8");
+		const fs::path media = fs::absolute("out/store-test-media");
+		std::error_code me;
+		fs::remove(m3u, me);
+		fs::create_directories(media, me);
+		const fs::path f1 = media / music::library::path_from_utf8("一首歌.mp3");
+		const fs::path f2 = media / "another.flac";
+		{
+			std::ofstream a(f1, std::ios::binary | std::ios::trunc);
+			a << "x";
+			std::ofstream b(f2, std::ios::binary | std::ios::trunc);
+			b << "x";
+		}
+		std::vector<std::string> src = {
+			music::library::path_to_utf8(f1),
+			music::library::path_to_utf8(f2),
+			music::library::path_to_utf8(f1),
+		};
+		std::string err;
+		check(mp::write_m3u8(m3u, src, &err), "write m3u8");
+		const mp::M3uResult back = mp::read_m3u8(m3u);
+		check(back.error.empty(), "read m3u8");
+		check(back.total == 3 && back.duplicates == 1 && back.missing == 0,
+			"m3u8 counts duplicates");
+		check(back.paths.size() == 2 && back.paths[0] == src[0],
+			"m3u8 utf8 paths round-trip");
+
+		// 同树导出应写相对路径（换机器/整包搬移仍可定位），且分隔符是 /。
+		{
+			const fs::path rel_list = fs::absolute("out/store-test-rel.m3u8");
+			mp::M3uWriteStats stats;
+			check(mp::write_m3u8(rel_list, src, &err, true, &stats),
+				"write m3u8 relative");
+			check(stats.written == 3 && stats.relative == 3 &&
+				stats.absolute == 0, "m3u8 relative stats");
+			std::ifstream in(rel_list, std::ios::binary);
+			const std::string text((std::istreambuf_iterator<char>(in)),
+				std::istreambuf_iterator<char>());
+			check(text.find("store-test-media/") != std::string::npos,
+				"m3u8 writes slash-separated relative path");
+			check(text.find(music::library::path_to_utf8(media)) ==
+				std::string::npos, "m3u8 hides absolute path when relative");
+			const mp::M3uResult round = mp::read_m3u8(rel_list);
+			check(round.paths.size() == 2 && round.paths.front() == src[0],
+				"m3u8 relative export round-trips to absolute");
+			fs::remove(rel_list, me);
+		}
+
+		// 要 ../ 跳出所在树（或跨盘）时退回绝对路径，不写一串上级目录。
+		{
+			const fs::path outside =
+				fs::temp_directory_path() / "music-store-test-outside.m3u8";
+			mp::M3uWriteStats stats;
+			check(mp::write_m3u8(outside, src, &err, true, &stats),
+				"write m3u8 outside tree");
+			check(stats.absolute == 3,
+				"m3u8 falls back to absolute outside the tree");
+			fs::remove(outside, me);
+		}
+
+		// EXTINF 要带标题与时长（秒），别的播放器靠它显示曲目信息。
+		{
+			const fs::path with_ext = fs::absolute("out/store-test-ext.m3u8");
+			std::vector<mp::M3uEntry> entries = {
+				{ music::library::path_to_utf8(f1), "歌手 - 一首歌", 185000.0 },
+				{ music::library::path_to_utf8(f2), {}, -1.0 },
+			};
+			check(mp::write_m3u8(with_ext, entries, &err), "write m3u8 entries");
+			std::ifstream in(with_ext, std::ios::binary);
+			const std::string text((std::istreambuf_iterator<char>(in)),
+				std::istreambuf_iterator<char>());
+			check(text.find("#EXTINF:185,歌手 - 一首歌\r\n") != std::string::npos,
+				"m3u8 extinf carries title and duration");
+			check(text.find("#EXTINF:-1,another\r\n") != std::string::npos,
+				"m3u8 extinf falls back to file stem");
+			fs::remove(with_ext, me);
+		}
+
+		// 相对路径按播放列表所在目录解析；不存在的条目只计数不报错。
+		{
+			std::ofstream f(m3u, std::ios::binary | std::ios::trunc);
+			f << "#EXTM3U\r\n#EXTINF:-1,标题\r\n"
+				"store-test-media/一首歌.mp3\r\nmissing.mp3\r\n";
+		}
+		const mp::M3uResult rel = mp::read_m3u8(m3u);
+		check(rel.error.empty() && rel.paths.size() == 1 && rel.missing == 1,
+			"m3u8 relative path + missing entry");
+		check(fs::is_regular_file(music::library::path_from_utf8(
+				rel.paths.empty() ? std::string() : rel.paths[0])),
+			"m3u8 resolves relative path to real file");
+		fs::remove(m3u, me);
+		// 自测生成的假音频不能留在 out 下，否则后续 --library-test out
+		// 会把它们当坏文件扫进曲库。
+		fs::remove_all(media, me);
+	}
+
+	// ---- 历史上限 + 主文件损坏回退 .bak ----
+	mp::PlaybackStore many;
+	many.set_storage_path(bak_storage);
+	many.load();
+	for (int i = 0; i < 250; ++i)
+		many.record_play("track" + std::to_string(i) + ".mp3", {});
+	check(many.history(0).size() ==
+		static_cast<std::size_t>(mp::PlaybackStore::kMaxHistory),
+		"history cap");
+	check(many.history(5).size() == 5, "history max limit");
+	check(many.save(), "save #1 (no backup yet)");
+	many.create_playlist("第二次写入");
+	check(many.save(), "save #2 (creates .bak)");
+	{
+		std::ofstream f(bak_storage, std::ios::binary | std::ios::trunc);
+		f << "{ broken json";
+	}
+	mp::PlaybackStore recovered;
+	recovered.set_storage_path(bak_storage);
+	check(recovered.load(), "corrupted main falls back to .bak");
+	check(recovered.playlists().size() == 1, ".bak holds previous version");
+
+	// ---- 未来版本拒绝读取 ----
+	{
+		std::ofstream f(future_storage, std::ios::binary | std::ios::trunc);
+		f << "{\"schema_version\": 999}";
+	}
+	mp::PlaybackStore future;
+	future.set_storage_path(future_storage);
+	check(!future.load(), "reject newer schema_version");
+
+	// ---- 随机队列：一轮不重复 / 上一首回退 / 循环 / 结构变化重置 ----
+	mp::PlayQueue q;
+	for (int i = 0; i < 5; ++i)
+		q.add("t" + std::to_string(i) + ".mp3");
+	q.set_current(0);
+	std::vector<std::size_t> seen{ 0 };
+	bool no_repeat = true;
+	for (int i = 0; i < 4; ++i)
+	{
+		if (!q.next_shuffle(false))
+		{
+			no_repeat = false;
+			break;
+		}
+		const std::size_t cur = q.current_index();
+		if (std::find(seen.begin(), seen.end(), cur) != seen.end())
+			no_repeat = false;
+		seen.push_back(cur);
+	}
+	check(no_repeat && seen.size() == 5, "shuffle: one round without repeats");
+	check(!q.next_shuffle(false), "shuffle: round ends");
+	check(q.previous_shuffle(), "shuffle: previous returns");
+	check(q.current_index() == seen[seen.size() - 2], "shuffle: previous index");
+	check(q.next_shuffle(true), "shuffle: repeat_all starts a new round");
+	q.add("extra.mp3");
+	check(q.next_shuffle(false), "shuffle: queue change resets state");
+
+	cleanup(bak_storage);
+	cleanup(future_storage);
+	// 保留 out/store-test.json 便于人工检查实际写出的结构。
+	std::printf("[store-test] %s\n", ok ? "ok" : "FAILED");
 	return ok ? 0 : 1;
 }
 
 int run_player(const std::vector<std::string>& args)
 {
 	bool smoke_test = false;
+	bool store_test = false;
 	int smoke_frames = 120;
 	const char* audio_test_file = nullptr;
 	const char* open_file = nullptr;
@@ -311,6 +768,8 @@ int run_player(const std::vector<std::string>& args)
 		const std::string& arg = args[i];
 		if (arg == "--smoke-test")
 			smoke_test = true;
+		else if (arg == "--store-test")
+			store_test = true;
 		else if (arg == "--frames" && i + 1 < args.size())
 			smoke_frames = std::atoi(args[++i].c_str());
 		else if (arg == "--audio-test" && i + 1 < args.size())
@@ -323,6 +782,8 @@ int run_player(const std::vector<std::string>& args)
 	if (smoke_frames < 1)
 		smoke_frames = 1;
 
+	if (store_test)
+		return run_store_test();
 	if (library_test_dir)
 		return run_library_test(library_test_dir);
 

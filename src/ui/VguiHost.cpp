@@ -7,6 +7,8 @@
 #include "audio/AudioEngine.h"
 #include "library/LibraryService.h"
 #include "playback/PlayQueue.h"
+#include "playback/PlaybackStore.h"
+#include "playback/PlaylistIO.h"
 
 #include <algorithm>
 #include <cmath>
@@ -18,6 +20,7 @@
 #include <cstring>
 #include <filesystem>
 #include <iterator>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -47,6 +50,8 @@ vgui_color kAccent      = 0xFF4C8DFF;
 vgui_color kSelection   = 0xFF243B66;
 vgui_color kHoverBg     = 0xFF1D2534;  // 导航行悬停底色（比侧边栏略亮）
 vgui_color kBorder      = 0xFF232936;
+// 文件缺失的曲目用琥珀色标出来（明暗主题下对比度都够），不随调色板变化。
+constexpr vgui_color kMissing = 0xFFE0A33C;
 constexpr vgui_color kTransparent = 0x00000000;  // PANEL：不绘制背景
 constexpr vgui_color kInvisible   = 0x00FFFFFF;  // BUTTON：非 0 才覆盖主题底色，alpha=0 实现真透明
 constexpr vgui_color kWhite       = 0xFFFFFFFF;
@@ -105,8 +110,9 @@ struct NavRow
 	bool         active    = false;
 	// 注意：vgui_widget_on_event 是单槽覆盖，点击与悬停必须共用同一个回调，
 	// 所以行自己带上"点下去做什么"，而不是各自 new 一个 user 结构体。
-	int          action    = 0;    // 0=切换页面 1=歌单页 2=新建歌单
+	int          action    = 0;    // 0=切换页面 1=打开指定歌单 2=新建歌单
 	int          page      = 0;    // action==0 时对应 kNavPages 的下标
+	std::uint64_t playlist_id = 0; // action==1 时对应歌单 id
 };
 
 // ---- 设计 token（来自 04-design-tokens.png）----
@@ -116,6 +122,16 @@ constexpr float kPlayerBarH = 92.0f;
 constexpr float kContentPad = 28.0f;
 constexpr float kRadiusCard  = 12.0f;
 constexpr float kRadiusCover = 8.0f;
+
+// 双击歌曲时最多整批入队的曲目数。10 万首的曲库（或空搜索词下的全量
+// 列表）如果整批塞进播放队列，playback.json 每次节流落盘都要写几 MB，
+// 队列页也要建同样多的行；超过这个数就只把「点击项所在专辑的连续段」
+// 入队，并在提示栏说明。
+constexpr std::size_t kMaxAutoQueue = 2000;
+
+// 专辑页每批铺开的卡片数。每张卡 4 个控件 + 2 次文本测量，上千张一次建
+// 完要 0.7 秒以上；分批铺让首屏稳定在 100ms 内，剩下的用「显示更多」补。
+constexpr std::size_t kAlbumBatch = 120;
 
 // ---- 程序图标 ----
 // 绘制逻辑在 AppIcon.h，与 tools/make_icon.cpp 共用，保证窗口图标
@@ -449,8 +465,6 @@ const DemoTrack kDemoTracks[] = {
 	{ "霓虹", "棱镜乐团",      "霓虹夜航", "3:20" },
 	{ "信号", "林间信号",      "落日漫游", "4:50" },
 };
-const char* kDemoPlaylists[] = { "我喜欢的音乐", "深夜电台", "通勤路上" };
-
 enum class Page { Home, Songs, Albums, Artists, Playlists, Queue, Settings };
 constexpr int kNavCount = 7;
 const Page kNavPages[kNavCount] = {
@@ -464,13 +478,20 @@ const char* kNavLabels[kNavCount] = {
 // ---- 前向声明（匿名命名空间内，解决定义顺序）----
 struct Shell;
 void switch_page(Shell& shell, Page page);
+void prompt_new_playlist(Shell& shell);
 
 // 导航 / 链接 / 卡片 回调携带的上下文（分配一次，随进程生命周期存活）。
 // 导航行不再需要 NavTarget：点击目标直接写进 NavRow（见 on_side_row_event）。
 struct LinkTarget { Shell* shell; Page page; };
-struct CardTarget { Shell* shell; std::string title; };
+struct CardTarget { Shell* shell; std::string title; std::string artist; };
+// 歌单页工具栏按钮：动作编号 + Shell 指针（vgui 回调只有一个 user）。
+struct PlaylistToolTarget { Shell* shell; int action; };
+// 首页「最近播放」表格行：点一下即播放该曲。
+struct HomeRecentTarget { Shell* shell; std::string path; };
 void rebuild_content(Shell& shell);
 void build_sidebar_into(vgui_widget* body, Shell& shell);
+void fill_playlist_tracks(Shell& shell);
+void clear_search_or_selection(Shell& shell);
 void on_link_click(vgui_widget* w, const vgui_event* e, void* user);
 void on_card_click(vgui_widget* w, const vgui_event* e, void* user);
 
@@ -671,6 +692,7 @@ struct MenuTarget
 	std::string detail;                    // 艺术家 · 专辑
 	std::string path;                      // UTF-8；空表示示例数据
 	std::size_t queue_index = static_cast<std::size_t>(-1);
+	std::size_t playlist_index = static_cast<std::size_t>(-1);
 };
 
 struct Shell {
@@ -678,6 +700,7 @@ struct Shell {
 	vgui_context* ui = nullptr;          // 供主题切换重建整棵 UI 用
 	bool dark = true;
 	bool pending_ui_rebuild = false;     // 延迟到下一帧重建，避免在事件回调里销毁控件
+	bool pending_content_rebuild = false; // 只重建内容区（歌单/收藏等数据变化后）
 
 	// 播放栏按钮：*_button 是 PANEL 点击区，*_icon 是其中的 VGUI_IMAGE。
 	vgui_widget* play_button = nullptr;
@@ -694,10 +717,17 @@ struct Shell {
 	vgui_widget* next_button = nullptr;
 	vgui_widget* shuffle_button = nullptr;
 	vgui_widget* repeat_button = nullptr;
+	vgui_widget* repeat_badge = nullptr;   // 单曲循环时亮起的「1」角标
 
 	vgui_widget* content = nullptr;
 	vgui_widget* search_edit = nullptr;
 	std::string search_query;
+	std::string search_raw;      // 用户原始输入（保留大小写，用于「搜索 X」提示）
+	// 搜索防抖：输入框每敲一个字符都重建整张曲目列表（几千行）太浪费，
+	// 因此先记到 search_pending，停顿 150ms 或按回车才真正应用。
+	std::string search_pending;
+	std::string search_pending_raw;   // 保留原始大小写，用于结果提示
+	Uint64 search_pending_at = 0;
 	Page current_page = Page::Home;
 	NavRow nav_rows[kNavCount] = {};
 	// 侧边栏里非导航的附加行（我的歌单、新建歌单），只为让它们也能响应悬停。
@@ -716,7 +746,21 @@ struct Shell {
 	vgui_texture* icon_speaker = nullptr;
 
 	// 专辑封面纹理：由 CPU 缩略图创建，按缓存文件名复用，跨页面/主题重建保留。
-	std::unordered_map<std::string, vgui_texture*> cover_textures;
+	// 256×256 RGBA 每张占 256 KiB，几千首的曲库若全量常驻会吃掉几百 MB 显存，
+	// 所以带 LRU 上限：每次重建内容区递增 epoch，重建结束时回收「本轮没用到」
+	// 且不属于播放栏的旧纹理。
+	struct CoverTex
+	{
+		vgui_texture* tex = nullptr;
+		std::uint64_t used = 0;   // 递增时钟，越小越久没用
+		std::uint64_t epoch = 0;  // 最近一次被请求时的重建轮次
+	};
+	std::unordered_map<std::string, CoverTex> cover_textures;
+	std::uint64_t cover_clock = 0;
+	std::uint64_t cover_epoch = 0;
+	std::string pinned_cover;       // 播放栏正在显示的 key，任何情况下都不回收
+	std::size_t cover_evicted = 0;  // 累计回收张数（设置页展示）
+	std::size_t cover_live = 0;     // 上次重建收尾后的实际张数（设置页展示）
 	vgui_texture* cover_placeholder = nullptr; // 无封面时的 ♪ 纹理
 	vgui_widget* player_cover = nullptr;      // 播放栏 52×52 的 VGUI_IMAGE
 
@@ -736,8 +780,42 @@ struct Shell {
 
 	// 曲库服务（M3）：跨页面/主题重建持久存在，不随控件销毁而丢失。
 	music::library::LibraryService library;
-	// 当前歌曲页可见曲目（过滤后）的 track id 列表，激活/菜单时据此取真实曲目。
+	// 当前歌曲页可见曲目（过滤后）的 track id 列表，按列表显示顺序排列。
+	// 搜索分组时列表里还会夹着「专辑 · X（N 首）」标题行，那些不进本表 ——
+	// 播放队列因此与 song_view 逐项对齐（见 replace_queue_with_library）。
 	std::vector<std::uint64_t> song_view;
+
+	// 专辑页当前已铺开的卡片数。上万首的曲库会有上千张专辑，一次全建要
+	// 0.7 秒以上（每张卡 4 个控件 + 文本测量），所以分批铺：首屏一批，
+	// 底部「显示更多」再加一批。切回专辑页时重置（见 switch_page）。
+	std::size_t album_limit = 120;
+	// 正在查看详情的专辑（标题 + 专辑艺术家）。非空时专辑页显示该专辑的
+	// 曲目列表而不是网格；切到别的页面会清空。
+	std::string album_detail_title;
+	std::string album_detail_artist;
+	// 专辑卡的回调载荷。vgui 只管裸指针不负责释放，卡片随内容区一起销毁，
+	// 所以由 Shell 持有，重建前统一清空（否则每次切页都漏一批）。
+	std::vector<std::unique_ptr<CardTarget>> album_card_targets;
+
+	// ---- M4：歌单 / 播放历史 / 播放现场 ----
+	// 与 library.json 分开的 playback.json，跨页面与主题重建持久存在。
+	music::playback::PlaybackStore store;
+	std::uint64_t selected_playlist_id = 0;
+	std::vector<std::uint64_t> playlist_view;       // 歌单页左侧可见 id
+	std::vector<std::string> playlist_track_view;    // 歌单详情可见 path
+	vgui_widget* playlist_list = nullptr;
+	vgui_widget* playlist_tracks = nullptr;
+	vgui_widget* playlist_name = nullptr;
+	int playlist_dialog_action = 0;                // 见 on_playlist_dialog
+	vgui_widget* next_up = nullptr;                 // 队列页「下一首」预览
+	std::string shown_next_up;
+	// 启动时恢复的上次播放位置：等解码器真正进入 Playing 后再 seek。
+	// 只有「按播放键继续」才 armed，手动双击/切歌不继承旧进度。
+	double resume_seek_ms = -1.0;
+	bool resume_seek_armed = false;
+	// 冒烟测试不写用户数据文件，避免污染真实播放现场。
+	bool persist_enabled = true;
+	Uint64 last_session_save_at = 0;
 
 	bool seeking = false;
 	double pending_seek_ms = -1.0;
@@ -749,9 +827,27 @@ struct Shell {
 	music::audio::PlayerState last_state = music::audio::PlayerState::Stopped;
 
 	bool shuffle_on = false;
-	bool repeat_on = false;
+	music::playback::RepeatMode repeat_mode = music::playback::RepeatMode::Off;
 	bool muted = false;
 	float volume_before_mute = 0.8f;
+
+	// 拖拽排序状态：0 无、1 队列、2 歌单详情。row_drag 回调里记录来源，
+	// 释放时据此决定移动哪一个列表。
+	int drag_kind = 0;
+	std::size_t drag_index = music::playback::PlayQueue::npos;
+
+	// 撤销（Ctrl+Z）：只记最近一次「移除」，可以原位放回。播放器里连续
+	// 误删的概率很低，维护完整撤销栈的收益不抵复杂度。
+	struct UndoAction {
+		enum class Kind { None, QueueTrack, PlaylistTrack, Playlist };
+		Kind kind = Kind::None;
+		std::uint64_t playlist_id = 0;
+		std::size_t index = 0;
+		std::string path;
+		std::string title;
+		music::playback::Playlist playlist;   // Kind::Playlist 时的整份快照
+	};
+	UndoAction undo;
 
 	std::string shown_title;
 	std::string shown_status;
@@ -764,6 +860,11 @@ struct Shell {
 	Uint64 notice_until = 0;
 };
 
+// 封面纹理软上限：256×256 RGBA 每张 256 KiB，64 张约 16 MiB。
+// 注意它只是「跨轮次」的回收阈值——本轮重建刚建出来的纹理还挂在活控件上，
+// 无论多少都不能销毁（专辑页一次可能建几百张），那种情况只能靠切页回落。
+constexpr std::size_t kMaxCoverTextures = 64;
+
 // 缩略图 key → vgui 纹理。纹理属于 context，与控件树生命周期无关，
 // 所以页面切换 / 主题重建都不需要重新创建。载入失败也记入 map（nullptr），
 // 避免每次重建都重复读盘。
@@ -773,7 +874,12 @@ static vgui_texture* cover_texture(Shell& shell, const std::string& key)
 		return nullptr;
 	const auto it = shell.cover_textures.find(key);
 	if (it != shell.cover_textures.end())
-		return it->second;
+	{
+		// 命中即刷新 LRU 时间戳与所属轮次。
+		it->second.used = ++shell.cover_clock;
+		it->second.epoch = shell.cover_epoch;
+		return it->second.tex;
+	}
 
 	vgui_texture* tex = nullptr;
 	const music::library::RgbaImage img = shell.library.covers().load(key);
@@ -787,8 +893,64 @@ static vgui_texture* cover_texture(Shell& shell, const std::string& key)
 		desc.pixels = img.pixels.data();
 		tex = vgui_texture_create(shell.ui, &desc);
 	}
-	shell.cover_textures.emplace(key, tex);
+	Shell::CoverTex entry;
+	entry.tex = tex;
+	entry.used = ++shell.cover_clock;
+	entry.epoch = shell.cover_epoch;
+	shell.cover_textures.emplace(key, entry);
 	return tex;
+}
+
+// 重建结束后的安全点回收：此刻旧控件树已销毁，只有「本轮没请求过」的
+// 纹理才确定没人引用。播放栏封面不在内容区、不参与重建，用 key 单独钉住，
+// 否则它会被当成陈旧条目销毁，而 player_cover 仍指向它 → 悬空纹理。
+static void trim_cover_textures(Shell& shell)
+{
+	if (shell.cover_textures.size() <= kMaxCoverTextures)
+	{
+		shell.cover_live = shell.cover_textures.size();
+		return;
+	}
+
+	struct Candidate
+	{
+		std::uint64_t used;
+		std::string key;
+		bool empty_tex;   // 载入失败的占位条目，先清它们
+	};
+	std::vector<Candidate> candidates;
+	candidates.reserve(shell.cover_textures.size());
+	for (const auto& [key, entry] : shell.cover_textures)
+	{
+		if (entry.epoch == shell.cover_epoch)
+			continue;   // 本轮刚用过，仍挂在活控件上
+		if (!shell.pinned_cover.empty() && key == shell.pinned_cover)
+			continue;
+		candidates.push_back({ entry.used, key, entry.tex == nullptr });
+	}
+	std::sort(candidates.begin(), candidates.end(),
+		[](const Candidate& a, const Candidate& b)
+		{
+			if (a.empty_tex != b.empty_tex)
+				return a.empty_tex;
+			return a.used < b.used;
+		});
+
+	for (const Candidate& candidate : candidates)
+	{
+		if (shell.cover_textures.size() <= kMaxCoverTextures)
+			break;
+		const auto it = shell.cover_textures.find(candidate.key);
+		if (it == shell.cover_textures.end())
+			continue;
+		if (it->second.tex)
+		{
+			vgui_texture_destroy(it->second.tex);
+			++shell.cover_evicted;
+		}
+		shell.cover_textures.erase(it);
+	}
+	shell.cover_live = shell.cover_textures.size();
 }
 
 // 创建一次全部字形纹理（白字 + alpha，运行时由 image tint 染色）。
@@ -836,7 +998,8 @@ std::string format_time(double ms)
 
 void set_text(vgui_widget* widget, std::string& cache, const std::string& text)
 {
-	if (cache == text)
+	// 页面切换后部分标签控件为 nullptr；缓存不推进，等控件重建后再写入。
+	if (!widget || cache == text)
 		return;
 	cache = text;
 	vgui_widget_set_text(widget, text.c_str());
@@ -848,12 +1011,138 @@ void show_notice(Shell& shell, std::string text, Uint64 duration_ms = 2500)
 	shell.notice_until = SDL_GetTicks() + duration_ms;
 }
 
+// 队列项只存路径；显示时优先用曲库里的真实标签（--open 的外部文件回退文件名）。
+std::string display_title(Shell& shell, const std::string& path)
+{
+	if (const auto* t = shell.library.find_by_path(path))
+		if (!t->title.empty() && t->title != t->path)
+			return t->title;
+	return music::playback::title_from_path(path);
+}
+
+std::string display_detail(Shell& shell, const std::string& path)
+{
+	if (const auto* t = shell.library.find_by_path(path))
+	{
+		std::string detail = t->artist + " · " + t->album + " · " +
+			format_time(t->duration_ms);
+		// 目录被移动/移动硬盘未连接时记录会保留并标 missing，这里直接写在
+		// 行里，免得用户点了没反应还以为播放器坏了。
+		if (t->missing)
+			detail += " · 文件缺失";
+		return detail;
+	}
+	return path;
+}
+
+// 缺失曲目额外把行文字染色并挂 tooltip（完整路径太长，不便塞进 detail）。
+void mark_missing_row(vgui_widget* list, vgui_item_id item,
+	const music::library::Track* track)
+{
+	if (!list || !track || !track->missing)
+		return;
+	vgui_list_set_item_text_color(list, item, kMissing);
+	const std::string tip = "文件缺失：" +
+		music::library::path_to_utf8(track->path);
+	vgui_list_set_item_tooltip(list, item, tip.c_str());
+}
+
+// 队列页「下一首」预览；随机模式不预告具体曲目。
+void update_next_up(Shell& shell)
+{
+	if (!shell.next_up)
+		return;   // 不在队列页，没必要每帧拼字符串
+	const std::size_t size = shell.queue.size();
+	std::string next;
+	if (shell.repeat_mode == music::playback::RepeatMode::One && size > 0)
+	{
+		const std::size_t cur = shell.queue.current_index();
+		next = cur == music::playback::PlayQueue::npos
+			? "下一首：单曲循环" : "下一首：单曲循环 · " +
+				display_title(shell, shell.queue.at(cur).path);
+	}
+	else if (shell.shuffle_on && size > 0)
+		next = "下一首：随机播放";
+	else
+	{
+		const std::size_t cur = shell.queue.current_index();
+		const std::size_t at = cur == music::playback::PlayQueue::npos
+			? 0 : cur + 1;
+		if (at < size)
+			next = "下一首：" + display_title(shell, shell.queue.at(at).path);
+		else if (shell.repeat_mode != music::playback::RepeatMode::Off && size > 0)
+			next = "下一首：" + display_title(shell, shell.queue.at(0).path);
+		else
+			next = "下一首：队列已播完";
+	}
+	set_text(shell.next_up, shell.shown_next_up, next);
+}
+
+// 把当前播放现场写进 store（尚未落盘）；退出或定时刷新时由 save_session 落盘。
+void capture_session(Shell& shell, const music::audio::Snapshot& snap)
+{
+	music::playback::SessionState s;
+	s.queue.reserve(shell.queue.size());
+	for (const auto& t : shell.queue.tracks())
+		s.queue.push_back(t.path);
+	const std::size_t cur = shell.queue.current_index();
+	s.current_index = cur == music::playback::PlayQueue::npos
+		? -1 : static_cast<std::int64_t>(cur);
+	// 结束态保存的是「上一首的结尾」，留着它会导致下次「继续播放」直接
+	// 跳到结尾再切歌，这里按 0 处理。
+	s.position_ms = snap.state == music::audio::PlayerState::Ended
+		? 0.0 : snap.position_ms;
+	s.volume = snap.volume;
+	s.shuffle = shell.shuffle_on;
+	s.repeat = shell.repeat_mode;
+	s.muted = shell.muted;
+	shell.store.set_session(std::move(s));
+}
+
+void save_session(Shell& shell, const music::audio::Snapshot& snap, bool force)
+{
+	if (!shell.persist_enabled)
+		return;
+	const Uint64 now = SDL_GetTicks();
+	if (!force && now - shell.last_session_save_at < 5000)
+		return;
+	shell.last_session_save_at = now;
+	capture_session(shell, snap);
+	shell.store.save();
+}
+
+// 结构变化（歌单增删、收藏、切歌）后立即落盘，避免退出前丢失用户操作。
+void persist_now(Shell& shell)
+{
+	if (!shell.persist_enabled)
+		return;
+	shell.last_session_save_at = SDL_GetTicks();
+	if (shell.audio)
+		capture_session(shell, shell.audio->snapshot());
+	shell.store.save();
+}
+
 void play_queue_index(Shell& shell, std::size_t index)
 {
 	if (!shell.audio || index >= shell.queue.size())
 		return;
+	// 只有「按播放键继续上次聆听」才继承恢复位置；手动切歌一律从头播放。
+	if (!shell.resume_seek_armed)
+		shell.resume_seek_ms = -1.0;
+	shell.resume_seek_armed = false;
+
+	const std::string path = shell.queue.at(index).path;
+	// 缺失记录不真去开解码器（只会变成 Error 状态），直接给一句明确提示；
+	// 当前项也不改，播放栏继续显示上一首，避免「显示在放却没声音」。
+	if (const auto* t = shell.library.find_by_path(path); t && t->missing)
+	{
+		show_notice(shell, "文件缺失，无法播放：" + t->title, 2600);
+		return;
+	}
 	shell.queue.set_current(index);
-	shell.audio->play_file(shell.queue.at(index).path);
+	shell.audio->play_file(path);
+	shell.store.record_play(path, display_title(shell, path));
+	persist_now(shell);
 }
 
 void enqueue_paths(Shell& shell, std::vector<std::string> paths)
@@ -888,10 +1177,15 @@ void update_queue_view(Shell& shell)
 		const auto& tracks = shell.queue.tracks();
 		for (std::size_t i = 0; i < tracks.size(); ++i)
 		{
+			// 队列里只有路径；显示真实标题与「艺术家 · 专辑 · 时长」。
+			const std::string title = display_title(shell, tracks[i].path);
+			const std::string detail = display_detail(shell, tracks[i].path);
 			vgui_item_id item = vgui_list_add_item(shell.song_list,
-				tracks[i].title.c_str(),
+				title.c_str(),
 				reinterpret_cast<void*>(static_cast<std::uintptr_t>(i + 1)));
-			vgui_list_set_item_detail(shell.song_list, item, tracks[i].path.c_str());
+			vgui_list_set_item_detail(shell.song_list, item, detail.c_str());
+			mark_missing_row(shell.song_list, item,
+				shell.library.find_by_path(tracks[i].path));
 		}
 
 		const bool has_tracks = !tracks.empty();
@@ -924,6 +1218,226 @@ void update_queue_view(Shell& shell)
 	}
 }
 
+// ---- 拖拽排序（队列页 / 歌单详情共用）----
+// vgui 的列表没有公开「行矩形」，这里用命中测试二分出行带的上下边界：
+// 既可画插入线，也能判断松手时落在行的上半还是下半。
+struct RowBand
+{
+	int index = -1;
+	float top = 0.0f;
+	float bottom = 0.0f;
+};
+
+bool list_item_index(vgui_widget* list, vgui_item_id item, int& out)
+{
+	const int count = vgui_list_get_count(list);
+	for (int i = 0; i < count; ++i)
+		if (vgui_list_get_item_at(list, i) == item)
+		{
+			out = i;
+			return true;
+		}
+	return false;
+}
+
+bool probe_row_band(vgui_widget* list, float local_x, float local_y, RowBand& out)
+{
+	if (!list)
+		return false;
+	const vgui_item_id item = vgui_list_item_at_point(list, local_x, local_y);
+	if (!item)
+		return false;
+	float rx = 0.0f, ry = 0.0f, rw = 0.0f, rh = 0.0f;
+	vgui_widget_get_rect(list, &rx, &ry, &rw, &rh);
+	if (rh <= 1.0f)
+		return false;
+
+	auto same = [&](float y)
+	{
+		return vgui_list_item_at_point(list, local_x, y) == item;
+	};
+	float a = local_y, b = rh;
+	for (int i = 0; i < 12 && b - a > 0.25f; ++i)   // 下边界
+	{
+		const float mid = (a + b) * 0.5f;
+		if (same(mid))
+			a = mid;
+		else
+			b = mid;
+	}
+	out.bottom = a;
+	a = 0.0f;
+	b = local_y;
+	for (int i = 0; i < 12 && b - a > 0.25f; ++i)   // 上边界
+	{
+		const float mid = (a + b) * 0.5f;
+		if (same(mid))
+			b = mid;
+		else
+			a = mid;
+	}
+	out.top = b;
+
+	int index = -1;
+	if (!list_item_index(list, item, index))
+		return false;
+	out.index = index;
+	return true;
+}
+
+// 松手点 → 插入位置（0..count，表示插到第 N 行之前）；list_y 回填插入线。
+int drop_insert_index(vgui_widget* list, float x, float y, float* line_y)
+{
+	float rx = 0.0f, ry = 0.0f, rw = 0.0f, rh = 0.0f;
+	vgui_widget_get_rect(list, &rx, &ry, &rw, &rh);
+	const int count = vgui_list_get_count(list);
+
+	RowBand band;
+	if (!probe_row_band(list, x - rx, y - ry, band))
+	{
+		if (line_y)
+			*line_y = ry + rh - 2.0f;
+		return count;   // 空白处 → 追加到末尾
+	}
+	const float mid = (band.top + band.bottom) * 0.5f;
+	const bool lower = (y - ry) > mid;
+	if (line_y)
+		*line_y = ry + (lower ? band.bottom : band.top);
+	return band.index + (lower ? 1 : 0);
+}
+
+// 拖拽来源：0 无、1 队列、2 歌单详情。
+int queue_row_drag(void* user, vgui_item_id item, int index, vgui_drag_payload* out)
+{
+	auto* shell = static_cast<Shell*>(user);
+	if (!shell || index < 0 ||
+		static_cast<std::size_t>(index) >= shell->queue.size())
+		return 0;
+	shell->drag_kind = 1;
+	shell->drag_index = static_cast<std::size_t>(index);
+	if (out)
+	{
+		out->kind = VGUI_DRAG_CUSTOM;
+		out->text = "调整队列顺序";
+		out->id = item;
+	}
+	return 1;
+}
+
+int playlist_row_drag(void* user, vgui_item_id item, int index,
+	vgui_drag_payload* out)
+{
+	auto* shell = static_cast<Shell*>(user);
+	if (!shell || index < 0 ||
+		static_cast<std::size_t>(index) >= shell->playlist_track_view.size())
+		return 0;
+	shell->drag_kind = 2;
+	shell->drag_index = static_cast<std::size_t>(index);
+	if (out)
+	{
+		out->kind = VGUI_DRAG_CUSTOM;
+		out->text = "调整歌单顺序";
+		out->id = item;
+	}
+	return 1;
+}
+
+void drag_hover_impl(Shell& shell, int kind, vgui_widget* list, float x, float y,
+	vgui_drop_hint* hint)
+{
+	if (!hint || !list || shell.drag_kind != kind)
+		return;
+	float line = 0.0f;
+	drop_insert_index(list, x, y, &line);
+	float rx = 0.0f, ry = 0.0f, rw = 0.0f, rh = 0.0f;
+	vgui_widget_get_rect(list, &rx, &ry, &rw, &rh);
+	hint->kind = VGUI_DROP_HINT_LINE;
+	hint->x = rx + 4.0f;
+	hint->y = line - 1.0f;
+	hint->w = rw - 8.0f;
+	hint->h = 2.0f;
+}
+
+int drag_drop_impl(Shell& shell, int kind, vgui_widget* list, float x, float y)
+{
+	if (!list || shell.drag_kind != kind ||
+		shell.drag_index == music::playback::PlayQueue::npos)
+		return 0;
+	const std::size_t from = shell.drag_index;
+	shell.drag_index = music::playback::PlayQueue::npos;
+
+	const int insert_at = drop_insert_index(list, x, y, nullptr);
+	std::size_t to = static_cast<std::size_t>(insert_at);
+	if (to > from)
+		--to;                    // 先删后插，目标位置要左移一位
+	if (to == from)
+		return 0;
+
+	if (kind == 1)
+	{
+		if (!shell.queue.move(from, to))
+			return 0;
+		persist_now(shell);
+		show_notice(shell, "已调整队列顺序", 1500);
+		return 1;
+	}
+
+	const auto* pl = shell.store.find_playlist(shell.selected_playlist_id);
+	if (!pl || to >= pl->paths.size())
+		return 0;
+	if (!shell.store.move_track(shell.selected_playlist_id, from, to))
+		return 0;
+	persist_now(shell);
+	fill_playlist_tracks(shell);
+	return 1;
+}
+
+int queue_can_accept(void* user, const vgui_drag_payload* payload)
+{
+	auto* shell = static_cast<Shell*>(user);
+	return shell && payload && payload->kind == VGUI_DRAG_CUSTOM &&
+		shell->drag_kind == 1;
+}
+
+void queue_hover(void* user, const vgui_drag_payload* payload, float x, float y,
+	vgui_drop_hint* hint)
+{
+	(void)payload;
+	auto* shell = static_cast<Shell*>(user);
+	if (shell)
+		drag_hover_impl(*shell, 1, shell->song_list, x, y, hint);
+}
+
+int queue_drop(void* user, const vgui_drag_payload* payload, float x, float y)
+{
+	(void)payload;
+	auto* shell = static_cast<Shell*>(user);
+	return shell ? drag_drop_impl(*shell, 1, shell->song_list, x, y) : 0;
+}
+
+int playlist_can_accept(void* user, const vgui_drag_payload* payload)
+{
+	auto* shell = static_cast<Shell*>(user);
+	return shell && payload && payload->kind == VGUI_DRAG_CUSTOM &&
+		shell->drag_kind == 2;
+}
+
+void playlist_hover(void* user, const vgui_drag_payload* payload, float x, float y,
+	vgui_drop_hint* hint)
+{
+	(void)payload;
+	auto* shell = static_cast<Shell*>(user);
+	if (shell)
+		drag_hover_impl(*shell, 2, shell->playlist_tracks, x, y, hint);
+}
+
+int playlist_drop(void* user, const vgui_drag_payload* payload, float x, float y)
+{
+	(void)payload;
+	auto* shell = static_cast<Shell*>(user);
+	return shell ? drag_drop_impl(*shell, 2, shell->playlist_tracks, x, y) : 0;
+}
+
 void refresh_player(Shell& shell)
 {
 	if (!shell.audio)
@@ -936,6 +1450,7 @@ void refresh_player(Shell& shell)
 		enqueue_paths(shell, std::move(pending));
 	}
 	update_queue_view(shell);
+	update_next_up(shell);
 
 	if (shell.pending_seek_ms >= 0.0 && SDL_GetTicks() >= shell.pending_seek_at)
 	{
@@ -947,14 +1462,37 @@ void refresh_player(Shell& shell)
 
 	const music::audio::Snapshot snap = shell.audio->snapshot();
 
+	// 恢复上次播放位置：等解码器真正进入 Playing、拿到时长后再 seek，
+	// 否则 Loading 阶段发出的 seek 会被解码器打开流程冲掉。
+	if (shell.resume_seek_ms > 0.0 &&
+		snap.state == music::audio::PlayerState::Playing &&
+		snap.duration_ms > 0.0)
+	{
+		const double target = std::min(shell.resume_seek_ms, snap.duration_ms);
+		shell.resume_seek_ms = -1.0;
+		shell.seek_hold_until = SDL_GetTicks() + 300;
+		shell.audio->seek(target);
+		show_notice(shell, "已从上次位置继续", 2200);
+	}
+
+	// 播放栏标题与封面都按当前队列项的真实路径回曲库取：解码器的标签
+	// 有时读不到（退化成文件名），曲库里的 title 才是用户看到的那一个。
+	const music::library::Track* current_track = nullptr;
+	if (const auto* cur = shell.queue.current())
+		current_track = shell.library.find_by_path(cur->path);
+
+	std::string now_title = snap.title;
+	if (current_track && !current_track->title.empty())
+		now_title = current_track->title;
 	set_text(shell.now_playing, shell.shown_title,
-		snap.title.empty() ? "未在播放" : snap.title);
+		now_title.empty() ? "未在播放" : now_title);
 
 	// 播放栏封面：按当前队列项的真实路径查曲库，仅在 key 变化时换纹理。
 	std::string cover_key;
-	if (const auto* cur = shell.queue.current())
-		if (const auto* t = shell.library.find_by_path(cur->path))
-			cover_key = t->cover;
+	if (current_track)
+		cover_key = current_track->cover;
+	// 播放栏封面不随内容区重建，纹理回收时必须把它钉住。
+	shell.pinned_cover = cover_key;
 	if (cover_key != shell.shown_cover)
 	{
 		shell.shown_cover = cover_key;
@@ -1031,12 +1569,45 @@ void refresh_player(Shell& shell)
 	if (snap.state == music::audio::PlayerState::Ended &&
 		shell.last_state != music::audio::PlayerState::Ended)
 	{
-		if (shell.repeat_on)
-			play_queue_index(shell, shell.queue.current_index());
+		const auto repeat = shell.repeat_mode;
+		bool advanced = false;
+		bool already_started = false;
+		if (repeat == music::playback::RepeatMode::One)
+		{
+			// 单曲循环：原地重播。不走 play_queue_index，避免每循环一遍
+			// 就记一次播放历史（挂机循环会把播放次数刷到离谱）。
+			const std::size_t cur = shell.queue.current_index();
+			if (cur != music::playback::PlayQueue::npos)
+			{
+				shell.resume_seek_ms = -1.0;
+				shell.resume_seek_armed = false;
+				shell.audio->play_file(shell.queue.at(cur).path);
+				advanced = true;
+				already_started = true;
+			}
+		}
+		else if (shell.shuffle_on)
+		{
+			// 随机：一轮内不重复；开启循环时播完自动开始新一轮。
+			advanced = shell.queue.next_shuffle(
+				repeat == music::playback::RepeatMode::All);
+		}
 		else if (shell.queue.next())
+		{
+			advanced = true;
+		}
+		else if (repeat == music::playback::RepeatMode::All && !shell.queue.empty())
+		{
+			// 列表循环：回到队首。
+			shell.queue.set_current(0);
+			advanced = true;
+		}
+		if (advanced && !already_started)
 			play_queue_index(shell, shell.queue.current_index());
 	}
 	shell.last_state = snap.state;
+	// 播放现场每 5 秒节流写盘；结构性变更由 persist_now() 立即落盘。
+	save_session(shell, snap, false);
 }
 
 void pick_audio_file(Shell& shell)
@@ -1047,7 +1618,7 @@ void pick_audio_file(Shell& shell)
 	options.cancel_label = "取消";
 	options.allow_many = true;
 	options.filters = {
-		{ "音频文件", "*.wav;*.mp3;*.flac" },
+		{ "音频文件", "*.wav;*.mp3;*.flac;*.ogg;*.oga;*.opus" },
 		{ "所有文件", "*" },
 	};
 
@@ -1077,6 +1648,15 @@ void on_open_click(vgui_widget* widget, const vgui_event* event, void* user)
 	pick_audio_file(*static_cast<Shell*>(user));
 }
 
+void on_clear_search_click(vgui_widget* widget, const vgui_event* event,
+	void* user)
+{
+	(void)widget;
+	if (event->type != VGUI_EVENT_CLICK)
+		return;
+	clear_search_or_selection(*static_cast<Shell*>(user));
+}
+
 // ---- 播放控制（中央按钮与键盘快捷键共用同一套逻辑）----
 void toggle_playback(Shell& shell)
 {
@@ -1092,6 +1672,8 @@ void toggle_playback(Shell& shell)
 			std::size_t index = shell.queue.current_index();
 			if (index == music::playback::PlayQueue::npos)
 				index = 0;
+			// 恢复后第一次按播放：继续上次进度；其余情况从头播放。
+			shell.resume_seek_armed = true;
 			play_queue_index(shell, index);
 			return;
 		}
@@ -1179,8 +1761,16 @@ void on_prev_click(vgui_widget* widget, const vgui_event* event, void* user)
 	if (shell->queue.empty())
 		return;
 
-	if (!shell->queue.previous())
+	if (shell->shuffle_on)
+	{
+		// 随机模式的「上一首」按本轮播放历史回退，而不是队列前一行。
+		if (!shell->queue.previous_shuffle())
+			return;
+	}
+	else if (!shell->queue.previous())
+	{
 		shell->queue.set_current(0);
+	}
 	play_queue_index(*shell, shell->queue.current_index());
 }
 
@@ -1190,7 +1780,19 @@ void on_next_click(vgui_widget* widget, const vgui_event* event, void* user)
 	auto* shell = static_cast<Shell*>(user);
 	if (!shell || !shell->audio || event->type != VGUI_EVENT_CLICK)
 		return;
-	if (!shell->queue.next())
+	bool advanced = false;
+	if (shell->shuffle_on)
+		advanced = shell->queue.next_shuffle(
+			shell->repeat_mode != music::playback::RepeatMode::Off);
+	else if (shell->queue.next())
+		advanced = true;
+	else if (shell->repeat_mode != music::playback::RepeatMode::Off &&
+		!shell->queue.empty())
+	{
+		shell->queue.set_current(0);
+		advanced = true;
+	}
+	if (!advanced)
 		return;
 	play_queue_index(*shell, shell->queue.current_index());
 }
@@ -1302,7 +1904,11 @@ void on_card_click(vgui_widget* widget, const vgui_event* event, void* user)
 	if (event->type != VGUI_EVENT_CLICK)
 		return;
 	CardTarget* t = static_cast<CardTarget*>(user);
-	show_notice(*t->shell, "专辑「" + t->title + "」（曲库 M3 接入后可查看）", 2500);
+	Shell* shell = t->shell;
+	// 进入该专辑的曲目详情（专辑页原地切换，见 build_albums）。
+	shell->album_detail_title = t->title;
+	shell->album_detail_artist = t->artist;
+	shell->pending_content_rebuild = true;
 }
 
 // 导航行三种态：选中（蓝底白字）、悬停（浅一档底色 + 提亮文字）、常态。
@@ -1372,8 +1978,8 @@ void apply_nav_hover(Shell& shell, vgui_widget* widget, bool hovered)
 void on_side_row_event(vgui_widget* widget, const vgui_event* event, void* user)
 {
 	Shell* shell = static_cast<Shell*>(user);
-	std::fprintf(stderr, "[nav] type=%d widget=%p\n", (int)event->type, (void*)widget);
-	std::fflush(stderr);
+	if (!shell || !event)
+		return;
 
 	if (event->type == VGUI_EVENT_ENTER || event->type == VGUI_EVENT_LEAVE)
 	{
@@ -1397,15 +2003,29 @@ void on_side_row_event(vgui_widget* widget, const vgui_event* event, void* user)
 		if (r.row != widget)
 			continue;
 		if (r.action == 2)
-			show_notice(*shell, "新建歌单将在 M4 接入", 2500);
+		{
+			prompt_new_playlist(*shell);
+		}
 		else
+		{
+			if (r.playlist_id != 0)
+				shell->selected_playlist_id = r.playlist_id;
 			switch_page(*shell, Page::Playlists);
+		}
 		return;
 	}
 }
 
 void switch_page(Shell& shell, Page page)
 {
+	// 离开专辑页时退出详情、重置分批铺卡：下次进来从网格第一批开始，
+	// 免得回到专辑页还停在某张专辑的曲目列表、或一次铺满上千张。
+	if (page != Page::Albums)
+	{
+		shell.album_detail_title.clear();
+		shell.album_detail_artist.clear();
+		shell.album_limit = kAlbumBatch;
+	}
 	shell.current_page = page;
 	set_active_nav(shell);
 	rebuild_content(shell);
@@ -1419,6 +2039,22 @@ void style_toggle(vgui_widget* box, vgui_widget* icon, bool on)
 		vgui_image_set_tint(icon, on ? kWhite : kMuted);
 }
 
+// 循环按钮三态：关 / 列表循环 / 单曲循环。后两态都用强调色底，
+// 单曲循环额外在按钮右侧亮起一个「1」小角标（字形里塞数字太小看不清）。
+void style_repeat(Shell& shell)
+{
+	const auto mode = shell.repeat_mode;
+	const bool on = mode != music::playback::RepeatMode::Off;
+	if (shell.repeat_button)
+		vgui_widget_set_background(shell.repeat_button,
+			on ? kAccent : kTransparent);
+	if (shell.repeat_icon)
+		vgui_image_set_tint(shell.repeat_icon, on ? kWhite : kMuted);
+	if (shell.repeat_badge)
+		vgui_widget_set_visible(shell.repeat_badge,
+			mode == music::playback::RepeatMode::One ? 1 : 0);
+}
+
 void on_toggle_click(vgui_widget* widget, const vgui_event* event, void* user)
 {
 	if (event->type != VGUI_EVENT_CLICK)
@@ -1427,14 +2063,49 @@ void on_toggle_click(vgui_widget* widget, const vgui_event* event, void* user)
 	if (widget == shell->shuffle_button)
 	{
 		shell->shuffle_on = !shell->shuffle_on;
+		// 开关随机时重开一轮，避免沿用顺序播放留下的历史。
+		shell->queue.reset_shuffle();
 		style_toggle(widget, shell->shuffle_icon, shell->shuffle_on);
-		show_notice(*shell, shell->shuffle_on ? "随机播放：开" : "随机播放：关", 1500);
+		show_notice(*shell, shell->shuffle_on ? "随机播放：开（一轮不重复）"
+			: "随机播放：关", 1800);
 	}
 	else if (widget == shell->repeat_button)
 	{
-		shell->repeat_on = !shell->repeat_on;
-		style_toggle(widget, shell->repeat_icon, shell->repeat_on);
-		show_notice(*shell, shell->repeat_on ? "列表循环：开" : "列表循环：关", 1500);
+		using music::playback::RepeatMode;
+		switch (shell->repeat_mode)
+		{
+		case RepeatMode::Off: shell->repeat_mode = RepeatMode::All; break;
+		case RepeatMode::All: shell->repeat_mode = RepeatMode::One; break;
+		default: shell->repeat_mode = RepeatMode::Off; break;
+		}
+		style_repeat(*shell);
+		const char* text = "列表循环：关";
+		if (shell->repeat_mode == RepeatMode::All)
+			text = "列表循环：开";
+		else if (shell->repeat_mode == RepeatMode::One)
+			text = "单曲循环";
+		show_notice(*shell, text, 1500);
+	}
+	if (widget == shell->shuffle_button || widget == shell->repeat_button)
+		persist_now(*shell);
+}
+
+// 把待处理的搜索词真正应用（重建歌曲页列表）。
+void apply_search(Shell& shell)
+{
+	shell.search_pending_at = 0;
+	if (shell.search_pending == shell.search_query)
+		return;
+	shell.search_query = shell.search_pending;
+	shell.search_raw = shell.search_pending_raw;
+	if (shell.current_page == Page::Songs || shell.current_page == Page::Albums)
+	{
+		// 专辑页也吃搜索词过滤；换了搜索条件后原来打开的专辑详情不再对应，
+		// 一并退回网格第一批。
+		shell.album_detail_title.clear();
+		shell.album_detail_artist.clear();
+		shell.album_limit = kAlbumBatch;
+		shell.pending_content_rebuild = true;
 	}
 }
 
@@ -1442,9 +2113,12 @@ void on_search_text(vgui_widget* widget, const char* text, void* user)
 {
 	(void)widget;
 	auto* shell = static_cast<Shell*>(user);
-	shell->search_query = to_lower(std::string(text ? text : ""));
-	if (shell->current_page == Page::Songs)
-		rebuild_content(*shell);
+	const std::string raw(text ? text : "");
+	shell->search_pending = to_lower(raw);
+	shell->search_pending_raw = raw;
+	shell->search_pending_at = SDL_GetTicks();
+	if (shell->search_pending.empty())
+		apply_search(*shell);   // 清空立即生效，不必等防抖
 }
 
 void on_demo_activate(vgui_widget* widget, vgui_item_id item, void* user)
@@ -1463,6 +2137,12 @@ void on_simple_activate(vgui_widget* widget, vgui_item_id item, void* user)
 }
 
 // ---- 曲目右键菜单 ----
+// 撤销的记录函数定义在 open_track_menu 之前，这里先声明（移除动作发生在
+// 菜单回调里，要赶在 remove 之前把位置记下来）。
+void remember_queue_removal(Shell& shell, std::size_t index);
+void remember_playlist_removal(Shell& shell, std::size_t index,
+	const std::string& title);
+
 // 菜单是 context 级控件（不挂在 root 下），因此每次打开都重建一份，
 // 既避免配色过期，也不用担心重建 UI 时留下悬空菜单。
 enum TrackMenuCmd
@@ -1473,17 +2153,102 @@ enum TrackMenuCmd
 	kMenuRemoveQueue,
 	kMenuCopyPath,
 	kMenuInfo,
+	kMenuRelocate,
+	kMenuFavorite,
+	kMenuRemovePlaylist,
+	// 「添加到歌单」的菜单项用 100 + 歌单 id 编码，避免维护动态枚举。
+	kMenuAddPlaylistBase = 100,
 };
+
+// 「重新定位」：缺失曲目指到文件的新位置。比「删掉记录重新扫描」友好——
+// 入库时间、播放次数、歌单归属、历史记录都跟着新路径走。
+//
+// 选了新文件后要同时改三处：曲库记录（重析元数据）、歌单/历史/会话队列
+// （旧路径），只改曲库会让歌单下次打开又是缺的。
+void relocate_track(Shell& shell, const std::string& old_path,
+	const std::string& title)
+{
+	if (!shell.ui || old_path.empty())
+		return;
+
+	vgui::file_dialog_options options;
+	options.title = "重新定位：" + title;
+	options.accept_label = "重新定位";
+	options.cancel_label = "取消";
+	// 从旧路径所在目录开始找：文件多是被整体搬家或在同一棵树下改名。
+	std::error_code ec;
+	const std::filesystem::path old_file =
+		music::library::path_from_utf8(old_path);
+	if (std::filesystem::is_directory(old_file.parent_path(), ec))
+		options.default_location =
+			music::library::path_to_utf8(old_file.parent_path());
+	options.filters = {
+		{ "音频文件", "*.mp3;*.flac;*.wav;*.ogg;*.oga;*.opus" },
+		{ "所有文件", "*" },
+	};
+
+	Shell* target = &shell;
+	const bool shown = vgui::open_file(options,
+		[target, old_path, title](const vgui::file_dialog_result& result)
+		{
+			if (result.failed())
+			{
+				show_notice(*target, "重新定位失败：" + result.error, 4000);
+				return;
+			}
+			if (!result.ok())
+				return;
+			const std::string new_path = result.path();
+			if (new_path == old_path)
+				return;
+			std::string error;
+			if (!target->library.relocate(old_path, new_path, &error))
+			{
+				show_notice(*target, "重新定位失败：" +
+					(error.empty() ? std::string("未知原因") : error), 4000);
+				return;
+			}
+			// 曲库只认路径；歌单 / 历史 / 队列里的旧路径得同时换掉。
+			target->store.replace_path(old_path, new_path);
+			target->queue.replace_path(old_path, new_path);
+			persist_now(*target);
+			show_notice(*target, "已重新定位：" + title, 3500);
+			target->pending_ui_rebuild = true;
+		});
+	if (!shown)
+		show_notice(shell, "系统文件对话框不可用", 4000);
+}
 
 void on_track_menu_activate(vgui_widget* menu, vgui_item_id item, void* user)
 {
 	auto* shell = static_cast<Shell*>(user);
 	if (!shell)
 		return;
-	const auto cmd = static_cast<TrackMenuCmd>(
-		reinterpret_cast<std::intptr_t>(vgui_menu_get_item_user(menu, item)));
+	const auto raw = reinterpret_cast<std::intptr_t>(
+		vgui_menu_get_item_user(menu, item));
 	const MenuTarget t = shell->menu_target;
 
+	if (raw >= kMenuAddPlaylistBase && !t.path.empty())
+	{
+		const auto id = static_cast<std::uint64_t>(raw - kMenuAddPlaylistBase);
+		const int added = shell->store.add_tracks(id,
+			std::vector<std::string>{ t.path });
+		const auto* pl = shell->store.find_playlist(id);
+		const std::string name = pl ? pl->name : "歌单";
+		if (added > 0)
+		{
+			persist_now(*shell);
+			show_notice(*shell, "已加入「" + name + "」：" + t.title, 2200);
+		}
+		else
+		{
+			show_notice(*shell, "「" + name + "」里已经有这首了", 2200);
+		}
+		shell->pending_content_rebuild = true;
+		return;
+	}
+
+	const auto cmd = static_cast<TrackMenuCmd>(raw);
 	switch (cmd)
 	{
 	case kMenuPlay:
@@ -1521,6 +2286,7 @@ void on_track_menu_activate(vgui_widget* menu, vgui_item_id item, void* user)
 		if (t.queue_index != music::playback::PlayQueue::npos)
 		{
 			const bool was_current = t.queue_index == shell->queue.current_index();
+			remember_queue_removal(*shell, t.queue_index);
 			shell->queue.remove(t.queue_index);
 			if (shell->queue.empty())
 			{
@@ -1533,7 +2299,7 @@ void on_track_menu_activate(vgui_widget* menu, vgui_item_id item, void* user)
 				play_queue_index(*shell,
 					std::min(t.queue_index, shell->queue.size() - 1));
 			}
-			show_notice(*shell, "已从队列移除：" + t.title, 2000);
+			show_notice(*shell, "已从队列移除：" + t.title, 2200);
 		}
 		break;
 
@@ -1554,6 +2320,135 @@ void on_track_menu_activate(vgui_widget* menu, vgui_item_id item, void* user)
 		show_notice(*shell, info, 5000);
 		break;
 	}
+
+	case kMenuRelocate:
+		if (!t.path.empty())
+			relocate_track(*shell, t.path, t.title);
+		break;
+
+	case kMenuFavorite:
+		if (!t.path.empty())
+		{
+			const bool added = shell->store.toggle_favorite(t.path);
+			persist_now(*shell);
+			show_notice(*shell, added ? "已加入「我喜欢的音乐」" : "已取消收藏",
+				2000);
+			shell->pending_content_rebuild = true;
+		}
+		break;
+
+	case kMenuRemovePlaylist:
+		if (shell->selected_playlist_id != 0)
+		{
+			remember_playlist_removal(*shell, t.playlist_index, t.title);
+			if (shell->store.remove_track(shell->selected_playlist_id,
+				t.playlist_index))
+			{
+				persist_now(*shell);
+				show_notice(*shell, "已从歌单移除：" + t.title, 2200);
+				shell->pending_content_rebuild = true;
+			}
+			else
+			{
+				shell->undo = {};
+			}
+		}
+		break;
+
+	default:
+		break;
+	}
+}
+
+// ---- 撤销移除（Ctrl+Z）----
+// 移除前记下位置与路径，撤销时原位放回。只保留最近一次：连续误删的概率
+// 很低，维护完整撤销栈的复杂度不划算。
+using UndoKind = Shell::UndoAction::Kind;
+
+void remember_queue_removal(Shell& shell, std::size_t index)
+{
+	if (index >= shell.queue.size())
+		return;
+	const auto& t = shell.queue.at(index);
+	shell.undo = {};
+	shell.undo.kind = UndoKind::QueueTrack;
+	shell.undo.index = index;
+	shell.undo.path = t.path;
+	shell.undo.title = t.title;
+}
+
+void remember_playlist_removal(Shell& shell, std::size_t index,
+	const std::string& title)
+{
+	const auto* pl = shell.store.find_playlist(shell.selected_playlist_id);
+	if (!pl || index >= pl->paths.size())
+		return;
+	shell.undo = {};
+	shell.undo.kind = UndoKind::PlaylistTrack;
+	shell.undo.playlist_id = pl->id;
+	shell.undo.index = index;
+	shell.undo.path = pl->paths[index];
+	shell.undo.title = title;
+}
+
+void remember_playlist_deleted(Shell& shell, const music::playback::Playlist& pl)
+{
+	shell.undo = {};
+	shell.undo.kind = UndoKind::Playlist;
+	shell.undo.playlist = pl;
+}
+
+void undo_last(Shell& shell)
+{
+	if (shell.undo.kind == UndoKind::None)
+	{
+		show_notice(shell, "没有可撤销的操作", 1800);
+		return;
+	}
+	const Shell::UndoAction action = shell.undo;
+	shell.undo = {};
+
+	switch (action.kind)
+	{
+	case UndoKind::QueueTrack:
+	{
+		const std::size_t at = std::min(action.index, shell.queue.size());
+		shell.queue.insert(at, action.path);
+		show_notice(shell, "已撤销移除：" + action.title, 2200);
+		break;
+	}
+	case UndoKind::PlaylistTrack:
+	{
+		const auto* pl = shell.store.find_playlist(action.playlist_id);
+		const std::string name = pl ? pl->name : "歌单";
+		if (!shell.store.insert_track(action.playlist_id, action.index,
+			action.path))
+		{
+			show_notice(shell, "「" + name + "」已不存在或已包含这首", 2500);
+			return;
+		}
+		persist_now(shell);
+		show_notice(shell, "已撤销移除：" + action.title, 2200);
+		shell.pending_content_rebuild = true;
+		break;
+	}
+	case UndoKind::Playlist:
+	{
+		const music::playback::Playlist snap = action.playlist;
+		if (!shell.store.restore_playlist(snap))
+		{
+			show_notice(shell, "恢复歌单失败（可能已存在同名歌单）", 2500);
+			return;
+		}
+		persist_now(shell);
+		shell.selected_playlist_id = snap.id;
+		show_notice(shell, "已恢复歌单「" + snap.name + "」", 2500);
+		shell.current_page = Page::Playlists;
+		shell.pending_ui_rebuild = true;
+		break;
+	}
+	default:
+		break;
 	}
 }
 
@@ -1576,11 +2471,11 @@ void open_track_menu(Shell& shell, vgui_widget* anchor, float local_x, float loc
 	shell.track_menu = menu;
 
 	const bool has_file = !shell.menu_target.path.empty();
-	auto add = [&](const char* text, TrackMenuCmd cmd, bool enabled)
+	auto add = [&](const char* text, std::intptr_t cmd, bool enabled)
 	{
 		const vgui_item_id id = vgui_menu_add_item(menu, text);
 		vgui_menu_set_item_user(menu, id,
-			reinterpret_cast<void*>(static_cast<std::intptr_t>(cmd)));
+			reinterpret_cast<void*>(cmd));
 		if (!enabled)
 			vgui_menu_set_item_enabled(menu, id, 0);
 		return id;
@@ -1590,9 +2485,30 @@ void open_track_menu(Shell& shell, vgui_widget* anchor, float local_x, float loc
 	add("下一首播放", kMenuPlayNext, has_file);
 	add("添加到队列", kMenuAddQueue, has_file);
 	vgui_menu_add_separator(menu);
+	const bool favorite = has_file && shell.store.is_favorite(shell.menu_target.path);
+	add(favorite ? "取消收藏" : "加入「我喜欢的音乐」", kMenuFavorite, has_file);
+	// 平铺展示歌单（不用子菜单，避免 context 级菜单的生命周期问题）。
+	int shown = 0;
+	for (const auto& pl : shell.store.playlists())
+	{
+		if (shown++ >= 8)
+			break;
+		const std::string label = "加入歌单 · " + pl.name;
+		add(label.c_str(), kMenuAddPlaylistBase +
+			static_cast<std::intptr_t>(pl.id), has_file);
+	}
+	vgui_menu_add_separator(menu);
 	if (shell.menu_target.queue_index != music::playback::PlayQueue::npos)
 		add("从队列移除", kMenuRemoveQueue, true);
+	if (shell.menu_target.playlist_index != static_cast<std::size_t>(-1))
+		add("从歌单移除", kMenuRemovePlaylist, true);
 	add("复制文件路径", kMenuCopyPath, has_file);
+	// 只有「曲库里有记录但文件不见了」的曲目才需要重新定位；外部文件
+	// （不在曲库里）改路径没有意义。
+	const music::library::Track* lib_track = has_file
+		? shell.library.find_by_path(shell.menu_target.path) : nullptr;
+	if (lib_track && lib_track->missing)
+		add("重新定位…", kMenuRelocate, true);
 	vgui_menu_add_separator(menu);
 	add("歌曲信息", kMenuInfo, true);
 
@@ -1660,16 +2576,23 @@ void locate_current(Shell& shell)
 // Esc：优先清空搜索，否则取消列表选择。
 void clear_search_or_selection(Shell& shell)
 {
-	if (!shell.search_query.empty())
+	if (!shell.search_query.empty() || !shell.search_pending.empty())
 	{
 		shell.search_query.clear();
+		shell.search_pending.clear();
+		shell.search_pending_at = 0;
 		if (shell.search_edit)
 		{
 			vgui_widget_set_text(shell.search_edit, "");
 			vgui_set_focus(shell.ui, nullptr);
 		}
 		if (shell.current_page == Page::Songs)
-			rebuild_content(shell);
+		{
+			// 推迟到下一帧重建：本函数也可能从按钮回调里调用，此刻销毁
+			// 内容区控件会打断正在派发的点击事件。
+			shell.search_raw.clear();
+			shell.pending_content_rebuild = true;
+		}
 		return;
 	}
 	if (shell.song_list)
@@ -1695,7 +2618,9 @@ vgui_widget* make_album_card(vgui_widget* parent, Shell& shell, const DemoAlbum&
 	add_label(card, (std::string(album.artist) + " · " + album.year).c_str(),
 		12.0f, kMuted);
 
-	CardTarget* ct = new CardTarget{ &shell, album.title };
+	CardTarget* ct = new CardTarget{ &shell, album.title, album.artist };
+	// demo 卡同样要入回收容器：首页每次重建都 new 一份，不收会缓慢泄漏。
+	shell.album_card_targets.emplace_back(ct);
 	vgui_widget_on_event(card, on_card_click, ct);
 	return card;
 }
@@ -1768,14 +2693,21 @@ vgui_widget* make_album_card(vgui_widget* parent, Shell& shell,
 
 	vgui_widget* t = add_label(card, album.title.c_str(), 14.0f, kText);
 	vgui_widget_set_max_size(t, size, 0.0f);
-	add_label(card, album.artist.c_str(), 12.0f, kMuted);
+	vgui_widget* sub = add_label(card, album.artist.c_str(), 12.0f, kMuted);
 
-	CardTarget* ct = new CardTarget{ &shell, album.title };
+	// 子控件必须关掉输入，否则 hit-test 停在图片/文字上，卡片的 PANEL
+	// 收不到 CLICK（与侧边栏导航行同一个坑）。
+	vgui_widget_set_input_enabled(art, 0);
+	vgui_widget_set_input_enabled(t, 0);
+	vgui_widget_set_input_enabled(sub, 0);
+
+	CardTarget* ct = new CardTarget{ &shell, album.title, album.artist };
+	shell.album_card_targets.emplace_back(ct);
 	vgui_widget_on_event(card, on_card_click, ct);
 	return card;
 }
 
-void add_table_row(vgui_widget* parent, const char* cols[4], bool header)
+vgui_widget* add_table_row(vgui_widget* parent, const char* cols[4], bool header)
 {
 	vgui_widget* row = vgui_widget_add(parent, VGUI_PANEL, nullptr);
 	vgui_widget_set_layout(row, VGUI_LAYOUT_ROW);
@@ -1800,6 +2732,7 @@ void add_table_row(vgui_widget* parent, const char* cols[4], bool header)
 	col(cols[1], 2.0f, 0.0f, kMuted, 0.0f);
 	col(cols[2], 2.0f, 0.0f, kMuted, 0.0f);
 	col(cols[3], 0.0f, 72.0f, kMuted, 1.0f);
+	return row;
 }
 
 // 表格行之间的 1px 分隔线（横向拉伸）。
@@ -1847,6 +2780,20 @@ void add_switch_row(vgui_widget* card, const char* label, bool on,
 }
 
 // ---- 页面构建 ----
+void on_recent_row(vgui_widget* widget, const vgui_event* event, void* user)
+{
+	(void)widget;
+	if (!event || event->type != VGUI_EVENT_CLICK)
+		return;
+	auto* target = static_cast<HomeRecentTarget*>(user);
+	if (!target || !target->shell || target->path.empty())
+		return;
+	Shell& shell = *target->shell;
+	shell.queue.clear();
+	shell.queue.add(target->path);
+	play_queue_index(shell, 0);
+}
+
 void build_home(Shell& shell)
 {
 	vgui_widget* c = shell.content;
@@ -1861,7 +2808,7 @@ void build_home(Shell& shell)
 	}
 	add_label(c, "继续上次的聆听，或从曲库中挑一张专辑", 14.0f, kMuted);
 
-	// 最近播放（M3 暂以专辑网格占位，播放历史在 M4 接入）。
+	// 最近播放（M4）：有播放历史时显示真实曲目；没有时回退到专辑网格。
 	vgui_widget* rp_head = vgui_widget_add(c, VGUI_PANEL, nullptr);
 	vgui_widget_set_layout(rp_head, VGUI_LAYOUT_ROW);
 	vgui_widget_set_align_items(rp_head, VGUI_ALIGN_CENTER);
@@ -1871,17 +2818,56 @@ void build_home(Shell& shell)
 	vgui_widget* spacer = vgui_widget_add(rp_head, VGUI_PANEL, nullptr);
 	vgui_widget_set_grow(spacer, 1.0f);
 	make_flat(spacer);
-	LinkTarget* albums_target = new LinkTarget{ &shell, Page::Albums };
-	add_link_button(rp_head, "查看全部", on_link_click, albums_target);
 
-	const auto albums = shell.library.albums();
-	vgui_widget* cards = vgui_widget_add(c, VGUI_PANEL, nullptr);
-	vgui_widget_set_layout(cards, VGUI_LAYOUT_ROW);
-	vgui_widget_set_align_items(cards, VGUI_ALIGN_START);
-	vgui_widget_set_gap(cards, 16.0f);
-	const int album_limit = (albums.size() > 4) ? 4 : static_cast<int>(albums.size());
-	for (int i = 0; i < album_limit; ++i)
-		make_album_card(cards, shell, albums[i], 140.0f);
+	const auto recent_plays = shell.store.history(5);
+	if (recent_plays.empty())
+	{
+		add_link_button(rp_head, "浏览专辑", on_link_click,
+			new LinkTarget{ &shell, Page::Albums });
+		const auto albums = shell.library.albums();
+		vgui_widget* cards = vgui_widget_add(c, VGUI_PANEL, nullptr);
+		vgui_widget_set_layout(cards, VGUI_LAYOUT_ROW);
+		vgui_widget_set_align_items(cards, VGUI_ALIGN_START);
+		vgui_widget_set_gap(cards, 16.0f);
+		const int album_limit = (albums.size() > 4)
+			? 4 : static_cast<int>(albums.size());
+		for (int i = 0; i < album_limit; ++i)
+			make_album_card(cards, shell, albums[i], 140.0f);
+	}
+	else
+	{
+		add_link_button(rp_head, "浏览曲库", on_link_click,
+			new LinkTarget{ &shell, Page::Songs });
+		vgui_widget* table = vgui_widget_add(c, VGUI_PANEL, nullptr);
+		vgui_widget_set_layout(table, VGUI_LAYOUT_COLUMN);
+		vgui_widget_set_align_items(table, VGUI_ALIGN_STRETCH);
+		vgui_widget_set_background(table, kCard);
+		vgui_widget_set_rounding(table, kRadiusCard);
+		vgui_widget_set_padding(table, 4.0f, 8.0f, 4.0f, 8.0f);
+		const char* header[4] = { "标题", "艺术家", "播放次数", "时长" };
+		add_table_row(table, header, true);
+		add_hairline(table);
+		for (std::size_t i = 0; i < recent_plays.size(); ++i)
+		{
+			const auto& h = recent_plays[i];
+			const auto* t = shell.library.find_by_path(h.path);
+			const std::string title = t && !t->title.empty()
+				? t->title
+				: (h.title.empty() ? music::playback::title_from_path(h.path)
+					: h.title);
+			const std::string artist = t ? t->artist : "";
+			const std::string count = std::to_string(h.play_count) + " 次";
+			const std::string dur = format_time(t ? t->duration_ms : 0.0);
+			const char* row[4] = { title.c_str(), artist.c_str(),
+				count.c_str(), dur.c_str() };
+			vgui_widget* line = add_table_row(table, row, false);
+			vgui_widget_on_event(line, on_recent_row,
+				new HomeRecentTarget{ &shell, h.path });
+			if (i + 1 < recent_plays.size())
+				add_hairline(table);
+		}
+		add_label(c, "点击最近播放的一行即可立即播放", 12.0f, kMuted);
+	}
 
 	// 最近添加
 	vgui_widget* ra_head = vgui_widget_add(c, VGUI_PANEL, nullptr);
@@ -1919,28 +2905,73 @@ void build_home(Shell& shell)
 }
 
 // 从当前歌曲页可见列表（已过滤）重建播放队列，并从 clicked_id 对应的曲目开始播放。
+// song_view 只装曲目（分组标题行不入表），所以索引与列表顺序一一对应。
 void replace_queue_with_library(Shell& shell, std::uint64_t clicked_id)
 {
-	std::vector<std::string> paths;
-	paths.reserve(shell.song_view.size());
-	for (std::uint64_t id : shell.song_view)
+	std::size_t clicked = shell.song_view.size();
+	for (std::size_t i = 0; i < shell.song_view.size(); ++i)
+		if (shell.song_view[i] == clicked_id)
+		{
+			clicked = i;
+			break;
+		}
+	if (clicked >= shell.song_view.size())
+		return;
+
+	std::size_t begin = 0;
+	std::size_t end = shell.song_view.size();
+	if (end > kMaxAutoQueue)
 	{
-		if (const auto* t = shell.library.find_by_id(id))
+		// 大列表只入队「同一张专辑的连续段」：歌曲页默认按专辑排序，所以
+		// 上下相邻的同专辑曲目就是整张唱片。这样双击第一首仍是「听整张」
+		// 的直觉，又不会把几万首塞进队列。
+		const music::library::Track* head = shell.library.find_by_id(clicked_id);
+		const std::string album = head ? head->album : std::string();
+		begin = clicked;
+		end = clicked + 1;
+		if (!album.empty())
+		{
+			while (begin > 0)
+			{
+				const music::library::Track* prev =
+					shell.library.find_by_id(shell.song_view[begin - 1]);
+				if (!prev || prev->album != album)
+					break;
+				--begin;
+			}
+			while (end < shell.song_view.size())
+			{
+				const music::library::Track* next =
+					shell.library.find_by_id(shell.song_view[end]);
+				if (!next || next->album != album)
+					break;
+				++end;
+			}
+		}
+		// 极端情况：整张专辑（或同名专辑合并过多）仍超上限，只放这一首。
+		if (end - begin > kMaxAutoQueue)
+		{
+			begin = clicked;
+			end = clicked + 1;
+		}
+		show_notice(shell,
+			"列表共 " + std::to_string(shell.song_view.size()) + " 首，已只加入本专辑 " +
+				std::to_string(end - begin) + " 首", 4000);
+	}
+
+	std::vector<std::string> paths;
+	paths.reserve(end - begin);
+	for (std::size_t i = begin; i < end; ++i)
+	{
+		if (const auto* t = shell.library.find_by_id(shell.song_view[i]))
 			paths.push_back(t->path);
 	}
 	shell.queue.clear();
 	for (auto& p : paths)
 		shell.queue.add(std::move(p));
-	// 在可见列表中定位被点击的曲目，作为播放起点。
-	std::size_t pos = 0;
-	for (std::uint64_t id : shell.song_view)
-	{
-		if (id == clicked_id)
-			break;
-		++pos;
-	}
+	// 在入队范围内定位被点击的曲目，作为播放起点。
 	if (!shell.queue.empty())
-		play_queue_index(shell, std::min(pos, shell.queue.size() - 1));
+		play_queue_index(shell, std::min(clicked - begin, shell.queue.size() - 1));
 }
 
 // 歌曲页双击：替换队列并播放。列表项 user 存的是 track id。
@@ -1949,6 +2980,10 @@ void on_library_song_activate(vgui_widget* widget, vgui_item_id item, void* user
 	auto* shell = static_cast<Shell*>(user);
 	const auto raw = reinterpret_cast<std::uintptr_t>(
 		vgui_list_get_item_user(widget, item));
+	if (SDL_getenv("MUSIC_LIB_PROFILE"))
+		std::fprintf(stderr, "[activate] item=%llu id=%llu\n",
+			static_cast<unsigned long long>(item),
+			static_cast<unsigned long long>(raw));
 	if (raw == 0)
 		return;
 	replace_queue_with_library(*shell, static_cast<std::uint64_t>(raw));
@@ -1974,6 +3009,143 @@ void on_library_song_context(vgui_widget* widget, const vgui_event* event, void*
 	open_track_menu(*shell, widget, event->x, event->y, std::move(m));
 }
 
+// 歌曲页一行曲目。分组标题行也走 vgui_list_add_item，但 user 留空 ——
+// 双击/右键回调都以 user==0 判非法行，标题行因此自动不可操作。
+vgui_item_id add_song_row(vgui_widget* list, const music::library::Track& t)
+{
+	const vgui_item_id item = vgui_list_add_item(
+		list, t.title.c_str(), reinterpret_cast<void*>(t.id));
+	const std::string detail =
+		t.artist + " · " + t.album + " · " + format_time(t.duration_ms) +
+		(t.missing ? " · 文件缺失" : "");
+	vgui_list_set_item_detail(list, item, detail.c_str());
+	mark_missing_row(list, item, &t);
+	return item;
+}
+
+// 分组标题行：muted 灰字 + 无副标题，只做视觉分段，不可选中播放。
+void add_song_group(vgui_widget* list, const std::string& title, std::size_t count)
+{
+	const std::string text = title + "（" + std::to_string(count) + " 首）";
+	const vgui_item_id item = vgui_list_add_item(list, text.c_str(), nullptr);
+	vgui_list_set_item_detail(list, item, "");
+	vgui_list_set_item_text_color(list, item, kMuted);
+}
+
+// 搜索结果的排版计划：标题与搜索词完全一致的单独置顶，其余按
+// 「专辑 · 艺术家」归组，组内按碟号/音轨号排序。
+// 命中太少（<3 首）或只归出 1 组时 grouped=false —— 只有一组标题行只是
+// 噪音，平铺反而更紧凑。
+struct SongGrouping
+{
+	std::vector<const music::library::Track*> exact;
+	std::vector<std::vector<const music::library::Track*>> groups;
+	bool grouped = false;
+};
+
+SongGrouping plan_song_groups(
+	const std::vector<const music::library::Track*>& hits, const std::string& q)
+{
+	SongGrouping plan;
+	if (hits.size() < 3 || q.empty())
+		return plan;
+
+	std::vector<const music::library::Track*> rest;
+	for (const music::library::Track* t : hits)
+	{
+		if (to_lower(t->title) == q)
+			plan.exact.push_back(t);
+		else
+			rest.push_back(t);
+	}
+
+	// 组键含艺术家，避免同名专辑（如各家的「精选集」）被并成一组。
+	// 组序沿用首次命中的先后 —— rank 已把标题命中排前，最相关的组自然靠前。
+	std::unordered_map<std::string, std::size_t> by_key;
+	for (const music::library::Track* t : rest)
+	{
+		const std::string key =
+			to_lower(t->album) + '\x1f' + to_lower(t->artist);
+		std::size_t g = 0;
+		auto it = by_key.find(key);
+		if (it == by_key.end())
+		{
+			g = plan.groups.size();
+			by_key.emplace(key, g);
+			plan.groups.emplace_back();
+		}
+		else
+			g = it->second;
+		plan.groups[g].push_back(t);
+	}
+	for (auto& group : plan.groups)
+	{
+		std::stable_sort(group.begin(), group.end(),
+			[](const music::library::Track* a, const music::library::Track* b)
+			{
+				if (a->disc_no != b->disc_no)
+					return a->disc_no < b->disc_no;
+				if (a->track_no != b->track_no)
+					return a->track_no < b->track_no;
+				return a->title < b->title;
+			});
+	}
+
+	plan.grouped = !plan.exact.empty() || plan.groups.size() >= 2;
+	return plan;
+}
+
+// 按计划铺行。shell.song_view 只装曲目 id，标题行不入表 —— 播放队列与
+// 列表顺序因此天然对齐（replace_queue_with_library 依赖这一点）。
+void fill_search_hits(vgui_widget* list, Shell& shell,
+	const std::vector<const music::library::Track*>& hits,
+	const SongGrouping& plan)
+{
+	auto emit = [&](const music::library::Track* t)
+	{
+		shell.song_view.push_back(t->id);
+		add_song_row(list, *t);
+	};
+
+	if (!plan.grouped)
+	{
+		for (const music::library::Track* t : hits)
+			emit(t);
+		return;
+	}
+
+	// 置顶组：标题完全命中，用户多半就是在找这一首。
+	if (!plan.exact.empty())
+	{
+		add_song_group(list, "精确匹配", plan.exact.size());
+		for (const music::library::Track* t : plan.exact)
+			emit(t);
+	}
+
+	for (const auto& group : plan.groups)
+	{
+		const music::library::Track* head = group.front();
+		std::string title = head->album.empty()
+			? std::string("未标记专辑") : "专辑 · " + head->album;
+		if (!head->album.empty() && !head->artist.empty())
+			title += " · " + head->artist;
+		add_song_group(list, title, group.size());
+		for (const music::library::Track* t : group)
+			emit(t);
+	}
+}
+
+// 歌曲页选中回调：分组标题行只是视觉分段，点中后立刻撤销选择，
+// 免得整行高亮成一条色带、还能被回车「激活」。
+// 这里会重入 notify（selected=0），回调随即判 !selected 返回，只递归一层。
+void on_song_select(vgui_widget* list, vgui_item_id item, int selected, void* user)
+{
+	(void)user;
+	if (!selected || vgui_list_get_item_user(list, item) != nullptr)
+		return;
+	vgui_list_select(list, item, 0);
+}
+
 void build_songs(Shell& shell)
 {
 	vgui_widget* c = shell.content;
@@ -1990,6 +3162,36 @@ void build_songs(Shell& shell)
 		return;
 	}
 
+	// 先算出结果并给出提示，再建列表：列表 grow=1 会吃掉剩余高度，
+	// 提示标签放在它后面就跑到窗口底部去了。
+	const std::string q = shell.search_query;
+	std::vector<const music::library::Track*> hits = shell.library.search(q);
+	SongGrouping grouping;
+	if (!q.empty())
+	{
+		// 标题命中的排前面，其次艺术家、专辑，这样「最想要的那首」不会
+		// 淹没在同名专辑的一堆曲目里。
+		auto rank = [&q](const music::library::Track* t)
+		{
+			if (to_lower(t->title).find(q) != std::string::npos)
+				return 0;
+			if (to_lower(t->artist).find(q) != std::string::npos)
+				return 1;
+			return 2;
+		};
+		std::stable_sort(hits.begin(), hits.end(),
+			[&rank](const music::library::Track* a, const music::library::Track* b)
+			{
+				return rank(a) < rank(b);
+			});
+		grouping = plan_song_groups(hits, q);
+		const std::string hint = "搜索「" + shell.search_raw + "」：共 " +
+			std::to_string(hits.size()) + " 首" +
+			(grouping.grouped ? " · 按专辑分组，精确匹配置顶" : "") +
+			" · 回车立即应用，Esc 清除";
+		add_label(c, hint.c_str(), 12.0f, kMuted);
+	}
+
 	vgui_widget* list = vgui_widget_add(c, VGUI_LIST, nullptr);
 	// 列表默认宽度来自 style.list.req_width(220)，只设 grow 不会横向拉伸。
 	// 显式清零宽高需求，才能让父级 COLUMN + ALIGN_STRETCH 把它撑满内容区。
@@ -1998,16 +3200,89 @@ void build_songs(Shell& shell)
 	vgui_list_set_selection_mode(list, VGUI_SELECTION_SINGLE);
 	vgui_list_set_empty_text(list, "没有匹配的歌曲");
 
-	const std::string q = shell.search_query;
 	shell.song_view.clear();
-	for (const music::library::Track* t : shell.library.search(q))
+	fill_search_hits(list, shell, hits, grouping);
+	vgui_list_on_select(list, on_song_select, &shell);
+	vgui_list_on_activate(list, on_library_song_activate, &shell);
+	vgui_widget_on_event(list, on_library_song_context, &shell);
+}
+
+// 专辑页「显示更多」：再铺一批卡片。走 content 重建而不是就地追加，
+// 免得网格与底部按钮的先后顺序要单独维护。
+void on_album_show_more(vgui_widget* widget, const vgui_event* event, void* user)
+{
+	(void)widget;
+	if (event->type != VGUI_EVENT_CLICK)
+		return;
+	auto* shell = static_cast<Shell*>(user);
+	shell->album_limit += kAlbumBatch;
+	shell->pending_content_rebuild = true;
+}
+
+// 专辑详情「返回」：清掉选中状态回到网格。
+void on_album_back(vgui_widget* widget, const vgui_event* event, void* user)
+{
+	(void)widget;
+	if (event->type != VGUI_EVENT_CLICK)
+		return;
+	auto* shell = static_cast<Shell*>(user);
+	shell->album_detail_title.clear();
+	shell->album_detail_artist.clear();
+	shell->pending_content_rebuild = true;
+}
+
+// 专辑详情：返回按钮 + 专辑信息 + 该专辑曲目列表。曲目填进 song_view 后
+// 双击走的是歌曲页同一个 replace_queue_with_library，所以队列语义一致。
+void build_album_detail(Shell& shell)
+{
+	vgui_widget* c = shell.content;
+
+	vgui_widget* head = vgui_widget_add(c, VGUI_PANEL, nullptr);
+	vgui_widget_set_layout(head, VGUI_LAYOUT_ROW);
+	vgui_widget_set_align_items(head, VGUI_ALIGN_CENTER);
+	vgui_widget_set_size(head, 0.0f, 36.0f);
+	vgui_widget_set_gap(head, 12.0f);
+	vgui_widget* back = add_outlined_button(head, "← 返回专辑", on_album_back, &shell);
+	vgui_widget_set_size(back, 120.0f, 32.0f);
+
+	add_label(c, shell.album_detail_title.c_str(), 24.0f, kText);
+
+	std::vector<const music::library::Track*> tracks;
+	double total_ms = 0.0;
+	for (const auto& t : shell.library.tracks())
+	{
+		const std::string ar = t.album_artist.empty() ? t.artist : t.album_artist;
+		if (t.album != shell.album_detail_title || ar != shell.album_detail_artist)
+			continue;
+		tracks.push_back(&t);
+		total_ms += t.duration_ms;
+	}
+	if (tracks.empty())
+	{
+		add_label(c, "这张专辑已经不在曲库里了", 13.0f, kMuted);
+		return;
+	}
+
+	std::string sub = shell.album_detail_artist;
+	if (!sub.empty() && tracks.front()->year > 0)
+		sub += " · ";
+	if (tracks.front()->year > 0)
+		sub += std::to_string(tracks.front()->year);
+	if (!sub.empty())
+		sub += " · ";
+	sub += std::to_string(tracks.size()) + " 首 · " + format_time(total_ms);
+	add_label(c, sub.c_str(), 12.0f, kMuted);
+
+	vgui_widget* list = vgui_widget_add(c, VGUI_LIST, nullptr);
+	vgui_widget_set_size(list, 0.0f, 0.0f);
+	vgui_widget_set_grow(list, 1.0f);
+	vgui_list_set_selection_mode(list, VGUI_SELECTION_SINGLE);
+	vgui_list_set_empty_text(list, "这张专辑没有曲目");
+	shell.song_view.clear();
+	for (const music::library::Track* t : tracks)
 	{
 		shell.song_view.push_back(t->id);
-		const std::string detail =
-			t->artist + " · " + t->album + " · " + format_time(t->duration_ms);
-		const vgui_item_id item = vgui_list_add_item(
-			list, t->title.c_str(), reinterpret_cast<void*>(t->id));
-		vgui_list_set_item_detail(list, item, detail.c_str());
+		add_song_row(list, *t);
 	}
 	vgui_list_on_activate(list, on_library_song_activate, &shell);
 	vgui_widget_on_event(list, on_library_song_context, &shell);
@@ -2015,10 +3290,17 @@ void build_songs(Shell& shell)
 
 void build_albums(Shell& shell)
 {
+	// 选中某张专辑时显示详情。
+	if (!shell.album_detail_title.empty())
+	{
+		build_album_detail(shell);
+		return;
+	}
+
 	vgui_widget* c = shell.content;
 	add_label(c, "专辑", 24.0f, kText);
 
-	const auto albums = shell.library.albums();
+	std::vector<music::library::AlbumRef> albums = shell.library.albums();
 	if (albums.empty())
 	{
 		add_label(c, shell.library.folders().empty()
@@ -2026,15 +3308,62 @@ void build_albums(Shell& shell)
 			: "正在扫描曲库…", 13.0f, kMuted);
 		return;
 	}
-	add_label(c, "点击专辑查看详情（M3 接入）", 13.0f, kMuted);
+
+	// 顶栏搜索同样过滤专辑页 —— 上千张专辑时，搜索是缩小网格规模最直接
+	// 的方式（也是「显示更多」之外的另一条路）。
+	if (!shell.search_query.empty())
+	{
+		std::vector<music::library::AlbumRef> filtered;
+		for (auto& a : albums)
+		{
+			if (to_lower(a.title).find(shell.search_query) != std::string::npos ||
+				to_lower(a.artist).find(shell.search_query) != std::string::npos)
+				filtered.push_back(std::move(a));
+		}
+		albums = std::move(filtered);
+		if (albums.empty())
+		{
+			add_label(c, ("没有匹配「" + shell.search_raw + "」的专辑").c_str(),
+				13.0f, kMuted);
+			return;
+		}
+	}
+
+	const std::size_t shown = std::min(albums.size(), shell.album_limit);
+	std::string head = "共 " + std::to_string(albums.size()) + " 张专辑";
+	if (!shell.search_query.empty())
+		head += "（搜索「" + shell.search_raw + "」）";
+	if (shown < albums.size())
+		head += "，已显示前 " + std::to_string(shown) + " 张";
+	else
+		head += "，点击查看曲目";
+
+	// 提示行与「显示更多」放同一个 ROW：放到网格之后会被 grow=1 的网格
+	// 盖住，点不到（PANEL 的 hit-test 会停在网格上）。
+	vgui_widget* bar = vgui_widget_add(c, VGUI_PANEL, nullptr);
+	vgui_widget_set_layout(bar, VGUI_LAYOUT_ROW);
+	vgui_widget_set_align_items(bar, VGUI_ALIGN_CENTER);
+	vgui_widget_set_size(bar, 0.0f, 34.0f);
+	vgui_widget_set_gap(bar, 12.0f);
+	vgui_widget_set_background(bar, kTransparent);
+	vgui_widget* hint = add_label(bar, head.c_str(), 12.0f, kMuted);
+	vgui_widget_set_grow(hint, 1.0f);
+	if (shown < albums.size())
+	{
+		const std::string more = "显示更多（还有 " +
+			std::to_string(albums.size() - shown) + " 张）";
+		vgui_widget* button = add_outlined_button(bar, more.c_str(),
+			on_album_show_more, &shell);
+		vgui_widget_set_size(button, 210.0f, 30.0f);
+	}
 
 	vgui_widget* grid = vgui_widget_add(c, VGUI_PANEL, nullptr);
 	vgui_widget_set_layout(grid, VGUI_LAYOUT_WRAP);
 	vgui_widget_set_align_items(grid, VGUI_ALIGN_START);
 	vgui_widget_set_gap(grid, 16.0f);
 	vgui_widget_set_grow(grid, 1.0f);
-	for (const auto& a : albums)
-		make_album_card(grid, shell, a, 140.0f);
+	for (std::size_t i = 0; i < shown; ++i)
+		make_album_card(grid, shell, albums[i], 140.0f);
 }
 
 void build_artists(Shell& shell)
@@ -2061,19 +3390,530 @@ void build_artists(Shell& shell)
 	vgui_list_on_activate(list, on_simple_activate, &shell);
 }
 
+// ---- M4 歌单页 ----
+// 对话框用 Shell 上的 action 标记区分用途，user 直接传 &shell，避免为每次
+// 弹窗 new 一个上下文对象（vgui 不负责释放回调 user）。
+// 1=新建 2=重命名 3=删除确认 4=把当前队列另存为歌单
+void on_playlist_dialog(vgui_context*, int result, const char* text, void* user)
+{
+	auto* shell = static_cast<Shell*>(user);
+	if (!shell)
+		return;
+	const int action = std::exchange(shell->playlist_dialog_action, 0);
+	if (result != VGUI_MODAL_RESULT_CONFIRM)
+		return;
+
+	const std::string name = text ? text : "";
+	switch (action)
+	{
+	case 1:
+	{
+		const auto id = shell->store.create_playlist(name);
+		shell->selected_playlist_id = id;
+		show_notice(*shell, "已新建歌单", 2000);
+		break;
+	}
+	case 2:
+		if (const auto* pl = shell->store.find_playlist(shell->selected_playlist_id);
+			pl && pl->favorite)
+		{
+			show_notice(*shell, "「我喜欢的音乐」不能重命名", 2500);
+			return;
+		}
+		if (!shell->store.rename_playlist(shell->selected_playlist_id, name))
+		{
+			show_notice(*shell, "重命名失败：名称为空或歌单不存在", 2500);
+			return;
+		}
+		show_notice(*shell, "已重命名歌单", 2000);
+		break;
+	case 3:
+	{
+		const auto* doomed = shell->store.find_playlist(shell->selected_playlist_id);
+		if (doomed)
+		{
+			const music::playback::Playlist snap = *doomed;
+			if (!shell->store.delete_playlist(shell->selected_playlist_id))
+			{
+				show_notice(*shell, "内置收藏歌单不能删除", 2500);
+				return;
+			}
+			remember_playlist_deleted(*shell, snap);
+			show_notice(*shell, "已删除歌单：" + snap.name, 2600);
+		}
+		else if (!shell->store.delete_playlist(shell->selected_playlist_id))
+		{
+			show_notice(*shell, "内置收藏歌单不能删除", 2500);
+			return;
+		}
+		shell->selected_playlist_id = shell->store.playlists().empty()
+			? 0 : shell->store.playlists().front().id;
+		break;
+	}
+	case 4:
+	{
+		std::vector<std::string> paths;
+		for (const auto& t : shell->queue.tracks())
+			paths.push_back(t.path);
+		if (paths.empty())
+		{
+			show_notice(*shell, "队列为空，没有可保存的曲目", 2500);
+			return;
+		}
+		const auto id = shell->store.create_playlist(name);
+		shell->store.add_tracks(id, paths);
+		shell->selected_playlist_id = id;
+		show_notice(*shell, "已把队列保存为歌单", 2500);
+		break;
+	}
+	default:
+		return;
+	}
+	persist_now(*shell);
+	// 歌单结构变化会影响侧边栏的「我的歌单」列表，只重建内容区不够；
+	// 整树重建推迟到下一帧（此刻仍在对话框收尾回调里）。
+	shell->current_page = Page::Playlists;
+	shell->pending_ui_rebuild = true;
+}
+
+void prompt_new_playlist(Shell& shell)
+{
+	if (!shell.ui)
+		return;
+	shell.playlist_dialog_action = 1;
+	vgui_dialog_prompt(shell.ui, "新建歌单", "输入歌单名称：", "新建歌单",
+		on_playlist_dialog, &shell);
+}
+
+void prompt_rename_playlist(Shell& shell)
+{
+	if (!shell.ui || shell.selected_playlist_id == 0)
+		return;
+	const auto* pl = shell.store.find_playlist(shell.selected_playlist_id);
+	if (!pl || pl->favorite)
+	{
+		show_notice(shell, "「我喜欢的音乐」不能重命名", 2500);
+		return;
+	}
+	shell.playlist_dialog_action = 2;
+	vgui_dialog_prompt(shell.ui, "重命名歌单", "输入新的名称：",
+		pl->name.c_str(), on_playlist_dialog, &shell);
+}
+
+void confirm_delete_playlist(Shell& shell)
+{
+	if (!shell.ui || shell.selected_playlist_id == 0)
+		return;
+	const auto* pl = shell.store.find_playlist(shell.selected_playlist_id);
+	if (!pl || pl->favorite)
+	{
+		show_notice(shell, "「我喜欢的音乐」不能删除", 2500);
+		return;
+	}
+	shell.playlist_dialog_action = 3;
+	const std::string msg = "确定删除歌单「" + pl->name +
+		"」？曲目文件不会被删除，删除后可按 Ctrl+Z 撤销。";
+	vgui_dialog_confirm(shell.ui, "删除歌单", msg.c_str(), 1,
+		on_playlist_dialog, &shell);
+}
+
+void prompt_save_queue(Shell& shell)
+{
+	if (!shell.ui)
+		return;
+	shell.playlist_dialog_action = 4;
+	vgui_dialog_prompt(shell.ui, "保存队列为歌单", "输入歌单名称：",
+		"我的队列", on_playlist_dialog, &shell);
+}
+
+// 文件名里不能出现的字符换成 '-'，只用于给保存对话框一个默认名。
+std::string safe_file_stem(const std::string& name)
+{
+	std::string out = name;
+	for (char& c : out)
+		if (c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' ||
+			c == '"' || c == '<' || c == '>' || c == '|')
+			c = '-';
+	if (out.empty())
+		out = "playlist";
+	return out;
+}
+
+// ---- M3U / M3U8 导入导出（作用于当前选中的歌单）----
+void import_m3u(Shell& shell)
+{
+	if (!shell.ui)
+		return;
+	const std::uint64_t id = shell.selected_playlist_id;
+	if (id == 0 || !shell.store.find_playlist(id))
+	{
+		show_notice(shell, "先选择一个歌单再导入", 2500);
+		return;
+	}
+
+	vgui::file_dialog_options options;
+	options.title = "导入 M3U / M3U8 播放列表";
+	options.accept_label = "导入";
+	options.cancel_label = "取消";
+	options.filters = {
+		{ "播放列表", "*.m3u;*.m3u8" },
+		{ "所有文件", "*" },
+	};
+	Shell* target = &shell;
+	const bool shown = vgui::open_file(options,
+		[target, id](const vgui::file_dialog_result& result)
+		{
+			if (result.failed())
+			{
+				show_notice(*target, "导入失败：" + result.error, 4000);
+				return;
+			}
+			if (!result.ok())
+				return;
+			const music::playback::M3uResult parsed = music::playback::read_m3u8(
+				music::library::path_from_utf8(result.path()));
+			if (!parsed.error.empty())
+			{
+				show_notice(*target, "导入失败：" + parsed.error, 4000);
+				return;
+			}
+			const auto* pl = target->store.find_playlist(id);
+			if (!pl)
+				return;   // 对话框打开期间目标歌单被删掉了
+			const std::string name = pl->name;
+			const int added = target->store.add_tracks(id, parsed.paths);
+			persist_now(*target);
+
+			std::string text = "已导入 " + std::to_string(added) +
+				" 首到「" + name + "」";
+			if (parsed.missing > 0)
+				text += "，跳过 " + std::to_string(parsed.missing) + " 个缺失文件";
+			if (parsed.duplicates > 0)
+				text += "，合并 " + std::to_string(parsed.duplicates) + " 个重复";
+			show_notice(*target, text, 4500);
+			// 歌单曲目数与侧边栏计数都要刷新，交给下一帧整树重建。
+			target->pending_ui_rebuild = true;
+		});
+	if (!shown)
+		show_notice(shell, "系统文件对话框不可用", 4000);
+}
+
+void export_m3u(Shell& shell)
+{
+	if (!shell.ui)
+		return;
+	const auto* pl = shell.store.find_playlist(shell.selected_playlist_id);
+	if (!pl)
+	{
+		show_notice(shell, "先选择一个歌单再导出", 2500);
+		return;
+	}
+	if (pl->paths.empty())
+	{
+		show_notice(shell, "这个歌单还没有歌曲", 2500);
+		return;
+	}
+
+	vgui::file_dialog_options options;
+	options.title = "导出 M3U8 播放列表";
+	options.accept_label = "导出";
+	options.cancel_label = "取消";
+	options.default_name = safe_file_stem(pl->name) + ".m3u8";
+	// 默认落在曲库目录里：列表与曲目同树才能写相对路径，整个音乐文件夹
+	// 搬走或拷到另一台机器仍然打得开。
+	if (!shell.library.folders().empty())
+		options.default_location = shell.library.folders().front();
+	options.filters = {
+		{ "M3U8 播放列表", "*.m3u8" },
+		{ "所有文件", "*" },
+	};
+
+	// EXTINF 带上「艺术家 - 标题」和时长，导出给别的播放器看更像样。
+	std::vector<music::playback::M3uEntry> entries;
+	entries.reserve(pl->paths.size());
+	for (const std::string& path : pl->paths)
+	{
+		music::playback::M3uEntry entry;
+		entry.path = path;
+		if (const auto* t = shell.library.find_by_path(path))
+		{
+			entry.title = t->artist.empty() ? t->title
+				: t->artist + " - " + t->title;
+			entry.duration_ms = t->duration_ms;
+		}
+		entries.push_back(std::move(entry));
+	}
+	Shell* target = &shell;
+	const bool shown = vgui::save_file(options,
+		[target, entries](const vgui::file_dialog_result& result)
+		{
+			if (result.failed())
+			{
+				show_notice(*target, "导出失败：" + result.error, 4000);
+				return;
+			}
+			if (!result.ok())
+				return;
+			// 相对路径优先：与列表同树的曲目写相对，其余退回绝对。
+			std::string error;
+			music::playback::M3uWriteStats stats;
+			const bool ok = music::playback::write_m3u8(
+				music::library::path_from_utf8(result.path()), entries, &error,
+				true, &stats);
+			if (!ok)
+			{
+				show_notice(*target, "导出失败：" +
+					(error.empty() ? std::string("未知错误") : error), 4000);
+				return;
+			}
+			std::string text = "已导出 " + std::to_string(stats.written) + " 首";
+			if (stats.absolute <= 0)
+				text += "（相对路径，可整包搬移）";
+			else if (stats.relative <= 0)
+				text += "（绝对路径，换机器需重新定位）";
+			else
+				text += "（相对 " + std::to_string(stats.relative) + " 首 · 绝对 " +
+					std::to_string(stats.absolute) + " 首）";
+			show_notice(*target, text, 3500);
+		});
+	if (!shown)
+		show_notice(shell, "系统文件对话框不可用", 4000);
+}
+
+void on_clear_queue_click(vgui_widget* widget, const vgui_event* event, void* user)
+{
+	(void)widget;
+	if (!event || event->type != VGUI_EVENT_CLICK)
+		return;
+	auto* shell = static_cast<Shell*>(user);
+	shell->queue.clear();
+	if (shell->audio)
+		shell->audio->stop();
+	persist_now(*shell);
+	show_notice(*shell, "已清空播放队列", 2000);
+}
+
+void on_save_queue_click(vgui_widget* widget, const vgui_event* event, void* user)
+{
+	(void)widget;
+	if (!event || event->type != VGUI_EVENT_CLICK)
+		return;
+	prompt_save_queue(*static_cast<Shell*>(user));
+}
+
+// 只重填右侧曲目列表，不重建整页（选中歌单、增删歌曲后调用）。
+void fill_playlist_tracks(Shell& shell)
+{
+	if (!shell.playlist_tracks)
+		return;
+	vgui_list_clear(shell.playlist_tracks);
+	shell.playlist_track_view.clear();
+	const auto* pl = shell.store.find_playlist(shell.selected_playlist_id);
+	const std::string heading = pl
+		? pl->name + " · " + std::to_string(pl->paths.size()) + " 首"
+		: "歌单详情";
+	if (shell.playlist_name)
+		vgui_widget_set_text(shell.playlist_name, heading.c_str());
+	if (!pl)
+		return;
+	for (std::size_t i = 0; i < pl->paths.size(); ++i)
+	{
+		const std::string& path = pl->paths[i];
+		const std::string title = display_title(shell, path);
+		const std::string detail = display_detail(shell, path);
+		const vgui_item_id item = vgui_list_add_item(shell.playlist_tracks,
+			title.c_str(),
+			reinterpret_cast<void*>(static_cast<std::uintptr_t>(i + 1)));
+		vgui_list_set_item_detail(shell.playlist_tracks, item, detail.c_str());
+		mark_missing_row(shell.playlist_tracks, item,
+			shell.library.find_by_path(path));
+		shell.playlist_track_view.push_back(path);
+	}
+}
+
+void play_playlist(Shell& shell, std::size_t index)
+{
+	const auto* pl = shell.store.find_playlist(shell.selected_playlist_id);
+	if (!pl || pl->paths.empty())
+	{
+		show_notice(shell, "这个歌单还没有歌曲", 2000);
+		return;
+	}
+	shell.queue.clear();
+	for (const auto& path : pl->paths)
+		shell.queue.add(path);
+	play_queue_index(shell, std::min(index, shell.queue.size() - 1));
+	show_notice(shell, "播放歌单「" + pl->name + "」", 2200);
+}
+
+void on_playlist_activate(vgui_widget* widget, vgui_item_id item, void* user)
+{
+	auto* shell = static_cast<Shell*>(user);
+	const auto id = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(
+		vgui_list_get_item_user(widget, item)));
+	if (id == 0)
+		return;
+	shell->selected_playlist_id = id;
+	fill_playlist_tracks(*shell);
+}
+
+// 单选即切换右侧详情：vgui 的 activate 只认双击/回车，而左侧列表点一下
+// 就该换歌单。内容区重建推迟到下一帧，避免在列表自己的事件回调里销毁它。
+void on_playlist_select(vgui_widget* widget, vgui_item_id item, int selected,
+	void* user)
+{
+	if (!selected)
+		return;
+	auto* shell = static_cast<Shell*>(user);
+	const auto id = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(
+		vgui_list_get_item_user(widget, item)));
+	if (id == 0 || id == shell->selected_playlist_id)
+		return;
+	shell->selected_playlist_id = id;
+	shell->pending_content_rebuild = true;
+}
+
+void on_playlist_track_activate(vgui_widget* widget, vgui_item_id item, void* user)
+{
+	auto* shell = static_cast<Shell*>(user);
+	const auto raw = reinterpret_cast<std::uintptr_t>(
+		vgui_list_get_item_user(widget, item));
+	if (raw == 0)
+		return;
+	play_playlist(*shell, raw - 1);
+}
+
+void on_playlist_track_context(vgui_widget* widget, const vgui_event* event, void* user)
+{
+	if (!event || event->type != VGUI_EVENT_MOUSE_DOWN || event->button != 3 || !event->item)
+		return;
+	auto* shell = static_cast<Shell*>(user);
+	const auto raw = reinterpret_cast<std::uintptr_t>(
+		vgui_list_get_item_user(widget, event->item));
+	if (raw == 0 || raw > shell->playlist_track_view.size())
+		return;
+	const std::string& path = shell->playlist_track_view[raw - 1];
+	MenuTarget t;
+	t.playlist_index = raw - 1;
+	t.path = path;
+	t.title = display_title(*shell, path);
+	t.detail = display_detail(*shell, path);
+	open_track_menu(*shell, widget, event->x, event->y, std::move(t));
+}
+
+void on_playlist_tool(vgui_widget* widget, const vgui_event* event, void* user)
+{
+	(void)widget;
+	if (!event || event->type != VGUI_EVENT_CLICK)
+		return;
+	// 按钮的 user 同时要传 Shell，因此用「动作编号 → Shell*」的小结构。
+	auto* target = static_cast<PlaylistToolTarget*>(user);
+	if (!target || !target->shell)
+		return;
+	Shell& shell = *target->shell;
+	switch (target->action)
+	{
+	case 1: prompt_new_playlist(shell); break;
+	case 2: prompt_rename_playlist(shell); break;
+	case 3: confirm_delete_playlist(shell); break;
+	case 4: play_playlist(shell, 0); break;
+	case 5: import_m3u(shell); break;
+	case 6: export_m3u(shell); break;
+	default: break;
+	}
+}
+
 void build_playlists(Shell& shell)
 {
 	vgui_widget* c = shell.content;
 	add_label(c, "歌单", 24.0f, kText);
-	add_label(c, "歌单管理（新建 / 编辑 / 收藏）将在 M4 接入", 13.0f, kMuted);
+	add_label(c, "新建 / 重命名 / 删除歌单；右键曲目可加入歌单或收藏", 13.0f, kMuted);
 
-	vgui_widget* list = vgui_widget_add(c, VGUI_LIST, nullptr);
-	vgui_widget_set_grow(list, 1.0f);
-	vgui_list_set_selection_mode(list, VGUI_SELECTION_SINGLE);
-	vgui_list_set_empty_text(list, "还没有歌单");
-	for (const char* name : kDemoPlaylists)
-		vgui_list_add_item(list, name, nullptr);
-	vgui_list_on_activate(list, on_simple_activate, &shell);
+	vgui_widget* tools = vgui_widget_add(c, VGUI_PANEL, nullptr);
+	vgui_widget_set_layout(tools, VGUI_LAYOUT_ROW);
+	vgui_widget_set_align_items(tools, VGUI_ALIGN_CENTER);
+	vgui_widget_set_size(tools, 0.0f, 36.0f);
+	vgui_widget_set_gap(tools, 8.0f);
+	make_flat(tools);
+	add_outlined_button(tools, "新建歌单", on_playlist_tool,
+		new PlaylistToolTarget{ &shell, 1 });
+	add_outlined_button(tools, "重命名", on_playlist_tool,
+		new PlaylistToolTarget{ &shell, 2 });
+	add_outlined_button(tools, "删除", on_playlist_tool,
+		new PlaylistToolTarget{ &shell, 3 });
+	add_outlined_button(tools, "导入 M3U8", on_playlist_tool,
+		new PlaylistToolTarget{ &shell, 5 });
+	add_outlined_button(tools, "导出 M3U8", on_playlist_tool,
+		new PlaylistToolTarget{ &shell, 6 });
+	add_primary_button(tools, "播放歌单", on_playlist_tool,
+		new PlaylistToolTarget{ &shell, 4 });
+
+	vgui_widget* body = vgui_widget_add(c, VGUI_PANEL, nullptr);
+	vgui_widget_set_layout(body, VGUI_LAYOUT_ROW);
+	vgui_widget_set_align_items(body, VGUI_ALIGN_STRETCH);
+	vgui_widget_set_grow(body, 1.0f);
+	vgui_widget_set_gap(body, 12.0f);
+	make_flat(body);
+
+	vgui_widget* left = vgui_widget_add(body, VGUI_PANEL, nullptr);
+	vgui_widget_set_layout(left, VGUI_LAYOUT_COLUMN);
+	vgui_widget_set_align_items(left, VGUI_ALIGN_STRETCH);
+	vgui_widget_set_size(left, 260.0f, 0.0f);
+	vgui_widget_set_gap(left, 6.0f);
+	vgui_widget_set_padding(left, 12.0f, 12.0f, 12.0f, 12.0f);
+	vgui_widget_set_background(left, kCard);
+	vgui_widget_set_rounding(left, kRadiusCard);
+	add_label(left, "我的歌单", 15.0f, kText);
+	shell.playlist_list = vgui_widget_add(left, VGUI_LIST, nullptr);
+	vgui_widget_set_size(shell.playlist_list, 0.0f, 0.0f);
+	vgui_widget_set_grow(shell.playlist_list, 1.0f);
+	vgui_list_set_selection_mode(shell.playlist_list, VGUI_SELECTION_SINGLE);
+	vgui_list_set_empty_text(shell.playlist_list, "还没有歌单");
+
+	if (!shell.store.find_playlist(shell.selected_playlist_id) &&
+		!shell.store.playlists().empty())
+		shell.selected_playlist_id = shell.store.playlists().front().id;
+
+	shell.playlist_view.clear();
+	for (const auto& pl : shell.store.playlists())
+	{
+		const std::string label = pl.name + "  (" +
+			std::to_string(pl.paths.size()) + ")";
+		const vgui_item_id item = vgui_list_add_item(shell.playlist_list,
+			label.c_str(), reinterpret_cast<void*>(
+				static_cast<std::uintptr_t>(pl.id)));
+		if (pl.id == shell.selected_playlist_id)
+			vgui_list_select(shell.playlist_list, item, 1);
+		shell.playlist_view.push_back(pl.id);
+	}
+	vgui_list_on_select(shell.playlist_list, on_playlist_select, &shell);
+	vgui_list_on_activate(shell.playlist_list, on_playlist_activate, &shell);
+
+	vgui_widget* right = vgui_widget_add(body, VGUI_PANEL, nullptr);
+	vgui_widget_set_layout(right, VGUI_LAYOUT_COLUMN);
+	vgui_widget_set_align_items(right, VGUI_ALIGN_STRETCH);
+	vgui_widget_set_grow(right, 1.0f);
+	vgui_widget_set_gap(right, 8.0f);
+	vgui_widget_set_padding(right, 12.0f, 12.0f, 12.0f, 12.0f);
+	vgui_widget_set_background(right, kCard);
+	vgui_widget_set_rounding(right, kRadiusCard);
+	shell.playlist_name = add_label(right, "歌单详情", 18.0f, kText);
+	shell.playlist_tracks = vgui_widget_add(right, VGUI_LIST, nullptr);
+	vgui_widget_set_size(shell.playlist_tracks, 0.0f, 0.0f);
+	vgui_widget_set_grow(shell.playlist_tracks, 1.0f);
+	vgui_list_set_selection_mode(shell.playlist_tracks, VGUI_SELECTION_SINGLE);
+	vgui_list_set_empty_text(shell.playlist_tracks, "歌单里还没有歌曲");
+	vgui_list_on_activate(shell.playlist_tracks, on_playlist_track_activate, &shell);
+	vgui_widget_on_event(shell.playlist_tracks, on_playlist_track_context, &shell);
+	vgui_list_set_row_drag(shell.playlist_tracks, playlist_row_drag, &shell);
+	vgui_drop_target playlist_target = {};
+	playlist_target.can_accept = playlist_can_accept;
+	playlist_target.hover = playlist_hover;
+	playlist_target.drop = playlist_drop;
+	playlist_target.user = &shell;
+	vgui_widget_set_drop_target(shell.playlist_tracks, &playlist_target);
+	add_label(right, "双击播放整张歌单；右键可移除 / 加入其他歌单；拖动行可调整顺序；Ctrl+Z 撤销移除", 12.0f, kMuted);
+	fill_playlist_tracks(shell);
 }
 
 void build_queue(Shell& shell)
@@ -2102,11 +3942,25 @@ void build_queue(Shell& shell)
 	vgui_widget* queue_header = vgui_widget_add(queue_panel, VGUI_PANEL, nullptr);
 	vgui_widget_set_layout(queue_header, VGUI_LAYOUT_ROW);
 	vgui_widget_set_align_items(queue_header, VGUI_ALIGN_CENTER);
-	vgui_widget_set_size(queue_header, 0.0f, 28.0f);
+	vgui_widget_set_size(queue_header, 0.0f, 36.0f);
+	vgui_widget_set_gap(queue_header, 10.0f);
 	add_label(queue_header, "当前播放队列", 16.0f, kText);
+	shell.queue_count = add_label(queue_header, "0 首", 12.0f, kMuted);
 	vgui_widget* qspacer = vgui_widget_add(queue_header, VGUI_PANEL, nullptr);
 	vgui_widget_set_grow(qspacer, 1.0f);
-	shell.queue_count = add_label(queue_header, "0 首", 12.0f, kMuted);
+	make_flat(qspacer);
+	add_outlined_button(queue_header, "保存为歌单", on_save_queue_click, &shell);
+	add_outlined_button(queue_header, "清空队列", on_clear_queue_click, &shell);
+
+	vgui_widget* next_row = vgui_widget_add(queue_panel, VGUI_PANEL, nullptr);
+	vgui_widget_set_layout(next_row, VGUI_LAYOUT_ROW);
+	vgui_widget_set_align_items(next_row, VGUI_ALIGN_CENTER);
+	vgui_widget_set_size(next_row, 0.0f, 22.0f);
+	make_flat(next_row);
+	shell.next_up = add_label(next_row, "下一首：队列已播完", 12.0f, kMuted);
+	add_label(queue_panel,
+		"右键曲目可移除 / 加入歌单；拖动行可调整顺序；Ctrl+Z 撤销移除",
+		12.0f, kMuted);
 
 	shell.song_list = vgui_widget_add(queue_panel, VGUI_LIST, nullptr);
 	vgui_widget_set_size(shell.song_list, 0.0f, 0.0f);
@@ -2115,6 +3969,15 @@ void build_queue(Shell& shell)
 	vgui_list_set_empty_text(shell.song_list, "队列为空");
 	vgui_list_on_activate(shell.song_list, on_song_activate, &shell);
 	vgui_widget_on_event(shell.song_list, on_queue_context, &shell);
+
+	// 拖拽排序：行内按住拖动即可调整顺序（松手处画出插入线）。
+	vgui_list_set_row_drag(shell.song_list, queue_row_drag, &shell);
+	vgui_drop_target queue_target = {};
+	queue_target.can_accept = queue_can_accept;
+	queue_target.hover = queue_hover;
+	queue_target.drop = queue_drop;
+	queue_target.user = &shell;
+	vgui_widget_set_drop_target(shell.song_list, &queue_target);
 
 	update_queue_view(shell);
 }
@@ -2142,6 +4005,10 @@ void on_theme_toggle(vgui_widget* widget, float value, void* user)
 
 void build_settings(Shell& shell)
 {
+	// 设置页本身不画封面，先结算一次缓存再显示数字，页面上的张数才和实际一致
+	// （其它页面要等建完才知道哪些纹理本轮用得上，只能在收尾时回收）。
+	trim_cover_textures(shell);
+
 	vgui_widget* c = shell.content;
 	add_label(c, "设置", 24.0f, kText);
 	add_label(c, "曲库与扫描结果保存在 JSON 文件；其余选项为占位", 13.0f, kMuted);
@@ -2157,6 +4024,38 @@ void build_settings(Shell& shell)
 	vgui_widget* path_label = add_label(lib, path.c_str(), 12.0f, kMuted);
 	vgui_widget_set_max_size(path_label, 620.0f, 0.0f);
 	add_label(lib, "扫描后自动写入，重启自动恢复；另有 .bak 备份", 12.0f, kMuted);
+	// 封面纹理缓存：常驻显存的是「最近用过的封面」，切页后旧卡片的会被回收。
+	const std::string cache = "封面纹理缓存 " +
+		std::to_string(shell.cover_live) + " 张 · 上限 " +
+		std::to_string(kMaxCoverTextures) + " 张 · 已回收 " +
+		std::to_string(shell.cover_evicted) + " 张";
+	add_label(lib, cache.c_str(), 12.0f, kMuted);
+
+	// 缺失曲目单独统计：目录被移动或移动硬盘没接时记录会保留并标 missing，
+	// 用户看到数字才知道为什么列表里有几行是琥珀色的。
+	std::size_t missing_count = 0;
+	for (const auto& track : shell.library.tracks())
+		if (track.missing)
+			++missing_count;
+	if (missing_count > 0)
+	{
+		const std::string missing = "其中 " + std::to_string(missing_count) +
+			" 首文件缺失（目录可能已移动或磁盘未连接，接回来重新扫描即可恢复）";
+		add_label(lib, missing.c_str(), 12.0f, kMissing);
+	}
+
+	// 播放数据：歌单 / 历史 / 播放现场单独存一个 JSON，避免高频写大曲库。
+	vgui_widget* pb = add_section_card(c, "播放数据");
+	const std::string pb_summary = std::to_string(shell.store.playlists().size()) +
+		" 个歌单 · " + std::to_string(shell.store.history(0).size()) +
+		" 条播放记录 · 累计播放 " + std::to_string(shell.store.total_plays()) + " 次";
+	add_label(pb, pb_summary.c_str(), 14.0f, kText);
+	const std::string pb_path = "数据文件：" +
+		music::library::path_to_utf8(shell.store.storage_path());
+	vgui_widget* pb_label = add_label(pb, pb_path.c_str(), 12.0f, kMuted);
+	vgui_widget_set_max_size(pb_label, 620.0f, 0.0f);
+	add_label(pb, "歌单与播放历史即时写入；队列、进度、音量、模式每 5 秒及退出时保存",
+		12.0f, kMuted);
 
 	vgui_widget* appear = add_section_card(c, "外观");
 	add_switch_row(appear, "暗色主题", shell.dark, on_theme_toggle, &shell, false);
@@ -2181,13 +4080,29 @@ void rebuild_content(Shell& shell)
 	shell.queue_panel = nullptr;
 	shell.queue_count = nullptr;
 	shell.empty_card = nullptr;
+	shell.next_up = nullptr;
+	shell.playlist_list = nullptr;
+	shell.playlist_tracks = nullptr;
+	shell.playlist_name = nullptr;
+	shell.shown_next_up.clear();
 	shell.shown_queue_revision = static_cast<std::uint64_t>(-1);
 	shell.shown_current = music::playback::PlayQueue::npos;
 	// 计数标签是新建的（初始文本「0 首」），缓存不清会因「文本没变」跳过
 	// 写入，标题栏就会一直显示 0 首。
 	shell.shown_queue_count.clear();
 
+	// 新一轮重建：旧内容区的控件马上要被销毁，此前的封面纹理全部转为
+	// 「可能已无人引用」，只有本轮重新请求到的才留在缓存里。
+	++shell.cover_epoch;
+
 	vgui_widget_clear(shell.content);
+	// 上一轮的专辑卡载荷随卡片一起失效，统一回收。
+	shell.album_card_targets.clear();
+	// 可见曲目列表随页面重建：留着上一页的残量会让「本页没填列表却双击
+	// 某行」按旧列表入队。
+	shell.song_view.clear();
+	const bool profile = SDL_getenv("MUSIC_LIB_PROFILE") != nullptr;
+	const std::uint64_t t_page = profile ? SDL_GetTicks() : 0;
 	switch (shell.current_page)
 	{
 	case Page::Home:      build_home(shell);   break;
@@ -2198,6 +4113,12 @@ void rebuild_content(Shell& shell)
 	case Page::Queue:     build_queue(shell);  break;
 	case Page::Settings:  build_settings(shell); break;
 	}
+	if (profile)
+		std::fprintf(stderr, "[profile] build page %d = %llums (%zu rows)\n",
+			static_cast<int>(shell.current_page),
+			static_cast<unsigned long long>(SDL_GetTicks() - t_page),
+			shell.song_view.size());
+	trim_cover_textures(shell);
 }
 
 // ---- 骨架 ----
@@ -2227,6 +4148,9 @@ void build_top_bar(vgui_context* ui, Shell& shell)
 	vgui_widget_on_text(search, on_search_text, &shell);
 	shell.search_edit = search;
 
+	// 搜索框有输入时给一个显式的清除入口：Esc 在输入框里会被控件自己吃掉，
+	// 只靠快捷键容易让人觉得「清不掉」。
+	add_outlined_button(top, "清除", on_clear_search_click, &shell);
 	add_primary_button(top, "打开音频", on_open_click, &shell);
 	add_outlined_button(top, "扫描曲库", on_scan_click, &shell);
 }
@@ -2252,10 +4176,15 @@ void build_sidebar_into(vgui_widget* body, Shell& shell)
 	}
 
 	add_section_label(side, "我的歌单");
-	for (const char* name : kDemoPlaylists)
+	int shown_playlists = 0;
+	for (const auto& pl : shell.store.playlists())
 	{
-		NavRow r = add_nav_row(side, name, shell.playlist_icon, kText, kMuted);
+		if (shown_playlists++ >= 6)
+			break;   // 侧边栏高度有限，完整列表在歌单页
+		NavRow r = add_nav_row(side, pl.name.c_str(),
+			shell.playlist_icon, kText, kMuted);
 		r.action = 1;
+		r.playlist_id = pl.id;
 		vgui_widget_on_event(r.row, on_side_row_event, &shell);
 		shell.extra_rows.push_back(r);
 	}
@@ -2409,6 +4338,12 @@ void build_player_bar(vgui_context* ui, Shell& shell)
 	shell.repeat_icon = repeat.icon;
 	vgui_widget_on_event(repeat.box, on_toggle_click, &shell);
 
+	// 单曲循环角标：贴在循环按钮右侧，只在 One 模式显示。
+	shell.repeat_badge = add_label(controls, "1", 12.0f, kAccent);
+	vgui_widget_set_size(shell.repeat_badge, 8.0f, 16.0f);
+	vgui_widget_set_text_align(shell.repeat_badge, 0.0f, 1.0f);
+	vgui_widget_set_visible(shell.repeat_badge, 0);
+
 	vgui_widget* progress = vgui_widget_add(center, VGUI_PANEL, nullptr);
 	vgui_widget_set_layout(progress, VGUI_LAYOUT_ROW);
 	vgui_widget_set_align_items(progress, VGUI_ALIGN_CENTER);
@@ -2514,6 +4449,7 @@ void reset_ui_refs(Shell& shell)
 	shell.next_button = nullptr;
 	shell.shuffle_button = nullptr;
 	shell.repeat_button = nullptr;
+	shell.repeat_badge = nullptr;
 	shell.content = nullptr;
 	shell.search_edit = nullptr;
 	shell.player_cover = nullptr;
@@ -2529,6 +4465,10 @@ void reset_ui_refs(Shell& shell)
 	shell.queue_panel = nullptr;
 	shell.queue_count = nullptr;
 	shell.song_list = nullptr;
+	shell.next_up = nullptr;
+	shell.playlist_list = nullptr;
+	shell.playlist_tracks = nullptr;
+	shell.playlist_name = nullptr;
 
 	// 菜单不在 root 下，vgui_widget_clear(root) 不会回收它。
 	if (shell.track_menu)
@@ -2544,6 +4484,7 @@ void reset_ui_refs(Shell& shell)
 	shell.shown_time_cur.clear();
 	shell.shown_time_total.clear();
 	shell.shown_queue_count.clear();
+	shell.shown_next_up.clear();
 	shell.shown_play_icon = -1;
 	shell.shown_queue_revision = static_cast<std::uint64_t>(-1);
 	shell.shown_current = music::playback::PlayQueue::npos;
@@ -2563,8 +4504,62 @@ void rebuild_ui(Shell& shell)
 	build_layout(ui, shell);
 	if (shell.shuffle_on)
 		style_toggle(shell.shuffle_button, shell.shuffle_icon, true);
-	if (shell.repeat_on)
-		style_toggle(shell.repeat_button, shell.repeat_icon, true);
+	if (shell.repeat_mode != music::playback::RepeatMode::Off)
+		style_repeat(shell);
+	// 音量滑块是新建控件（默认 80%），要把真实音量/静音态同步回来。
+	// set_value 会触发 on_volume_value 并清掉 muted，之后再复原静音标记。
+	if (shell.volume && shell.audio)
+	{
+		const bool was_muted = shell.muted;
+		const float before = shell.volume_before_mute;
+		const float actual = shell.audio->snapshot().volume;
+		vgui_widget_set_value(shell.volume,
+			(was_muted ? 0.0f : actual) * 100.0f);
+		if (was_muted)
+		{
+			shell.muted = true;
+			shell.volume_before_mute = before;
+			shell.audio->set_volume(0.0f);
+		}
+	}
+}
+
+// 启动恢复：队列 / 当前曲目 / 进度 / 音量 / 播放模式。
+// 默认不自动出声——按播放键（或空格）从上次位置继续，避免启动即扰民。
+void restore_session(Shell& shell)
+{
+	const auto& s = shell.store.session();
+	if (s.queue.empty())
+		return;
+	for (const auto& path : s.queue)
+		shell.queue.add(path);
+	const std::size_t cur = s.current_index >= 0 &&
+		static_cast<std::size_t>(s.current_index) < shell.queue.size()
+		? static_cast<std::size_t>(s.current_index) : 0;
+	shell.queue.set_current(cur);
+	shell.shuffle_on = s.shuffle;
+	shell.repeat_mode = s.repeat;
+	if (shell.shuffle_on)
+		shell.queue.reset_shuffle();
+
+	const float volume = std::clamp(s.volume, 0.0f, 1.0f);
+	// set_value 会触发 on_volume_value（顺带清掉 muted 标记），所以先同步滑块，
+	// 再落定静音状态与实际输出音量。静音时滑块显示 0，与 toggle_mute 一致。
+	if (shell.volume)
+		vgui_widget_set_value(shell.volume, s.muted ? 0.0f : volume * 100.0f);
+	shell.muted = s.muted;
+	shell.volume_before_mute = volume;
+	if (shell.audio)
+		shell.audio->set_volume(s.muted ? 0.0f : volume);
+	if (shell.shuffle_on)
+		style_toggle(shell.shuffle_button, shell.shuffle_icon, true);
+	if (shell.repeat_mode != music::playback::RepeatMode::Off)
+		style_repeat(shell);
+
+	shell.resume_seek_ms = s.position_ms;
+	shell.resume_seek_armed = false;
+	show_notice(shell, "已恢复上次队列（" +
+		std::to_string(s.queue.size()) + " 首），按播放继续", 5000);
 }
 
 } // namespace
@@ -2581,6 +4576,7 @@ struct VguiHost::Impl {
 	int width = 0;
 	int height = 0;
 	bool running = false;
+	bool created = false;          // create() 成功才算真实会话，失败时不写数据文件
 
 	~Impl() { destroy(); }
 
@@ -2615,6 +4611,16 @@ struct VguiHost::Impl {
 		if ((mods & VGUI_MOD_CTRL) && (key == 'L' || key == 'l'))
 		{
 			locate_current(self->shell);
+			return 1;
+		}
+		if ((mods & VGUI_MOD_CTRL) && (key == 'Z' || key == 'z'))
+		{
+			undo_last(self->shell);
+			return 1;
+		}
+		if (key == VGUI_KEY_ENTER && self->shell.search_pending_at != 0)
+		{
+			apply_search(self->shell);   // 回车立即出结果，不用等防抖
 			return 1;
 		}
 		if (key == VGUI_KEY_ESCAPE)
@@ -2673,6 +4679,13 @@ struct VguiHost::Impl {
 	void destroy()
 	{
 		running = false;
+		// 退出前把播放现场落盘（冒烟测试与创建失败的会话都不写用户数据）。
+		if (created && shell.persist_enabled && shell.audio)
+		{
+			const music::audio::Snapshot snap = audio.snapshot();
+			capture_session(shell, snap);
+			shell.store.save();
+		}
 		audio.shutdown();
 		if (!app)
 			return;
@@ -2742,6 +4755,10 @@ struct VguiHost::Impl {
 		}
 
 		vgui_update(ui, delta);
+		// 搜索防抖：输入停顿 150ms 才应用一次，连续敲键不会每次重建列表。
+		if (shell.search_pending_at != 0 &&
+			SDL_GetTicks() - shell.search_pending_at >= 150)
+			apply_search(shell);
 		// 后台扫描完成后，刷新当前页并提示；同时请求重建以免停留在空状态。
 		if (shell.library.consume_dirty())
 		{
@@ -2766,7 +4783,16 @@ struct VguiHost::Impl {
 		if (shell.pending_ui_rebuild)
 		{
 			shell.pending_ui_rebuild = false;
+			shell.pending_content_rebuild = false; // rebuild_ui 已含内容区重建
 			rebuild_ui(shell);
+		}
+		// 歌单/收藏等数据变化在事件回调里只置标记，到下一帧（已脱离回调栈）
+		// 再重建内容区，避免菜单/对话框正在收尾时销毁控件。
+		if (shell.pending_content_rebuild)
+		{
+			shell.pending_content_rebuild = false;
+			if (shell.content)
+				rebuild_content(shell);
 		}
 		refresh_player(shell);
 
@@ -2845,6 +4871,7 @@ bool VguiHost::create(const char* title, int width, int height)
 	self.shell.audio = &self.audio;
 	create_icons(self.shell, self.ui);
 	// 启动即从 JSON 恢复曲库与目录；文件不存在/损坏时保持空曲库，不阻塞启动。
+	const std::uint64_t t0 = SDL_GetTicks();
 	if (self.shell.library.load())
 	{
 		std::printf("[library] restored %zu tracks from %s\n",
@@ -2852,7 +4879,24 @@ bool VguiHost::create(const char* title, int width, int height)
 			music::library::path_to_utf8(
 				self.shell.library.storage_path()).c_str());
 	}
+	const std::uint64_t t1 = SDL_GetTicks();
+	// 歌单 / 播放历史 / 上次播放现场（独立的 playback.json）。
+	if (self.shell.store.load())
+	{
+		std::printf("[playback] restored %zu playlists, %zu history entries, "
+			"%zu queued tracks\n",
+			self.shell.store.playlists().size(),
+			self.shell.store.history(0).size(),
+			self.shell.store.session().queue.size());
+	}
+	const std::uint64_t t2 = SDL_GetTicks();
 	build_layout(self.ui, self.shell);
+	const std::uint64_t t3 = SDL_GetTicks();
+	// 启动分段耗时：大曲库下用来看瓶颈在磁盘/JSON 还是首屏构建。
+	std::printf("[startup] library=%llums playback=%llums ui=%llums\n",
+		static_cast<unsigned long long>(t1 - t0),
+		static_cast<unsigned long long>(t2 - t1),
+		static_cast<unsigned long long>(t3 - t2));
 	vgui_context_add_key_handler(self.ui, &Impl::on_key, &self);
 
 	if (self.audio.initialize())
@@ -2864,8 +4908,10 @@ bool VguiHost::create(const char* title, int width, int height)
 		show_notice(self.shell, "音频设备初始化失败：" + self.audio.last_error(), 6000);
 	}
 
+	restore_session(self.shell);
 	self.window->viewport->ui = self.ui;
 	self.running = true;
+	self.created = true;
 	return true;
 }
 
@@ -2874,9 +4920,10 @@ void VguiHost::play_file(const std::string& path)
 	if (!impl_ || path.empty())
 		return;
 	// 走队列而不是直接喂给解码器：否则「正在播放」但队列页是空的，
-	// 上一首/下一首也没有可切的目标。
+	// 上一首/下一首也没有可切的目标。先攒到 pending_paths，等帧循环里
+	// 再入队——冒烟测试会在 run() 里关闭持久化，避免污染用户数据文件。
 	if (impl_->shell.audio)
-		enqueue_paths(impl_->shell, std::vector<std::string>{ path });
+		impl_->shell.pending_paths.push_back(path);
 	else
 		impl_->audio.play_file(path);
 }
@@ -2886,8 +4933,25 @@ int VguiHost::run(int max_frames)
 	if (!impl_ || !impl_->running)
 		return 1;
 
+	// 冒烟测试只验证窗口/渲染链路，不读写用户播放数据。
+	if (max_frames > 0)
+		impl_->shell.persist_enabled = false;
+
+	// 封面纹理缓存压测（仅冒烟测试 + MUSIC_UI_STRESS=1）：反复切页，
+	// 专辑页每次都会重建全部专辑卡（含封面），切走时上一轮纹理才允许回收，
+	// 正好覆盖「销毁后是否留下悬空纹理」这条路径。
+	const char* stress_env = max_frames > 0 ? SDL_getenv("MUSIC_UI_STRESS") : nullptr;
+	const bool ui_stress = stress_env && *stress_env == '1';
+	int stress_step = 0;
+
 	Uint64 previous = SDL_GetTicksNS();
 	int frames = 0;
+	// 帧耗时统计（MUSIC_LIB_PROFILE=1）：每秒打印一次帧数与最慢一帧，
+	// 用来看大曲库滚动/重建是否掉帧。
+	const bool profile_frames = SDL_getenv("MUSIC_LIB_PROFILE") != nullptr;
+	Uint64 win_start = profile_frames ? SDL_GetTicks() : 0;
+	int win_frames = 0;
+	Uint64 win_max_ns = 0;
 	while (impl_->running)
 	{
 		const Uint64 now = SDL_GetTicksNS();
@@ -2900,6 +4964,28 @@ int VguiHost::run(int max_frames)
 
 		impl_->frame(delta);
 
+		if (profile_frames)
+		{
+			const Uint64 cost = SDL_GetTicksNS() - now;
+			if (cost > win_max_ns)
+				win_max_ns = cost;
+			if (++win_frames >= 30 || SDL_GetTicks() - win_start >= 1000)
+			{
+				std::fprintf(stderr, "[profile] %d frames, max %.1f ms\n",
+					win_frames, static_cast<double>(win_max_ns) / 1'000'000.0);
+				win_frames = 0;
+				win_max_ns = 0;
+				win_start = SDL_GetTicks();
+			}
+		}
+
+		if (ui_stress && frames % 3 == 0)
+		{
+			static const Page cycle[] =
+				{ Page::Albums, Page::Songs, Page::Playlists, Page::Settings };
+			switch_page(impl_->shell, cycle[(stress_step++) % 4]);
+		}
+
 		if (max_frames > 0 && ++frames >= max_frames)
 			break;
 	}
@@ -2910,6 +4996,10 @@ int VguiHost::run(int max_frames)
 		std::printf("[smoke] audio %s %.0f/%.0f ms %s\n",
 			music::audio::to_string(snap.state), snap.position_ms,
 			snap.duration_ms, snap.title.c_str());
+		if (ui_stress)
+			std::printf("[smoke] cover textures %zu (limit %zu) evicted %zu\n",
+				impl_->shell.cover_textures.size(), kMaxCoverTextures,
+				impl_->shell.cover_evicted);
 		std::fflush(stdout);
 	}
 	return 0;

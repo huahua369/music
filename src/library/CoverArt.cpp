@@ -204,8 +204,8 @@ std::vector<std::uint8_t> extract_cover_bytes(const fs::path& path)
 	// 只有这些容器格式的内嵌封面走 TagLib。WAV 的 RIFF/ID3v2 分块在部分
 	// 编码器产出的文件上会让 TagLib 的 complexProperties 长时间阻塞，
 	// 而 WAV 内嵌封面本就罕见，统一交给同目录图片回退更稳妥。
-	static const std::array<const char*, 7> kEmbedded = {
-		".mp3", ".flac", ".ogg", ".oga", ".m4a", ".mp4", ".aac" };
+	static const std::array<const char*, 8> kEmbedded = {
+		".mp3", ".flac", ".ogg", ".oga", ".opus", ".m4a", ".mp4", ".aac" };
 	const bool embedded = std::any_of(kEmbedded.begin(), kEmbedded.end(),
 		[&](const char* e) { return ext == e; });
 	if (embedded)

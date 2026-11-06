@@ -54,6 +54,14 @@ endif()
 
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
+# Debug 默认带 /RTC1，而它和 /O2 互斥（D8016），会让下面给 LibraryService
+# 单独开优化的做法失效；/RTC- 也覆盖不掉已经出现的 /RTC1。这里从 Debug
+# 的默认 flag 里去掉 /RTC1 —— 代价是失去「未初始化局部变量」的运行时检查，
+# 换来的是大曲库加载在 Debug 下也能秒开。
+if(MSVC)
+    string(REPLACE "/RTC1" "" CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG}")
+endif()
+
 # ---- 依赖 ----
 find_package(SDL3 CONFIG REQUIRED)
 
@@ -67,6 +75,10 @@ find_package(taglib CONFIG REQUIRED)
 
 # dr_libs 是 header-only：dr_wav / dr_mp3 / dr_flac。
 find_path(DRLIBS_INCLUDE_DIR "dr_flac.h" REQUIRED)
+
+# Opus 用 opusfile（内部带 libopus + libogg）：提供流式读取、seek 与
+# 面向 float 的交错立体声输出，省掉自己拼 Ogg 页。
+find_package(OpusFile CONFIG REQUIRED)
 
 # vgui：保留模式 GUI，作为 git 子模块放在 third_party/vgui。
 # vgui 的 SDL3 后端依赖 OVG、HarfBuzz、Fontconfig、Vulkan 等，统一由 vcpkg 提供。
@@ -86,6 +98,10 @@ add_executable(music
     "src/audio/Decoder.h"
     "src/playback/PlayQueue.cpp"
     "src/playback/PlayQueue.h"
+    "src/playback/PlaybackStore.cpp"
+    "src/playback/PlaybackStore.h"
+    "src/playback/PlaylistIO.cpp"
+    "src/playback/PlaylistIO.h"
     "src/library/MetadataReader.cpp"
     "src/library/MetadataReader.h"
     "src/library/CoverArt.cpp"
@@ -97,7 +113,7 @@ add_executable(music
 
 target_compile_features(music PRIVATE cxx_std_23)
 target_include_directories(music PRIVATE "${MUSIC_SOURCE_DIR}/src" ${DRLIBS_INCLUDE_DIR})
-target_link_libraries(music PRIVATE SDL3::SDL3 vgui::vgui nlohmann_json::nlohmann_json TagLib::tag)
+target_link_libraries(music PRIVATE SDL3::SDL3 vgui::vgui nlohmann_json::nlohmann_json TagLib::tag OpusFile::opusfile)
 
 # exe 的 PE 图标资源（assets/icons/app.ico 由 music_icon_tool 生成）。
 if(WIN32)
@@ -125,6 +141,13 @@ endif()
 
 if(MSVC)
     target_compile_options(music PRIVATE /W4 /permissive-)
+
+    # 曲库加载（几十 MB JSON 解析 + 10 万首排序）是纯 CPU 的数据搬运，Debug
+    # 的 /Od 会让它慢一个量级（10 万首 17s vs Release 1s），开发时每次启动都
+    # 要等。单独给这个翻译单元开优化，并关掉与 /O2 冲突的 /RTC1。
+    set_source_files_properties("src/library/LibraryService.cpp"
+        PROPERTIES COMPILE_OPTIONS
+        "$<$<CONFIG:Debug>:/O2>;$<$<CONFIG:Debug>:/RTC->")
 endif()
 
 if(MUSIC_BUILD_TESTS)

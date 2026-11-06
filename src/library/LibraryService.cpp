@@ -1,12 +1,15 @@
 #include "library/LibraryService.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <ctime>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -24,6 +27,39 @@ using json = nlohmann::json;
 namespace {
 
 constexpr int kSchemaVersion = 1;
+
+// 一个文件的耗时部分：读标签（TagLib）+ 生成封面缩略图（stb）。
+// 串行/并行两条路径共用，保证两条路径产出的记录完全一致。
+// 线程安全：read_metadata 只碰传入路径，CoverCache 的 key 由
+// path+size+mtime 决定，不同文件不会写同一个 PNG。
+void run_scan_job(const std::filesystem::path& path, CoverCache& covers,
+	Track& out, bool& ok)
+{
+	out = read_metadata(path);
+	ok = !out.path.empty();
+	if (!ok)
+		return;
+	out.cover = covers.ensure(out.path, out.file_size, out.mtime);
+}
+
+// 扫描线程数：文件少时单线程（省掉建线程的开销），否则取 4 与硬件并发
+// 的较小值——标签解码是 IO + CPU 混合，线程再多收益就摊平了，反而让
+// 机械硬盘频繁寻道。环境变量 MUSIC_SCAN_THREADS 可强制指定（1 = 串行，
+// 便于对比性能，也方便机械盘用户限制并发 IO）。
+unsigned scan_thread_count(std::size_t file_count)
+{
+	if (file_count < 8)
+		return 1;
+	if (const char* env = SDL_getenv("MUSIC_SCAN_THREADS"))
+	{
+		const int v = std::atoi(env);
+		if (v >= 1 && v <= 8)
+			return static_cast<unsigned>(v);
+	}
+	const unsigned hw = std::thread::hardware_concurrency();
+	const unsigned cap = hw == 0 ? 2 : std::min(4u, hw);
+	return cap == 0 ? 1 : cap;
+}
 
 std::string lower(std::string s)
 {
@@ -119,7 +155,21 @@ bool read_json_file(const fs::path& path, json& out)
 		return false;
 	try
 	{
-		f >> out;
+		// 整块读入再解析：operator>> 要逐字符穿过流缓冲区的哨兵与状态位，
+		// 在几十 MB 的曲库上比 nlohmann 直接解析一段连续内存慢一个量级。
+		// 用 c_str() 版本而不是迭代器版本：Debug 构建的迭代器带调试检查，
+		// 逐字符递增的开销比解析本身还大。
+		std::string text;
+		f.seekg(0, std::ios::end);
+		const std::streamoff size = f.tellg();
+		if (size > 0)
+		{
+			text.resize(static_cast<std::size_t>(size));
+			f.seekg(0, std::ios::beg);
+			f.read(text.data(), static_cast<std::streamsize>(text.size()));
+			text.resize(static_cast<std::size_t>(f.gcount()));
+		}
+		out = json::parse(text.c_str());
 	}
 	catch (...)
 	{
@@ -132,8 +182,8 @@ bool read_json_file(const fs::path& path, json& out)
 
 std::vector<std::string> supported_extensions()
 {
-	// 只收录当前 Decoder 能播放的格式；Opus 待 opusfile 依赖就位后加入。
-	return { ".mp3", ".flac", ".wav", ".ogg", ".oga" };
+	// 只收录当前 Decoder 能播放的格式（与 Decoder::open 的分支保持一致）。
+	return { ".mp3", ".flac", ".wav", ".ogg", ".oga", ".opus" };
 }
 
 LibraryService::LibraryService() = default;
@@ -181,15 +231,33 @@ void LibraryService::sync_cover_root()
 void LibraryService::sort_and_index(std::vector<Track>& tracks,
 	std::vector<std::uint64_t>& index)
 {
-	// 稳定排序：专辑 → 碟号 → 曲号 → 标题，让歌曲页顺序可预期。
-	std::sort(tracks.begin(), tracks.end(),
-		[](const Track& a, const Track& b) {
-			if (a.album != b.album) return a.album < b.album;
-			if (a.disc_no != b.disc_no) return a.disc_no < b.disc_no;
-			if (a.track_no != b.track_no) return a.track_no < b.track_no;
-			return a.title < b.title;
+	// 排序键：专辑 → 碟号 → 曲号 → 标题，让歌曲页顺序可预期。
+	// 直接 std::sort(Track) 在 10 万首规模要搬走上百 MB 数据（每个 Track
+	// 有 8 个 std::string）；改成先排 4 字节索引、再按顺序一次性搬移，
+	// 比较次数不变但每次只移动 4 字节，且搬移阶段是顺序写、cache 友好。
+	std::vector<std::uint32_t> order(tracks.size());
+	for (std::uint32_t i = 0; i < order.size(); ++i)
+		order[i] = i;
+	std::sort(order.begin(), order.end(),
+		[&tracks](std::uint32_t a, std::uint32_t b) {
+			const Track& x = tracks[a];
+			const Track& y = tracks[b];
+			if (x.album != y.album) return x.album < y.album;
+			if (x.disc_no != y.disc_no) return x.disc_no < y.disc_no;
+			if (x.track_no != y.track_no) return x.track_no < y.track_no;
+			if (x.title != y.title) return x.title < y.title;
+			// 键完全相同（同一张专辑的同名曲目）时按原顺序，结果确定、
+			// 且与 std::stable_sort 等价 —— 重新扫描不会打乱已有次序。
+			return a < b;
 		});
-	index.assign(tracks.size(), 0);
+
+	std::vector<Track> sorted;
+	sorted.reserve(tracks.size());
+	for (const std::uint32_t i : order)
+		sorted.push_back(std::move(tracks[i]));
+	tracks = std::move(sorted);
+
+	index.resize(tracks.size());
 	for (std::size_t i = 0; i < tracks.size(); ++i)
 	{
 		tracks[i].id = static_cast<std::uint64_t>(i) + 1;
@@ -201,6 +269,8 @@ bool LibraryService::load()
 {
 	sync_cover_root();
 
+	const bool profile = SDL_getenv("MUSIC_LIB_PROFILE") != nullptr;
+	const std::uint64_t t_parse = profile ? SDL_GetTicks() : 0;
 	json j;
 	if (!read_json_file(storage_path_, j))
 	{
@@ -215,6 +285,7 @@ bool LibraryService::load()
 		const int version = get_or<int>(j, "schema_version", 0);
 		if (version > kSchemaVersion)
 			return false; // 来自更新版本的文件，不强行解释
+		const std::uint64_t t_parsed = profile ? SDL_GetTicks() : 0;
 
 		std::vector<std::string> folders;
 		if (const auto it = j.find("folders"); it != j.end() && it->is_array())
@@ -223,6 +294,7 @@ bool LibraryService::load()
 					folders.push_back(f.get<std::string>());
 
 		std::vector<Track> tracks;
+		tracks.reserve(j["tracks"].size());
 		if (const auto it = j.find("tracks"); it != j.end() && it->is_array())
 			for (const auto& o : *it)
 			{
@@ -230,14 +302,23 @@ bool LibraryService::load()
 				if (!t.path.empty())
 					tracks.push_back(std::move(t));
 			}
+		const std::uint64_t t_fields = profile ? SDL_GetTicks() : 0;
 
 		std::vector<std::uint64_t> index;
 		sort_and_index(tracks, index);
+		if (profile)
+			std::fprintf(stderr,
+				"[profile] library parse=%llums fields=%llums sort=%llums (%zu tracks)\n",
+				static_cast<unsigned long long>(t_parsed - t_parse),
+				static_cast<unsigned long long>(t_fields - t_parsed),
+				static_cast<unsigned long long>(SDL_GetTicks() - t_fields),
+				tracks.size());
 
 		std::lock_guard<std::mutex> lk(mutex_);
 		folders_ = std::move(folders);
 		tracks_ = std::move(tracks);
 		id_to_index_ = std::move(index);
+		invalidate_aggregates();
 		return true;
 	}
 	catch (...)
@@ -387,8 +468,21 @@ void LibraryService::run_scan(const std::vector<std::string>& folders)
 		old_by_path.emplace(old[i].path, i);
 
 	ScanStats stats;
-	std::vector<Track> collected;
-	collected.reserve(old.size() + 1024);
+
+	// 第一次遍历只做目录枚举 + stat（纯 IO、顺序快），把真正耗时的
+	// 「读标签 + 解封面」丢进任务表，后面交给线程池并行处理。
+	struct ScanJob {
+		std::filesystem::path path;
+		std::string utf8;
+		std::uint64_t size = 0;
+		std::uint64_t mtime = 0;
+		std::size_t prev = static_cast<std::size_t>(-1);  // old 下标，-1 = 新文件
+		bool reuse = false;      // size/mtime 未变，可直接复用旧记录
+		Track result;            // 线程内产出
+		bool ok = false;
+	};
+	std::vector<ScanJob> jobs;
+	jobs.reserve(old.size() + 1024);
 	std::unordered_set<std::string> seen_paths;   // 本次实际扫描到的文件
 	seen_paths.reserve(old.size() * 2 + 1);
 	std::vector<std::string> scanned_roots;       // 可访问且已遍历的目录
@@ -444,41 +538,98 @@ void LibraryService::run_scan(const std::vector<std::string>& folders)
 			const std::string utf8_path = path_to_utf8(it->path());
 			seen_paths.insert(utf8_path);
 
+			ScanJob job;
+			job.path = it->path();
+			job.utf8 = utf8_path;
+			job.size = size;
+			job.mtime = mtime;
+
 			auto found = old_by_path.find(utf8_path);
 			if (found != old_by_path.end())
 			{
 				// 增量判断：路径 + 文件大小 + mtime 都没变就复用旧记录，
-				// 完全跳过解码与标签读取，二次扫描会快很多。
+				// 完全跳过解码与标签读取，二次扫描会快很多很多。
 				const Track& prev = old[found->second];
+				job.prev = found->second;
 				if (size == prev.file_size && mtime == prev.mtime &&
 					prev.mtime != 0 && !prev.path.empty())
 				{
-					Track kept = prev;
-					kept.missing = false;
-					collected.push_back(std::move(kept));
-					++stats.unchanged;
-					continue;
-				}
-				Track fresh = read_metadata(it->path());
-				if (!fresh.path.empty())
-				{
-					// 保留用户数据（添加时间/播放次数），只刷新文件相关字段。
-					fresh.added_at = prev.added_at;
-					fresh.play_count = prev.play_count;
-					fresh.last_played_at = prev.last_played_at;
-					collected.push_back(std::move(fresh));
-					++stats.updated;
-					continue;
+					job.reuse = true;
+					job.result = prev;
+					job.result.missing = false;
+					job.ok = true;
 				}
 			}
-
-			Track fresh = read_metadata(it->path());
-			if (!fresh.path.empty())
-			{
-				collected.push_back(std::move(fresh));
-				++stats.added;
-			}
+			jobs.push_back(std::move(job));
 		}
+	}
+
+	// ---- 并行阶段：读标签 + 封面缩略图 ----
+	// read_metadata 内部是 TagLib + stb，单文件独占，互不共享状态；
+	// 封面缓存 key 由 path+size+mtime 决定，不同文件不会写同一个 PNG。
+	covers_.reset_counters();
+	const auto worker_count = scan_thread_count(jobs.size());
+	if (worker_count <= 1)
+	{
+		for (auto& job : jobs)
+		{
+			if (job.reuse)
+				continue;
+			run_scan_job(job.path, covers_, job.result, job.ok);
+		}
+	}
+	else
+	{
+		std::atomic<std::size_t> next{0};
+		std::vector<std::thread> pool;
+		pool.reserve(worker_count);
+		for (unsigned t = 0; t < worker_count; ++t)
+		{
+			pool.emplace_back([&jobs, &next, this]()
+			{
+				for (;;)
+				{
+					const std::size_t i = next.fetch_add(1, std::memory_order_relaxed);
+					if (i >= jobs.size())
+						return;
+					ScanJob& job = jobs[i];
+					// 未变化的曲目连封面 stat 都省掉（key 只由 path+size+mtime 决定）。
+					if (job.reuse)
+						continue;
+					run_scan_job(job.path, covers_, job.result, job.ok);
+				}
+			});
+		}
+		for (auto& th : pool)
+			th.join();
+	}
+
+	// ---- 归并阶段：按任务顺序汇总，统计口径与串行版完全一致 ----
+	std::vector<Track> collected;
+	collected.reserve(jobs.size() + old.size());
+	for (auto& job : jobs)
+	{
+		if (!job.ok || job.result.path.empty())
+			continue;
+		Track& t = job.result;
+		if (job.reuse)
+		{
+			collected.push_back(std::move(t));
+			++stats.unchanged;
+			continue;
+		}
+		if (job.prev == static_cast<std::size_t>(-1))
+			++stats.added;
+		else
+		{
+			// 保留用户数据（添加时间/播放次数），只刷新文件相关字段。
+			const Track& prev = old[job.prev];
+			t.added_at = prev.added_at;
+			t.play_count = prev.play_count;
+			t.last_played_at = prev.last_played_at;
+			++stats.updated;
+		}
+		collected.push_back(std::move(t));
 	}
 
 	// 旧记录里本次没扫到的：
@@ -512,17 +663,9 @@ void LibraryService::run_scan(const std::vector<std::string>& folders)
 		}
 	}
 
-	// 封面缩略图同样在后台线程生成：TagLib 提取 → 居中裁方 → 缩放 → PNG。
-	// key 由 path+size+mtime 决定，文件变化自动失效；无封面写 .none 哨兵，
-	// 二次增量扫描不会重复解码标签。结果随 JSON 一起持久化。
-	covers_.reset_counters();
-	for (Track& t : collected)
-	{
-		if (t.missing)
-			continue;  // 目录不可达的记录不该被当作「无封面」重算
-		t.cover = covers_.ensure(t.path, t.file_size, t.mtime);
-	}
-
+	// 封面缩略图已在并行阶段随元数据一起生成（TagLib 提取 → 居中裁方 →
+	// 缩放 → PNG）。key 由 path+size+mtime 决定，文件变化自动失效；
+	// 无封面写 .none 哨兵，二次增量扫描不会重复解码标签。
 	const auto ended = std::chrono::steady_clock::now();
 	stats.elapsed_ms =
 		std::chrono::duration<double, std::milli>(ended - started).count();
@@ -552,6 +695,7 @@ bool LibraryService::apply_pending()
 	sort_and_index(fresh, index);
 	tracks_ = std::move(fresh);
 	id_to_index_ = std::move(index);
+	invalidate_aggregates();
 	last_stats_ = stats;
 	return true;
 }
@@ -606,6 +750,9 @@ std::vector<const Track*> LibraryService::recently_added(int max) const
 
 std::vector<AlbumRef> LibraryService::albums() const
 {
+	if (!albums_dirty_)
+		return albums_cache_;
+
 	std::unordered_map<std::string, AlbumRef> map;
 	for (const auto& t : tracks_)
 	{
@@ -631,11 +778,16 @@ std::vector<AlbumRef> LibraryService::albums() const
 	std::sort(out.begin(), out.end(), [](const AlbumRef& a, const AlbumRef& b) {
 		return a.title < b.title;
 	});
+	albums_cache_ = out;
+	albums_dirty_ = false;
 	return out;
 }
 
 std::vector<ArtistRef> LibraryService::artists() const
 {
+	if (!artists_dirty_)
+		return artists_cache_;
+
 	std::unordered_map<std::string, ArtistRef> map;
 	for (const auto& t : tracks_)
 	{
@@ -653,6 +805,8 @@ std::vector<ArtistRef> LibraryService::artists() const
 	std::sort(out.begin(), out.end(), [](const ArtistRef& a, const ArtistRef& b) {
 		return a.name < b.name;
 	});
+	artists_cache_ = out;
+	artists_dirty_ = false;
 	return out;
 }
 
@@ -674,6 +828,58 @@ const Track* LibraryService::find_by_path(std::string_view utf8_path) const
 		if (std::string_view(t.path) == utf8_path)
 			return &t;
 	return nullptr;
+}
+
+bool LibraryService::relocate(const std::string& old_path,
+	const std::string& new_path, std::string* error)
+{
+	auto fail = [error](const char* message)
+	{
+		if (error)
+			*error = message;
+		return false;
+	};
+	if (old_path.empty() || new_path.empty())
+		return fail("路径为空");
+	if (old_path == new_path)
+		return fail("路径没有变化");
+
+	const fs::path target = path_from_utf8(new_path);
+	std::error_code ec;
+	if (!fs::is_regular_file(target, ec))
+		return fail("新位置没有这个文件");
+	// 扩展名白名单：指到 txt 之类会让播放器拿解码器去啃非音频，直接拒绝。
+	const std::string ext = lower(path_to_utf8(target.extension()));
+	const auto exts = supported_extensions();
+	if (std::find(exts.begin(), exts.end(), ext) == exts.end())
+		return fail("不是受支持的音频格式");
+
+	auto it = std::find_if(tracks_.begin(), tracks_.end(),
+		[&old_path](const Track& t) { return t.path == old_path; });
+	if (it == tracks_.end())
+		return fail("曲库里没有这条记录");
+	for (const Track& t : tracks_)
+		if (t.path == new_path)
+			return fail("这个文件已经在曲库里了");
+
+	Track fresh = read_metadata(target);
+	if (fresh.path.empty())
+		return fail("无法读取文件信息");
+
+	// 换的是文件位置，不是身份：入库时间与播放统计要跟着走。
+	fresh.added_at = it->added_at;
+	fresh.play_count = it->play_count;
+	fresh.last_played_at = it->last_played_at;
+	fresh.missing = false;
+	fresh.cover = covers_.ensure(fresh.path, fresh.file_size, fresh.mtime);
+
+	*it = std::move(fresh);
+	// 新文件的标题/专辑可能和旧记录不同，排序与 id 重新算一遍，
+	// 否则 UI 按 index 取的曲目会对错行。
+	sort_and_index(tracks_, id_to_index_);
+	invalidate_aggregates();
+	save();
+	return true;
 }
 
 } // namespace music::library

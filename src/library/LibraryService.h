@@ -78,6 +78,13 @@ public:
 	// 按 UTF-8 路径查曲目（播放栏拿当前队列项的封面用）。
 	const Track* find_by_path(std::string_view utf8_path) const;
 
+	// 用户手动「重新定位」：把 old_path 这条记录改指向 new_path，重新解析
+	// 元数据与封面，并保留入库时间 / 播放次数（换路径不该丢用户数据）。
+	// 新文件不存在、不是受支持的音频格式、或新路径已被别的记录占用时返回
+	// false，并通过 error 说明原因。成功后立即落盘。
+	bool relocate(const std::string& old_utf8_path,
+		const std::string& new_utf8_path, std::string* error = nullptr);
+
 private:
 	void run_scan(const std::vector<std::string>& folders);
 	bool save_to(const std::filesystem::path& path,
@@ -96,6 +103,18 @@ private:
 	std::vector<std::string> folders_;
 	std::vector<Track> tracks_;              // 仅主线程读写
 	std::vector<std::uint64_t> id_to_index_;
+	// albums() / artists() 的聚合结果缓存。10 万首时每次调用都要完整扫一遍
+	// tracks_ 建 map 再排序（实测约 0.6 s），而扫描之外曲库基本不变。
+	// albums()/artists() 返回拷贝，缓存只省聚合本身。
+	mutable std::vector<AlbumRef> albums_cache_;
+	mutable bool albums_dirty_ = true;
+	mutable std::vector<ArtistRef> artists_cache_;
+	mutable bool artists_dirty_ = true;
+	void invalidate_aggregates() const
+	{
+		albums_dirty_ = true;
+		artists_dirty_ = true;
+	}
 	std::vector<Track> pending_;             // 后台写、主线程取
 	ScanStats pending_stats_;
 	ScanStats last_stats_;
