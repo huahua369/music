@@ -60,10 +60,10 @@
 
 | 功能 | 优先级 | 说明 |
 | --- | --- | --- |
-| 格式支持 | P0 | MP3、FLAC、WAV、OGG Vorbis（已落地）、Opus（待 opusfile 依赖） |
+| 格式支持 | P0 | MP3、FLAC、WAV、OGG Vorbis、Opus（全部已落地） |
 | 格式扩展 | P1 | M4A/AAC（Windows Media Foundation）、AIFF |
 | 基本控制 | P0 | 播放/暂停/停止、上一首/下一首、进度拖动、音量/静音 |
-| 播放模式 | P0 | 顺序、列表循环、单曲循环、随机 |
+| 播放模式 | P0 | 顺序、列表循环、单曲循环、随机（不放回），均已落地 |
 | 输出设备 | P1 | 枚举/切换音频设备，热插拔处理 |
 | 无缝播放 | P1 | 专辑内 gapless，处理 MP3 编码延迟与 padding |
 | 淡入淡出 | P1 | 暂停淡出、切歌淡入；交叉淡化 0–12 秒可配置 |
@@ -88,8 +88,8 @@
 | 排序/筛选 | P0 | 标题、艺术家、专辑、时长、添加时间、播放次数 |
 | 专辑/艺术家页 | P0 | 专辑网格、专辑详情、艺术家详情 |
 | 文件监听 | P1 | 监听音乐目录变化，防抖后增量更新 |
-| 最近添加/最近播放 | P1 | 首页快捷入口 |
-| 缺失文件处理 | P1 | 标记不可用，支持重新定位 |
+| 最近添加/最近播放 | P1 | 首页快捷入口；最近播放已接真实播放历史（含播放次数） |
+| 缺失文件处理 | P1 | 标记不可用，支持重新定位（已落地：琥珀色标记 + 右键「重新定位…」改路径，同步歌单/历史/队列） |
 | 标签编辑 | P2 | 单曲标题/艺术家/专辑/封面修改，写回文件 |
 | 重复歌曲检测 | P2 | 按音频指纹或标题+时长提示 |
 | 智能歌单 | P2 | 按规则自动生成（年代、流派、播放次数等） |
@@ -100,15 +100,15 @@
 
 | 功能 | 优先级 | 说明 |
 | --- | --- | --- |
-| 播放队列 | P0 | 当前队列、下一首预览、拖拽排序、清空 |
-| 立即播放/下一首播放 | P0 | 右键菜单与快捷操作 |
-| 用户歌单 | P0 | 新建、重命名、删除、增删歌曲、拖拽排序 |
-| 收藏 | P1 | “我喜欢的音乐”内置歌单 |
-| 播放历史 | P1 | 最近播放、播放次数、上次播放位置 |
-| M3U/M3U8 | P1 | 导入/导出，路径失效提示 |
-| 随机算法 | P0 | 不放回随机；开启随机后“上一首”按历史回退 |
-| 播放恢复 | P0 | 启动时恢复上次队列、歌曲、进度、音量、模式 |
-| 撤销删除 | P2 | 歌单移除歌曲后的短时撤销 |
+| 播放队列 | P0 | 当前队列、下一首预览、清空、拖拽排序（已落地） |
+| 立即播放/下一首播放 | P0 | 右键菜单与快捷操作（已落地） |
+| 用户歌单 | P0 | 新建、重命名、删除、增删歌曲、拖拽排序（已落地） |
+| 收藏 | P1 | “我喜欢的音乐”内置歌单（已落地） |
+| 播放历史 | P1 | 最近播放、播放次数、上次播放位置（已落地） |
+| M3U/M3U8 | P1 | 导入/导出（已落地：UTF-8+BOM、相对路径读写、GBK 兼容、缺失统计、EXTINF 标题与时长） |
+| 随机算法 | P0 | 不放回随机；开启随机后“上一首”按历史回退（已落地） |
+| 播放恢复 | P0 | 启动时恢复上次队列、歌曲、进度、音量、模式（已落地） |
+| 撤销删除 | P2 | 歌单移除歌曲后的短时撤销（已落地：Ctrl+Z 撤销最近一次队列/歌单移除与删歌单） |
 | 智能歌单 | P2 | 与 3.2 共用规则引擎 |
 
 **验收**：重启应用后队列与进度恢复；随机播放一轮内不重复；歌单增删改立即持久化。
@@ -220,7 +220,7 @@
 ### 4.3 关键交互
 
 - 双击歌曲：替换当前队列并从该曲开始播放。
-- 右键歌曲：播放、下一首播放、添加到队列、从队列移除、复制文件路径、歌曲信息（已实现，见 `VguiHost.cpp` 的 `open_track_menu`；示例数据无文件路径时只启用「歌曲信息」）。
+- 右键歌曲：播放、下一首播放、添加到队列、收藏 / 取消收藏、加入任意歌单、从队列 / 歌单移除、复制文件路径、歌曲信息（已实现，见 `VguiHost.cpp` 的 `open_track_menu`）。
 - 拖拽歌曲到队列/歌单：追加或插入到指定位置。
 - 拖拽文件/文件夹到窗口：导入并播放；拖到歌单则加入歌单。
 - 点击底部封面：展开全屏播放页。
@@ -260,7 +260,7 @@
 | 渲染 | vgui / OVG（SDL3 GPU 后端） | 2D 矢量渲染、MSAA、文本与图片；无需自研渲染器 |
 | 文本 | vgui + HarfBuzz + Fontconfig | UTF-8、多字体回退、IME、CJK；不再依赖 SDL3_ttf |
 | GUI | vgui（git 子模块） | 保留模式控件树、布局、事件、主题、滚动、高 DPI 开箱即用 |
-| 解码 | dr_mp3 / dr_flac / dr_wav / stb_vorbis（opusfile 待接入） | 按格式选用，控制 seek、gapless、DSP 链路 |
+| 解码 | dr_mp3 / dr_flac / dr_wav / stb_vorbis / opusfile | 按格式选用，控制 seek、gapless、DSP 链路 |
 | 扩展格式 | Windows Media Foundation | 系统自带 AAC/M4A/WMA 解码，无额外二进制 |
 | 元数据 | TagLib 2.0（vcpkg overrides 锁定） | 覆盖 MP3/FLAC/OGG/WAV 标签与音频属性；内嵌封面由 `complexProperties("PICTURE")` 统一读取 |
 | 曲库持久化 | nlohmann-json（JSON 文件） | 单用户离线场景无并发写需求；可读、易备份、零服务依赖；字段演进用 `schema_version` |
@@ -461,6 +461,37 @@ app_mgr / os_window（SDL3 窗口、输入、DPI）
   主线程查询只读内存数据，无数据竞争。
 - 专辑 / 艺术家不落盘，加载后由 `tracks` 聚合得出，避免冗余与不一致。
 
+#### 播放数据（独立 JSON，已落地）
+
+歌单、播放历史、播放现场不写进 `library.json`，单独存放在同目录的 `playback.json`。理由：曲库文件可达数万首、体积以 MB 计，而播放进度每几秒就变一次；拆开后高频写入只涉及几十 KB，也便于单独备份。
+
+```json
+{
+  "schema_version": 1,
+  "saved_at": 1793931427,
+  "playlists": [
+    { "id": 1, "name": "我喜欢的音乐", "favorite": 1,
+      "created_at": 1793931427, "tracks": ["/music/a.mp3"] }
+  ],
+  "history": [
+    { "path": "/music/a.mp3", "title": "A", "played_at": 1793931427, "play_count": 3 }
+  ],
+  "session": {
+    "queue": ["/music/a.mp3", "/music/b.flac"],
+    "current_index": 0, "position_ms": 42000.0, "volume": 0.8,
+    "shuffle": 0, "repeat": 2, "muted": 0
+  }
+}
+```
+
+- 歌单只存 UTF-8 路径数组，不存元数据副本；曲库里找不到的文件标题回退文件名，仍可播放。
+- 历史以数组头部为「最近播放」，按路径去重并累加 `play_count`，上限 200 条。
+- 内置 `favorite=1` 的收藏歌单自动创建、不可重命名或删除；普通歌单可新建 / 重命名 / 删除 / 增删曲目。
+- 写入沿用与曲库相同的原子替换 + `.bak` 回退；结构变化立即写，播放现场每 5 秒节流写并在退出时强制写。冒烟测试不写用户数据。
+- `session.repeat` 写 0 / 1 / 2（关 / 列表循环 / 单曲循环），旧文件的 `1` 读成列表循环；结束态保存的进度按 0 处理，避免下次「继续」直接跳到结尾。
+- 启动恢复队列 / 当前曲目 / 音量 / 随机 / 循环模式，**不自动出声**；按播放键从保存的 `position_ms` 继续，手动切歌从头播放。
+- 单曲循环原地重播且不重复记播放历史；队列 / 歌单拖拽排序通过 vgui 行拖拽 + 同一列表的 drop target 实现，落点用命中测试二分出行带后判断上/下半。
+- 随机播放由 `PlayQueue` 维护「本轮已播放」标记与历史栈：一轮内不重复，上一首按历史回退，队列结构变化时重置。
 
 ### 5.6 线程模型
 
@@ -488,6 +519,7 @@ app_mgr / os_window（SDL3 窗口、输入、DPI）
 | --- | --- |
 | 配置 | `%APPDATA%\MusicPlayer\config.json` |
 | 曲库数据 | `%APPDATA%\music\MusicPlayer\library.json` |
+| 歌单 / 播放历史 / 播放现场 | `%APPDATA%\music\MusicPlayer\playback.json`（与 `library.json` 同级；便携模式 `.\data\playback.json`） |
 | 封面缩略图缓存 | `%APPDATA%\music\MusicPlayer\covers\`（与 `library.json` 同级；便携模式 `.\data\covers\`） |
 | 日志 | `%LOCALAPPDATA%\MusicPlayer\logs\` |
 | 崩溃转储 | `%LOCALAPPDATA%\MusicPlayer\crash\` |
@@ -530,10 +562,8 @@ music/
 │  │  ├─ ReplayGain.h/.cpp
 │  │  └─ VisualizerTap.h/.cpp
 │  ├─ playback/
-│  │  ├─ Player.h/.cpp
-│  │  ├─ Queue.h/.cpp
-│  │  ├─ PlayMode.h/.cpp
-│  │  └─ History.h/.cpp
+│  │  ├─ PlayQueue.h/.cpp        # 播放队列 + 随机播放状态（已落地）
+│  │  └─ PlaybackStore.h/.cpp    # 歌单 / 历史 / 播放现场 JSON（已落地）
 │  ├─ library/
 │  │  ├─ LibraryService.h/.cpp
 │  │  ├─ Scanner.h/.cpp
@@ -577,7 +607,7 @@ music/
 - `music_core`（静态库）：audio、playback、library、util、ui 核心，便于测试。
 - `music`（可执行）：`src/music.cpp` + 平台集成 + 资源拷贝，链接 `SDL3::SDL3`、`vgui::vgui`。
 - `music_tests`（可执行）：doctest，链接 `music_core`。
-- 依赖目标：`SDL3::SDL3`、`vgui::vgui`、`nlohmann_json::nlohmann_json`、`TagLib::tag`（静态，需先 `find_package(ZLIB)` 解析 `ZLIB::ZLIB`）；`stb_vorbis` 随 stb 头文件直接编译，无链接目标；`Opus::opusfile` 待接入。
+- 依赖目标：`SDL3::SDL3`、`vgui::vgui`、`nlohmann_json::nlohmann_json`、`TagLib::tag`（静态，需先 `find_package(ZLIB)` 解析 `ZLIB::ZLIB`）；`stb_vorbis` 随 stb 头文件直接编译，无链接目标；Opus 走 `OpusFile::opusfile`（头文件在 `include/opus/opusfile.h`）。
 - vgui 通过 `add_subdirectory(third_party/vgui EXCLUDE_FROM_ALL)` 引入；关闭其 samples、editor kit、chart 和 install，缩短构建时间。
 - 现有 `CMakeLists.txt` 已统一为 C++23；MSVC 使用 `/W4 /permissive- /utf-8`，Debug 可选 ASan，Release 可选 LTO。
 
@@ -602,14 +632,17 @@ vulkan-memory-allocator、icu、harfbuzz[icu]、fontconfig、entt、clipper2
 | --- | --- | --- |
 | SDL3 | Zlib / MIT / Apache-2.0 / BSD-3 | 友好 |
 | vgui / OVG | MIT | git 子模块，保留 LICENSE |
-| TagLib 2.0 | LGPL-2.1 / MPL-1.1 | 当前静态链接；闭源分发需改动态链接并保留声明 |
+| TagLib 2.0 | `LGPL-2.1-only OR MPL-1.1` | 双许可、二选一。本项目按 **MPL-1.1** 静态链接：附 MPL 文本 + 注明源码出处即可，不需要提供可重链接目标文件 |
+| FreeType 2.14 | `FTL OR GPL-2.0-or-later` | **必须按 FTL 使用**（选 GPL 会传染整个静态链接的 exe），并在文档里写 FTL 致谢原文 |
 | nlohmann-json | MIT | 友好（header-only） |
 | dr_libs / stb / kissfft | Public Domain / MIT / BSD | 友好 |
-| stb（stb_vorbis） | Public Domain / MIT | 友好，header-only；opusfile 待接入 |
+| stb（stb_vorbis） | Public Domain / MIT | 友好，header-only |
+| opusfile | BSD-3-Clause | 友好，静态链接无需额外义务 |
+| libopus / libogg | BSD-3-Clause | opusfile 的传递依赖，同上 |
 | Noto Sans SC | OFL-1.1 | 随包分发许可文本 |
 | Lucide | ISC | 友好 |
 
-> 若发布闭源安装包，优先动态链接 TagLib；或在许可评估后替换为自研标签解析（工作量大，不推荐 v1）。
+> 完整清单、义务分析与发布检查清单见 [`docs/third-party-licenses.md`](third-party-licenses.md)；许可证全文用 `bash tools/collect-licenses.sh` 收集到 `dist/LICENSES/`。结论是静态链接 + MPL-1.1 分支即可发布，无需动态链接 TagLib。
 
 ---
 
@@ -622,7 +655,59 @@ vulkan-memory-allocator、icu、harfbuzz[icu]、fontconfig、entt、clipper2
 > **M3 第二刀（2026-11-06）**：持久化方案定为 **JSON 文件替代 SQLite**。`LibraryService` 增加 `load/save`（nlohmann-json、`schema_version`、原子写入 + `.bak` 回退），默认 `%APPDATA%\music\MusicPlayer\library.json`，支持 `portable.flag` 便携模式；扫描改为 `path + size + mtime` 增量判断（未变化跳过解码），目录不可达时保留记录并标记 `missing` 而非清空曲库；后台线程完成扫描/序列化/落盘，结果经 `pending_` 由主线程 `consume_dirty()` 应用，无数据竞争。统一 UTF-8 路径（`u8string()`）修复中文路径。启动自动恢复曲库，设置页显示曲目数与数据文件位置。`--library-test <dir>` 覆盖 JSON 往返、增量、目录不可达保护。
 > **M3 第三刀（2026-11-06）**：接入 **TagLib 2.0** 读取真实标签（标题/艺术家/专辑/专辑艺术家/流派/年份/音轨号/碟号/时长/采样率/声道/比特率），文件名启发式降级为只补空缺字段；`audio/Decoder` 增加 **OGG Vorbis** 分支（`stb_vorbis`，FILE* 流式 + `_wfopen` 中文路径 + seek/时长），曲库扩展名加入 `.ogg` / `.oga`。`--library-test` 增加元数据覆盖率断言；ffmpeg 生成带中文标签的 MP3/FLAC/OGG/WAV 样本，四种格式解码、中文路径播放、JSON 往返与 UI 冒烟均验证通过。
 > **M3 第四刀（2026-11-06）**：落地**封面提取与缩略图缓存**。新增 `src/library/CoverArt.{h,cpp}`：TagLib `complexProperties("PICTURE")` 跨格式统一读取内嵌图片，回退同目录 `cover.jpg` 等；stb_image 解码、居中裁方、stb_image_resize2 缩到 256×256、stb_image_write 写 PNG；缓存名按 `path+size+mtime` 哈希（纯 ASCII，中文路径安全），无封面写 `.none` 哨兵。`Track.cover` / `AlbumRef.cover` 随 JSON 持久化，专辑封面取第一首带图曲目。UI 用 `PANEL + VGUI_IMAGE` 显示专辑卡与播放栏 52×52 封面，纹理按 key 跨主题重建复用；无封面回退哈希底色 + 程序化 ♪ 纹理。`--library-test` 增加 256×256 缓存、JSON 往返、增量不重复生成、中文 sidecar 回退断言。UI 截图实测：带内嵌封面的 MP3/FLAC 在首页专辑卡与播放栏正确显示彩条封面，无封面专辑显示 ♪ 占位。
-> 仍待做：Opus 解码（需联网安装 `opusfile`）、搜索分组/防抖、扫描线程池、封面 LRU 内存淘汰、播放历史与歌单（M4）。
+> **M4 第一刀（2026-11-06）**：歌单 / 播放历史 / 播放现场恢复落地。新增 `src/playback/PlaybackStore.{h,cpp}`（独立 `playback.json`，原子写 + `.bak` 回退 + `schema_version`），内置「我喜欢的音乐」不可删；歌单支持新建 / 重命名 / 删除 / 增删曲目 / 收藏，曲目右键可平铺加入任意歌单；首页「最近播放」显示真实历史（次数与时长）并可点击播放；队列页显示真实标签、下一首预览、清空 / 另存为歌单；歌单页双栏列表与工具栏。启动恢复队列 / 进度 / 音量 / 随机 / 列表循环（默认不自动播放，按播放键从上次位置继续），播放现场每 5 秒与退出时落盘。`PlayQueue` 增加不放回随机、上一首历史回退、列表循环；`--store-test` 覆盖 CRUD / 中文往返 / 历史上限 / 会话恢复 / `.bak` 回退 / 版本拒绝 / 随机队列。端到端截图实测首页、歌单页、队列页、右键菜单与新建歌单对话框均正常，便携模式测试文件已清理。
+> **M4 第三刀（2026-11-06 傍晚）**：撤销移除 + 扫描线程池 + 搜索防抖。
+> - **撤销移除**：`Ctrl+Z` 回退最近一次移除，只保留一条（连续误删概率低，撤销栈不值当）。队列曲目用 `PlayQueue::insert(index, path)` 原位放回；歌单曲目用新增的 `PlaybackStore::insert_track(id, index, path)`（重复则拒绝，越界追加）；删除歌单用 `PlaybackStore::restore_playlist(Playlist)` 整份恢复原 id / 名称 / 曲目顺序，并把 `next_id_` 抬到 `id+1` 防止后续新建撞号。队列页与歌单页提示行、删除确认框都写明了快捷键。
+> - **扫描线程池**：`run_scan` 拆成「串行枚举 + stat 建任务表」→「线程池读标签 + 生成封面」→「按任务顺序归并统计」三段。未变化文件不再调 `covers_.ensure`（key 只由 path+size+mtime 决定，直接沿用旧 `cover`），增量扫描从「每首 2 次 stat」降到 0 IO。`CoverCache` 三个计数器改 `std::atomic`；`MUSIC_SCAN_THREADS` 可强制线程数。160 首带内嵌封面 MP3：串行 8.6s / 2 线程 4.7s / 4 线程 3.0s。
+> - **搜索防抖**：`on_search_text` 只写 `search_pending`，帧循环里停顿 150ms 才 `apply_search()`（回车立即生效、清空立即生效），避免每敲一键重建整张列表。结果按「标题 → 艺术家 → 专辑」命中优先级 `stable_sort`，标题下方显示命中数。顶栏新增「清除」按钮（`Esc` 在输入框内会被控件吃掉，光靠快捷键清不掉）。
+> - 顺手修：歌单左侧列表原来只能双击切换（`vgui_list_on_activate`），改为 `vgui_list_on_select` 单选即切换详情；歌单页移除/删除提示改为短文案（原「（Ctrl+Z 可撤销）」被状态栏截断）。
+> - 还原了 vgui 子模块里遗留的 `[down]/[up]/[sdl]` 调试打印（每次点击都刷 stderr）。
+> - 实测（便携模式截图）：歌单移除 → `Ctrl+Z` 原位恢复、队列移除 → `Ctrl+Z` 恢复、删除歌单 → `Ctrl+Z` 整份恢复（4 首、选中态、id 都对）；搜索 `og` 命中 1 首并显示提示，清除按钮复位。回归全绿：`--store-test`（新增 `insert_track` / `restore_playlist` 断言）、`--library-test out/tag-samples`、`--library-test out`、四种格式 `--audio-test`、`--smoke-test`。
+> **M4 第四刀（2026-11-06 傍晚续）**：封面纹理 LRU + `missing` 曲目 UI 提示。
+> - **封面纹理 LRU**：`Shell` 的 `cover_textures` 从 `map<key, texture*>` 升级为带 `used`（递增时钟）/ `epoch`（重建轮次）的结构。每次 `rebuild_content` 先 `++cover_epoch`，建完页面再 `trim_cover_textures()`：只回收 `epoch != 当前轮`（本轮没请求 = 新树里没有引用）且不等于 `pinned_cover` 的条目，按 LRU 顺序裁到 64 张（约 16 MiB）。回收点必须在页面建完之后而不是之前——否则本页需要的封面会被当成陈旧条目删掉，切回专辑页就要重解一堆 PNG。播放栏封面不在内容区、不参与重建，用 key 单独钉住，否则 `player_cover` 会指向已销毁的纹理。
+> - 设置页「曲库」卡片显示「封面纹理缓存 N 张 · 上限 64 张 · 已回收 K 张」；设置页自身不画封面，构建前先结算一次，数字才和实际一致。
+> - 冒烟测试新增 `MUSIC_UI_STRESS=1`：在专辑 / 歌曲 / 歌单 / 设置之间每 3 帧切一次页，退出时打印 `cover textures N (limit 64) evicted M`。150 张不同专辑的测试库跑 60 帧：稳定在 64 张、累计回收 430 张、无崩溃。
+> - **`missing` 曲目提示**：`display_detail()` 对缺失曲目追加「· 文件缺失」，新增 `mark_missing_row()` 把行文字染成琥珀色（`kMissing = 0xFFE0A33C`，不随主题变化）并挂 tooltip 显示完整路径；歌曲页 / 队列页 / 歌单详情三处列表都接上。`play_queue_index()` 遇到缺失记录直接提示「文件缺失，无法播放：<标题>」并返回，不改当前项——否则播放栏会显示在放却没声音。设置页统计「其中 N 首文件缺失」。
+> - 实测（便携模式截图）：手改 `library.json` 把 3 首标 `missing`，歌曲页 / 队列页三行变琥珀色且带「· 文件缺失」，双击播放提示正确、播放栏仍是「未在播放」，设置页显示 3 首缺失；专辑页 150 张封面在 86 张被回收后重新载入，截图与首次渲染**逐字节相同**（`md5sum` 一致），证明回收 + 重载链路无残留。
+
+> **M4 第五刀（2026-11-06 傍晚续）**：M3U8 相对路径导出 + `missing` 曲目重新定位。
+> - **相对路径导出**：`write_m3u8` 增加 `relative` 参数（默认开）与 `M3uEntry`（路径 + 标题 + 时长）。写路径用 `fs::proximate` 而**不是** `fs::relative`：后者要求目标文件存在，缺失曲目会直接报错。算出的路径里出现 `..`、或结果仍是绝对路径（跨盘）时退回绝对路径，避免写出一串 `../../..` 反而更难用；分隔符统一成 `/`。`M3uWriteStats` 回传「写了多少、其中多少相对 / 绝对」，界面据此提示「相对路径，可整包搬移」或「绝对路径，换机器需重新定位」。导出对话框默认落在曲库目录，默认就是相对路径。
+> - `#EXTINF` 现在写真实的「艺术家 - 标题」与秒数（原来是 `-1` + 文件名），导出的列表在别的播放器里能直接看到曲目信息。
+> - **重新定位**：`LibraryService::relocate(old, new, &error)` 校验新文件存在、扩展名在白名单内、未被其它记录占用，再用 `read_metadata` 重析，保留 `added_at` / `play_count` / `last_played_at`，重新生成封面，最后 `sort_and_index` + `save()`。`PlaybackStore::replace_path` 与 `PlayQueue::replace_path` 把歌单、历史、会话队列里的旧路径一起换掉（历史里新旧两条合并成一条：次数相加、时间取更近）。UI 在缺失曲目的右键菜单里加「重新定位…」，对话框默认定位到旧路径所在目录。
+> - 踩坑：右键菜单项按行高估算很容易偏 15~20px（本次把「重新定位」点成了「复制文件路径」），改成逐行扫描亮像素量出真实中心（项间距 28px）才对上。
+> - 验证：`--store-test` 增加相对路径导出（同树→相对、跨盘/需 `..`→绝对、EXTINF 标题与时长）与 `replace_path`（歌单 / 历史合并 / 会话队列、幂等）；`--library-test` 增加 relocate 断言（改路径后可读、`added_at` 不变、拒绝不存在 / 非音频 / 已占用）。便携模式实测：把 `夜航西飞.mp3` 移走并标 `missing`，右键「重新定位…」指到新文件后列表立即恢复正常、封面重新生成、可以播放，`library.json` 里路径已更新且 `missing` 归零。
+> **M4 第六刀（2026-11-06 傍晚续）**：搜索结果按专辑分组。
+> - 命中 ≥3 首、且能归出多组（或存在标题精确命中）时才分组：标题与搜索词完全一致的曲目置顶为「精确匹配（N 首）」，其余按「专辑 · 专辑名 · 艺术家」分段，组内按碟号 → 音轨号 → 标题排序；只归出一组或命中太少时保持平铺，避免标题行比曲目还多。
+> - 实现拆成 `plan_song_groups()`（纯计算，返回 `SongGrouping{exact, groups, grouped}`）与 `fill_search_hits()`（铺行）。提示行的「按专辑分组」文案与列表排版共用同一份 plan，不会出现「提示说分组、列表却平铺」。
+> - **`song_view` 只装曲目 id，分组标题行不入表**，所以播放队列与可见顺序天然对齐（`replace_queue_with_library` 里的 pos 可直接用）。
+> - 标题行 `user = nullptr` → 双击/右键回调按 `raw == 0` 跳过；再挂 `on_song_select` 在点中后立刻 `vgui_list_select(list, item, 0)` 撤销选中（会重入一层 notify，回调判 `!selected` 立即返回），否则整行高亮成一条色带、还能被回车激活。
+> - 顺手修：播放栏标题原来只取解码器标签（ID3v2 读不到时退化成文件名，显示成 `e02`），改为优先用曲库 `title`，与队列页 / 列表一致；封面查找合并进同一次 `find_by_path`。
+> - 验证（便携模式截图）：搜 `night` 命中 8 首 → 「精确匹配（1 首）· Night」+「专辑 · Midnight Radio · Chen Mo（3 首）」+「专辑 · Night Flight · Lin Shen（3 首）」+「专辑 · Nights · Su Wan（1 首）」；点标题行不高亮、回车不播放；双击 Night Train 后队列 8 首且顺序与列表一致；搜 `daylight`（单组 3 首）与 `morning`（1 首）保持平铺、提示行不带分组文案。回归全绿。
+> **M4 第七刀（2026-11-06 傍晚续）**：Opus 解码（`opusfile`）。
+> - vcpkg 清单加 `opusfile`（传递 `opus` + `libogg`，二者源码本机 `downloads/` 已有缓存，离线可装）；CMake `find_package(OpusFile CONFIG REQUIRED)` + 链接 `OpusFile::opusfile`。头文件是 `include/opus/opusfile.h`（**不在 include 根**，且与 TagLib 自带的 `opusfile.h` 同名，别写错）。
+> - `Decoder` 增加 `Kind::Opus`。不用 `op_open_file()`（只收 `const char*`，MSVC 按本地代码页打开，中文路径必挂），改用 `op_open_callbacks()` + 自定义 `OpusFileCallbacks` 包一层 `FILE*`（read / seek / tell / close，Windows 走 `_wfopen` / `_fseeki64` / `_ftelli64`）。
+> - 读取用 `op_read_float_stereo()`：Opus 解码输出固定 48 kHz，且它直接给交错 float32 立体声，所以在 `read_stereo()` 开头单独 return，跳过其它格式那套「单声道复制 / 多声道取前两路」的转换。
+> - 时长取 `op_pcm_total(of, -1)`，seek 用 `op_pcm_seek()`。`.ogg` / `.oga` 现在先按 Vorbis 试、失败再换 opusfile —— 不少源把 Opus 直接装进 `.ogg`；`.opus` 直接走 opusfile。
+> - 关闭路径的坑：`op_free()` 会回调 `close()` 关流，但 **`op_open_callbacks()` 失败时不会回调**（头文件写明）。用 `OpusStream{ FILE*, bool closed }` 记状态，失败分支自己关，`closed` 标记保证不会二次 `fclose`。
+> - 曲库扩展名白名单加 `.opus`（`supported_extensions()`），封面内嵌图白名单同步（`std::array` 大小 7 → 8，否则 C2078），两处文件对话框过滤器也补 `*.opus`。
+> - 验证：ffmpeg 用原生 opus 编码器（`-c:a opus -strict -2`，本机构建没有 libopus）生成 3 秒样本；`--audio-test` 对 `.opus` 与「Opus 装在 `.ogg` 里」两份都通过（时长 3000 ms、播放前进、暂停不动、seek 到 2097 ms、结尾 2993/3000）；`--library-test out/opus-test`（3 首中文名 `.opus`，满足 relocate 需要多文件的前置条件）元数据 / 增量 / relocate 全绿；便携模式实测列表显示「Opus 测试音 · music · opus-test · 0:03」，双击后播放栏 0:02 播放中 → 0:03 播完。
+> **M4 第八刀（2026-11-06 傍晚续）**：TagLib 静态链接的发布合规检查。
+> - `dumpbin -dependents out/bin/x64d/music.exe` 实证：导入表只有系统 DLL（KERNEL32 / USER32 / GDI32 / WINMM / IMM32 / ole32 / OLEAUT32 / VERSION / ADVAPI32 / SETUPAPI / SHELL32），SDL3、TagLib、opusfile、opus、ogg、harfbuzz、fontconfig、freetype、ICU、vulkan-loader、glslang、libpng、zlib、expat、brotli、bzip2 全部静态链接进 exe。
+> - **关键结论**：TagLib 是 `LGPL-2.1-only OR MPL-1.1` 双许可（`COPYING` 只有 LGPL 全文，`COPYING.MPL` 是 MPL-1.1，单独一个文件——只看 `copyright` 会漏掉 MPL 这条腿）。按 **MPL-1.1** 分支使用即可满足静态链接：MPL 是文件级 copyleft，不要求「让用户重新链接修改后的库」（那是 LGPL-2.1 §6 的义务）；本项目不修改 TagLib 源码，因此只需附 MPL 文本 + 注明源码出处。
+> - **真正的坑是 FreeType**：`FTL OR GPL-2.0-or-later` 双许可，由 fontconfig / harfbuzz 传递引入且确实静态进 exe。若被认定为 GPL 分支，整个 exe 都要 GPL 化。必须明确按 FTL 使用，并在文档中写 FTL 的致谢原文。
+> - 许可数据来源：vcpkg 的 `vcpkg.spdx.json` 里 `licenseDeclared` 全是 `NOASSERTION`（不可用），改从各 port 的 `vcpkg.json` 的 `license` 字段读；`vulkan-loader` / `glslang` / `pkgconf` 的 port 未填该字段，按上游公开许可登记并标为待复核。
+> - 落地：新增 `docs/third-party-licenses.md`（结论、依赖许可表、两条路径对比、FreeType 义务、发布检查清单、已知缺口）与 `tools/collect-licenses.sh`（从 `share/*/copyright` 收集 30 份许可证全文 + 补 TagLib 的 `COPYING.MPL`，输出到 `dist/LICENSES/` 与清单 `dist/LICENSES-MANIFEST.txt`；`dist/` 已加入 `.gitignore`，属发布产物），README 的依赖说明改为指向该文档。
+> 仍待做：（无）格式、曲库、播放数据、合规四条线均已闭环；后续原计划项只剩把 `LICENSE.txt` 的 `[year] [fullname]` 占位符补成真实信息，以及大曲库（10 万首）压测 —— 已在 M4 第九刀完成。
+
+> **M4 第九刀（2026-11-06 晚）**：大曲库（10 万首）压测与优化。
+> - **基线**：Debug `/Od` 加载 10 万首 JSON（约 40 MB）要 38 秒 —— 打点定位：解析 14.7s、字段 5.7s、排序 5.2s。Release 实际只要 1.5 秒，大头是 Debug 优化缺失 + MTd 调试堆。
+> - **构建侧**：新增 `x64-release` preset 与 `BUILD=x64-release bash out/build.sh`（SDK 的 `bin` 目录必须进 PATH，否则 CMake 探测 rc.exe 失败；winrt 头在 SDK 的 `cppwinrt/` 子目录，INCLUDE 要单独加）。`LibraryService.cpp` 单独开 `/O2`（`set_source_files_properties` + 从 Debug flags 去掉 `/RTC1`，二者互斥 D8016）—— 曲库加载是纯数据搬运，Debug 下也该秒开。
+> - **解析侧**：`read_json_file` 整块读入再 `json::parse(c_str() 版本)`——`operator>>` 逐字符穿流缓冲区慢一个量级；迭代器版本在 Debug 有调试检查反而更慢，必须用 `c_str()`。
+> - **聚合缓存**：`albums()` / `artists()` 原来每次调用全表扫 10 万首并排序，加 `aggregates_` 缓存 + `invalidate_aggregates()`（load / 增量扫描 / relocate 三处失效）。
+> - **UI**：vgui 列表本就是虚拟列表（只实例化可见行），10 万行建列表 116ms、滚动 60fps（帧打点 `[profile] N frames, max X ms`）。专辑页 2000 张卡要 739ms → **分批**：首批 120 张 + 提示行同排的「显示更多」按钮（放网格之后会被 grow=1 的网格盖住点不到，必须同行）；专辑详情页落地（标题/年份/时长/曲目列表 + 返回），卡片子控件 `set_input_enabled(0)` 让点击落在 PANEL 上；专辑/首页卡的 `CardTarget` 载荷统一 `shell.album_card_targets`（`unique_ptr`）随重建回收。
+> - **队列上限 `kMaxAutoQueue=2000`**：大列表双击不再整库入队，改为取「同一张专辑的连续段」（歌曲页按专辑排序，相邻同专辑即整碟）；超出上限只放点击那首。实测双击 Album 0000 首曲 → 队列恰好 50 首、自动连播到「播放结束」。
+> - **uitool 加 `dclick`**：跨进程的两次 `click` 各有 150ms 前台切换 + Sleep，SDL 的多击判定会失效（双击永远不触发）——同进程连发两对 down/up 解决。
+> - 实测（Release、便携模式）：启动加载 ~1.3s（parse 1037ms / fields 217ms / sort 51ms）；歌曲页 116ms、专辑页 15ms、详情 4ms、艺术家 4ms、搜索「album 1999」50 命中 27ms；`MUSIC_LIB_PROFILE=1` 输出各阶段打点。回归全绿（store / tag-samples / opus / 全量曲库 / 五格式音频 / 双配置 smoke）。
 
 ### M0：工程基础（2–3 天）
 
@@ -657,7 +742,7 @@ vulkan-memory-allocator、icu、harfbuzz[icu]、fontconfig、entt、clipper2
 
 - JSON 持久化：原子写入 + `.bak` 备份、`schema_version` 演进、损坏回退。
 - 增量扫描（`path + size + mtime`）与目录不可达保护。
-- 扫描线程池（2–4 线程）、封面 LRU 内存淘汰、Opus 解码（`opusfile` 依赖）。
+- 扫描线程池（2–4 线程）、封面纹理 LRU 淘汰（64 张上限）。
 - 歌曲/专辑/艺术家页面、搜索、排序。
 - 扫描进度与错误提示。
 
@@ -708,9 +793,10 @@ vulkan-memory-allocator、icu、harfbuzz[icu]、fontconfig、entt、clipper2
 
 ### 8.1 单元测试
 
-- 队列：插入、删除、重排、随机、上一首/下一首、循环边界。
-- 歌单：增删、去重、M3U 解析/导出、缺失文件。
-- 播放模式：顺序/循环/单曲/随机；随机不立即重复。
+- 队列：插入、删除、重排、随机、上一首/下一首、循环边界；随机一轮不重复与历史回退（`--store-test` 已覆盖）。
+- 歌单：增删、重命名、去重、收藏、中文名称与路径往返、历史上限、会话恢复、`.bak` 回退、队列内移动、M3U8 读写与相对路径解析/导出、换路径后歌单与历史与队列的批量改写（`--store-test` 已覆盖）。
+- 播放模式：顺序 / 列表循环 / 单曲循环 / 随机（不放回）。
+- 结尾判定：等设备尾部缓冲放完才进 Ended，并有停滞兜底；`--audio-test` 会断言位置到达 `duration - 60ms` 内。
 - 时间与字符串：毫秒格式化、长标题省略、Unicode 路径。
 - LRC：多时间戳、偏移、非法行、UTF-8/BOM。
 - EQ：滤波器系数、频响 sanity、参数平滑。
@@ -741,7 +827,7 @@ vulkan-memory-allocator、icu、harfbuzz[icu]、fontconfig、entt、clipper2
 | --- | --- |
 | UI 帧时间 | < 16.6 ms（复杂页面 < 25 ms） |
 | 音频回调 | < 2 ms（48 kHz / 256 帧） |
-| 封面纹理内存 | LRU 上限 128 MB（当前按 key 全缓存，LRU 淘汰待做） |
+| 封面纹理内存 | LRU 上限 64 张（256×256 RGBA ≈ 16 MB），播放栏封面常驻 |
 | 列表行对象 | 仅可视区域 + 少量缓冲 |
 | 启动时 DB 查询 | < 100 ms（先显示骨架，再异步加载） |
 | 扫描吞吐 | ≥ 300 文件/秒（SSD，读取元数据） |

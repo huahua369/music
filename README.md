@@ -2,11 +2,13 @@
 
 Windows 本地音乐播放器（开发中）。技术栈：C++23、SDL3、vgui（自研 GUI 库）。
 
-当前已完成窗口宿主、音频内核、M2 主界面与 M3 曲库（扫描 + JSON 持久化 + 真实标签 + 封面缓存）：七页导航（首页 / 歌曲 / 专辑 / 艺术家 / 歌单 / 队列 / 设置）、三段式播放栏、曲目右键菜单、明暗主题切换、键盘快捷键，可打开本地 WAV / MP3 / FLAC / OGG Vorbis 文件并播放、拖动进度、调节音量。M3 顶栏「扫描曲库」选择文件夹后，后台线程递归扫描，用 **TagLib** 读取真实标签（标题 / 艺术家 / 专辑 / 专辑艺术家 / 流派 / 年份 / 音轨号 / 碟号 / 时长 / 比特率），文件名启发式只补标签缺失的字段；歌曲/首页/专辑/艺术家页展示真实曲目，双击或右键菜单可播放。扫描结果按 `path + size + mtime` 增量更新并**持久化到 JSON 文件**，重启自动恢复。
+当前已完成窗口宿主、音频内核、M2 主界面与 M3 曲库（扫描 + JSON 持久化 + 真实标签 + 封面缓存）：七页导航（首页 / 歌曲 / 专辑 / 艺术家 / 歌单 / 队列 / 设置）、三段式播放栏、曲目右键菜单、明暗主题切换、键盘快捷键，可打开本地 WAV / MP3 / FLAC / OGG Vorbis / Opus 文件并播放、拖动进度、调节音量。M3 顶栏「扫描曲库」选择文件夹后，后台线程递归扫描，用 **TagLib** 读取真实标签（标题 / 艺术家 / 专辑 / 专辑艺术家 / 流派 / 年份 / 音轨号 / 碟号 / 时长 / 比特率），文件名启发式只补标签缺失的字段；歌曲/首页/专辑/艺术家页展示真实曲目，双击或右键菜单可播放。扫描结果按 `path + size + mtime` 增量更新并**持久化到 JSON 文件**，重启自动恢复。
 
 **封面**：TagLib 的 `complexProperties("PICTURE")` 统一提取内嵌图片（ID3v2 APIC / FLAC Picture / Vorbis METADATA_BLOCK_PICTURE / MP4 covr），无内嵌时回退同目录 `cover.jpg` / `folder.jpg` 等；解码后居中裁成正方形、缩放到 256×256 PNG 写入磁盘缓存。首页与专辑页的专辑卡、底部播放栏都显示真实封面，无封面时回退到标题哈希底色 + ♪ 占位。
 
-Opus 解码（需联网安装 `opusfile`）、搜索分组/防抖、扫描线程池、歌单与播放历史仍在后续里程碑。
+**M4 播放数据**：歌单（新建 / 重命名 / 删除 / 增删曲目 / 收藏）、播放历史（最近播放、播放次数）、播放现场恢复（队列、进度、音量、随机与循环模式）全部落在独立的 `playback.json`。首页「最近播放」显示真实历史，队列页显示真实标签与「下一首」预览，右键菜单可把曲目加入任意歌单或收藏。随机播放一轮内不重复，「上一首」按本轮历史回退；循环模式为「关 / 列表循环 / 单曲循环」三态，单曲循环在循环图标右侧亮起「1」角标。队列与歌单曲目都支持按住行拖拽排序（拖动时显示插入线），歌单页还可导入 / 导出 M3U8。
+
+五种解码格式已全部接通；下一项是 TagLib 静态链接的发布合规检查。
 
 ## 环境要求
 
@@ -31,9 +33,18 @@ vgui 位于 `third_party/vgui`，其嵌套子模块 `third_party/ovg` 也会一�
 ```powershell
 cmake --preset x64-debug
 cmake --build --preset x64-debug
+# Release（产物 out\bin\x64\music.exe，大曲库压测与发布用这个配置）
+cmake --preset x64-release
+cmake --build --preset x64-release
 ```
 
-首次配置会由 vcpkg manifest 自动安装 `sdl3[vulkan]`、`drlibs`、`stb`、`taglib`、`nlohmann-json`、`harfbuzz[icu]`、`fontconfig`、`vulkan` 等依赖，安装目录为 `out/vcpkg_installed`。`taglib` 已通过 `overrides` 锁定到本机缓存中的 2.0，离线即可安装。
+也可以用本机脚本：`bash out/build.sh`（Debug）或 `BUILD=x64-release bash out/build.sh`。首次配置 Release 前需单独跑一次 `cmake --preset x64-release`（要等 vcpkg 装依赖）。
+
+首次配置会由 vcpkg manifest 自动安装 `sdl3[vulkan]`、`drlibs`、`stb`、`taglib`、`nlohmann-json`、`opusfile`、`harfbuzz[icu]`、`fontconfig`、`vulkan` 等依赖，安装目录为 `out/vcpkg_installed`。`taglib` 已通过 `overrides` 锁定到本机缓存中的 2.0，离线即可安装。
+
+## 性能（10 万首曲库实测，Release）
+
+曲库 JSON（约 40 MB / 10 万首）启动加载约 1.5 秒（解析 ~1.0s + 字段 ~0.2s + 排序 ~0.1s）；歌曲页 10 万行建列表 116ms、滚动稳定 60fps（vgui 虚拟列表，只实例化可见行）；专辑页分批铺卡（首批 120 张 + 「显示更多」，15ms）；艺术家页 4ms；搜索 10 万首 27ms。双击歌曲只把**同一张专辑的连续段**（上限 2000 首）放进播放队列，不会把整个曲库塞进去。加载慢的问题主要出在 Debug 的 `/Od`，`LibraryService.cpp` 单独开了 `/O2`；`MUSIC_LIB_PROFILE=1` 环境变量可输出各阶段耗时打点。
 
 运行：
 
@@ -57,13 +68,18 @@ cmake --build --preset x64-debug
 - `Ctrl+O`：打开音频文件
 - `Ctrl+F`：聚焦搜索框
 - `Ctrl+L`：跳到队列页并定位当前播放
+- `Ctrl+Z`：撤销最近一次移除（队列 / 歌单曲目 / 整张歌单）
 - `Ctrl+T`：切换暗色 / 亮色主题
 - `Ctrl+Q`：退出
-- `Esc`：清空搜索 / 取消列表选择
+- `Esc`：清空搜索 / 取消列表选择（焦点在搜索框内时用顶栏「清除」按钮）
 
-曲目列表支持右键菜单：播放、下一首播放、添加到队列、从队列移除、复制文件路径、歌曲信息。队列行带真实文件路径，示例歌曲行只启用「歌曲信息」。
+曲目列表（歌曲页 / 队列页 / 歌单详情）支持右键菜单：播放、下一首播放、添加到队列、加入「我喜欢的音乐」、加入指定歌单、从队列移除、从歌单移除、复制文件路径、歌曲信息。列表行都带真实文件路径，标题与「艺术家 · 专辑 · 时长」优先取曲库标签，外部文件回退文件名。移除动作可以在撤销前用 `Ctrl+Z` 原位放回，删除歌单也能整份恢复（含曲目与 id）。
 
-当前支持 WAV、MP3、FLAC 与 OGG Vorbis（`.ogg` / `.oga`）。列表标题优先取音频标签，无标签时回退文件名；音量、位置与播放状态由底部播放栏实时显示。
+搜索框输入有 150ms 防抖（回车立即生效）：连续敲键只重建一次列表，结果按「标题命中 → 艺术家命中 → 专辑命中」排序，并在标题下方显示命中数量。命中较多（≥3 首且能归出多组或多首标题精确命中）时按专辑分组：标题与搜索词完全一致的先单独置顶为「精确匹配」，其余按「专辑 · 专辑名 · 艺术家（N 首）」分段，组内按碟号 / 音轨号排序；命中太少或只归出一组时保持平铺，避免标题行比曲目还多。分组标题行只是视觉分段，不可选中、双击也不会播放。
+
+歌单页可以新建 / 重命名 / 删除歌单、双击曲目播放整张歌单；队列页可清空队列或把当前队列另存为歌单。侧边栏「我的歌单」列出最近 6 个歌单，点击直接打开对应歌单。
+
+当前支持 WAV、MP3、FLAC、OGG Vorbis（`.ogg` / `.oga`）与 Opus（`.opus`；以 `.ogg` 结尾的 Opus 文件会自动识别）。音量、位置与播放状态由底部播放栏实时显示；播放栏标题与封面都按当前曲目路径回曲库取，标签读不到时回退解码器结果与文件名。
 
 ## 曲库数据与持久化
 
@@ -73,10 +89,32 @@ cmake --build --preset x64-debug
 - 便携模式：在程序目录放一个空的 `portable.flag`，数据改放 `.\data\library.json`。
 - 内容：`schema_version`、`saved_at`、`folders[]`、`tracks[]`；每首曲目含路径、标题、艺术家、专辑、专辑艺术家、流派、年份、音轨号、碟号、时长、`cover`、采样率、声道、比特率、文件大小、mtime 等字段。中文按 UTF-8 原样保存。
 - 封面缓存在 JSON 同级的 `covers/`：文件名是 `path + size + mtime` 的 FNV-1a 哈希（纯 ASCII），`tracks[].cover` 只存文件名而非绝对路径，方便整包迁移；文件变化会自动产生新 key。无封面写同名 `.none` 哨兵，避免每次扫描重复解析标签。专辑封面取该专辑内第一首带封面的曲目。
+- 封面**纹理**（GPU）另有 LRU 上限 64 张（约 16 MiB）：每次重建内容区递增一个轮次号，建完页面后回收「本轮没用到」的旧纹理；播放栏正在显示的封面单独用 key 钉住，永不回收。专辑页一次建出的卡片纹理还挂在控件上，不参与本轮回收，切页后自然回落。
 - 元数据由 TagLib 读取（ID3 / Vorbis Comment / RIFF INFO / FLAC 等），标签缺失的字段由文件名启发式补齐；时长等信息缺失时再由解码器兜底。
 - 写入采用「临时文件 → `.bak` 备份 → 原子替换」；主文件损坏时启动会自动回退到 `.bak`。
-- 增量判断按 `路径 + 文件大小 + mtime`：未变化文件直接复用旧记录、跳过解码；目录临时不可达（如移动硬盘断开）时保留记录并标记 `missing`，不会误清空曲库。
+- 增量判断按 `路径 + 文件大小 + mtime`：未变化文件直接复用旧记录、跳过解码（连封面 stat 都省掉）；目录临时不可达（如移动硬盘断开）时保留记录并标记 `missing`，不会误清空曲库。
+- `missing` 曲目在歌曲页 / 队列页 / 歌单详情里用琥珀色文字 + 「· 文件缺失」后缀标出，鼠标悬停显示完整路径；点播放不会真的去开解码器，而是提示「文件缺失，无法播放：<标题>」，当前播放项保持不变。设置页「曲库」卡片会统计「其中 N 首文件缺失」。
+- 缺失曲目可以「重新定位」：右键菜单里选「重新定位…」，指到文件的新位置即可。曲库记录会重新解析元数据与封面，同时把歌单、播放历史和上次的队列里的旧路径一起换掉，入库时间与播放次数保留；指到不存在的文件、非音频文件或已被其它记录占用的路径都会被拒绝并说明原因。
+- 扫描分两阶段：先串行枚举目录 + `stat` 建任务表，再由线程池（默认 `min(4, 硬件并发)`，文件数 <8 时单线程）并行读标签与生成封面。环境变量 `MUSIC_SCAN_THREADS=1` 可强制串行（机械盘限流或性能对比）。160 首带内嵌封面的 MP3 实测：串行 8.6s → 2 线程 4.7s → 4 线程 3.0s。
 - 设置页「曲库」区块可查看曲目数、目录数与数据文件位置。
+
+## 歌单、播放历史与播放恢复（M4）
+
+歌单 / 历史 / 播放现场与曲库分开存放，避免高频变更反复重写几万首曲目的 `library.json`：
+
+- 默认路径：`%APPDATA%\music\MusicPlayer\playback.json`；便携模式 `.\data\playback.json`（与 `library.json` 同目录）。
+- 沿用曲库的写入策略：nlohmann-json、`schema_version`、`.tmp` → `.bak` → 原子替换，主文件损坏自动回退 `.bak`，中文路径与名称按 UTF-8 原样写入。
+- 结构：`playlists[]`（`id` / `name` / `favorite` / `created_at` / `tracks[]` 路径）、`history[]`（`path` / `title` / `played_at` / `play_count`，最多 200 条、头部即最近播放）、`session`（`queue[]` / `current_index` / `position_ms` / `volume` / `shuffle` / `repeat` / `muted`）。
+- 内置「我喜欢的音乐」自动创建，不能重命名或删除。歌单只存曲目路径、不存元数据副本；曲库里没有的文件也能播放（标题回退文件名）。
+- 落盘时机：歌单 / 收藏 / 队列结构变化立即写入；播放进度、队列、音量、模式每 5 秒节流写入，并在退出时强制保存。`--smoke-test` 不读写用户数据文件。
+- 启动恢复：队列、当前曲目、音量、随机与循环模式立即恢复；默认**不自动出声**，按播放键（或空格）从上次保存的位置继续。手动切歌一律从头播放。`session.repeat` 写 0/1/2（关 / 列表 / 单曲），旧文件的 `1` 会被读成列表循环。
+- 随机播放一轮内不重复，播完一轮在开启循环时自动开始新一轮；「上一首」按本轮播放历史回退，而不是队列前一行。
+- 循环三态：关闭时播到队列末尾停止；列表循环回到队首；单曲循环原地重播，**不重复记播放历史**（避免挂机把播放次数刷爆）。
+- 拖拽排序：队列页和歌单详情都支持按住某一行拖动，松手处画出插入线；拖到列表空白处等于移到末尾。当前播放曲目跟着一起搬家，不会因为排序切歌。
+- M3U 导入导出（歌单页工具栏，作用于当前选中歌单）：导出写 UTF-8 + BOM 的 `.m3u8`，含 `#EXTM3U` 与 `#EXTINF`（艺术家 - 标题 + 时长，供其它播放器显示）；导入按播放列表所在目录解析相对路径，兼容 Windows 下存成 GBK 的 `.m3u`，并统计「导入 / 缺失 / 重复」。
+- 导出**优先写相对路径**：与列表文件在同一目录树内的曲目写成相对路径（分隔符统一为 `/`），整个音乐文件夹搬走或拷到另一台机器仍然打得开；跨盘或需要 `../..` 跳出时才退回绝对路径。保存对话框默认落在曲库目录，导出提示会说明这次是「相对路径，可整包搬移」还是「绝对路径，换机器需重新定位」。
+- 撤销移除（`Ctrl+Z`，只保留最近一次）：从队列或歌单移除的曲目按原索引放回；删除的歌单整份恢复（原 id、名称、曲目顺序），恢复后新建歌单不会撞号。队列页 / 歌单页的提示行与删除确认框都写明了这条快捷键。
+- 设置页「播放数据」区块可查看歌单数、历史条数、累计播放次数与数据文件位置。
 
 ## 测试
 
@@ -100,17 +138,27 @@ $env:SDL_AUDIODRIVER = 'dummy'
 .\out\bin\x64d\music.exe --library-test .\out
 ```
 
-测试产物为 `out/library-test.json`（含 `.bak` 备份）与 `out/covers/`，退出码 0 表示全部校验通过。自测会打印每首曲目的时长、年份、音轨号、碟号、比特率与专辑艺术家，并校验：所有曲目都有时长与音频参数；带封面的曲目都能读回 256×256 缩略图且 JSON 往返不丢；二次增量扫描不重复生成封面；中文文件名的同目录 `cover.png` 回退能正确提取与解码。
+测试产物为 `out/library-test.json`（含 `.bak` 备份）与 `out/covers/`，退出码 0 表示全部校验通过。自测会打印每首曲目的时长、年份、音轨号、碟号、比特率与专辑艺术家，并校验：所有曲目都有时长与音频参数；带封面的曲目都能读回 256×256 缩略图且 JSON 往返不丢；二次增量扫描不重复生成封面；中文文件名的同目录 `cover.png` 回退能正确提取与解码；「重新定位」把记录指向新路径后可读、入库时间不变，且拒绝不存在的文件、非音频文件与已被占用的路径。
 
-带中文标签的多格式样本在 `out/tag-samples/`（由 ffmpeg 生成，覆盖 MP3 / FLAC / OGG / WAV），用于验证标签读取与中文路径播放。其中 MP3 / FLAC 带内嵌封面（`out/cover-source.png` 生成的彩条图）；本机 ffmpeg 构建不支持 OGG 封面流，OGG / WAV 保持无封面，用于验证无封面哨兵与占位回退：
+带中文标签的多格式样本在 `out/tag-samples/`（由 ffmpeg 生成，覆盖 MP3 / FLAC / OGG / WAV），用于验证标签读取与中文路径播放。其中 MP3 / FLAC 带内嵌封面（`out/cover-source.png` 生成的彩条图）；本机 ffmpeg 构建不支持 OGG 封面流，OGG / WAV 保持无封面，用于验证无封面哨兵与占位回退。Opus 样本在 `out/opus-test/`（3 首中文名 `.opus`，用于 `relocate` 等需要多个文件的断言）：
 
 ```powershell
 .\out\bin\x64d\music.exe --library-test .\out\tag-samples
+.\out\bin\x64d\music.exe --library-test .\out\opus-test
 $env:SDL_AUDIODRIVER = 'dummy'
 .\out\bin\x64d\music.exe --audio-test .\out\tag-samples\中文 OGG.ogg
+.\out\bin\x64d\music.exe --audio-test .\out\test-tone.opus
 ```
 
-无窗口音频内核测试（播放 → 暂停 → seek → 停止）：
+无头 M4 播放数据自测（歌单 CRUD / 收藏 / 中文路径往返、历史去重与上限、会话恢复、`.bak` 回退、`schema_version` 拒绝、循环模式 0/1/2 往返、队列内移动、M3U8 读写与相对路径解析与相对路径导出、换路径后歌单/历史/队列的批量改写）：
+
+```powershell
+.\out\bin\x64d\music.exe --store-test
+```
+
+产物为 `out/store-test.json`，退出码 0 表示全部断言通过；`out/store-test-bak.json` 与 `out/store-test-future.json` 在测试结束时自动清理。
+
+无窗口音频内核测试（播放 → 暂停 → seek → 结尾判定 → 停止）。结尾判定会等设备把尾部缓冲放完，要求位置到达 `duration - 60ms` 以内且状态为 `ended`，防止「播完不切歌」回归：
 
 ```powershell
 $env:SDL_AUDIODRIVER = 'dummy'
@@ -150,11 +198,11 @@ cmake --build out/build/x64-debug --target music_icon_tool
 
 - 依赖清单位于 `vcpkg.json`，使用 baseline `45f9f39362a4c52e2b1fbe57b7e649db7f3d96d4`。
 - `CMakePresets.json` 通过 `VCPKG_ROOT` 使用 vcpkg 工具链，triplet 为 `x64-windows-static`。
-- 解码使用 `dr_wav` / `dr_mp3` / `dr_flac`（vcpkg 的 `drlibs`，header-only）与 `stb_vorbis`（vcpkg 的 `stb`，OGG Vorbis，流式 `FILE*` 读取，Windows 中文路径走 `_wfopen`）。
-- 音频标签使用 vcpkg 的 `TagLib::tag`。`vcpkg.json` 通过 `overrides` 把 taglib 锁在 **2.0**：该版本在本机 vcpkg 缓存中已有源码与二进制，可完全离线安装；baseline 默认的 2.3.1 需要联网下载源码。静态链接的 TagLib 为 LGPL-2.1/MPL，若将来闭源分发需评估改为动态链接。
-- 曲库持久化使用 vcpkg 的 `nlohmann-json`（单个 JSON 文件，原子写入 + `.bak` 备份），不依赖 SQLite。
+- 解码使用 `dr_wav` / `dr_mp3` / `dr_flac`（vcpkg 的 `drlibs`，header-only）、`stb_vorbis`（vcpkg 的 `stb`，OGG Vorbis）与 `OpusFile::opusfile`（vcpkg 的 `opusfile`，Opus）。三者都是流式读取，Windows 中文路径统一走 `_wfopen`：stb_vorbis 直接吃 `FILE*`，opusfile 则通过自定义 `OpusFileCallbacks`（read / seek / tell / close）包装 `FILE*`。
+- 音频标签使用 vcpkg 的 `TagLib::tag`。`vcpkg.json` 通过 `overrides` 把 taglib 锁在 **2.0**：该版本在本机 vcpkg 缓存中已有源码与二进制，可完全离线安装；baseline 默认的 2.3.1 需要联网下载源码。TagLib 是 `LGPL-2.1-only OR MPL-1.1` 双许可，静态链接时按 **MPL-1.1** 分支使用即可（无需提供可重链接的目标文件）；发布合规的完整结论、依赖许可表与检查清单见 `docs/third-party-licenses.md`，许可证全文用 `bash tools/collect-licenses.sh` 收集到 `dist/LICENSES/`。
+- 曲库与播放数据持久化都使用 vcpkg 的 `nlohmann-json`（各自一个 JSON 文件，原子写入 + `.bak` 备份），不依赖 SQLite；歌单 / 历史 / 播放现场在 `src/playback/PlaybackStore.cpp`。
 - 封面使用 vcpkg `stb` 端口的 `stb_image` / `stb_image_resize2` / `stb_image_write`，实现集中在 `src/library/CoverArt.cpp` 单个编译单元，并用 `STB_IMAGE_STATIC` 等宏改为内部链接——vgui 依赖的 `libovg` 已展开过 `stb_image_write`，否则会出现 LNK2005 重复符号。所有图片读写走内存 + `std::filesystem::path`，中文目录安全。
 - vgui 的 samples、editor kit、chart 和 install 在子目录集成时关闭，以缩短构建时间。
 - 构建时会把 vcpkg 的 fontconfig 配置复制到 `out/bin/x64d/fonts/`，程序启动时通过 `FONTCONFIG_FILE` 指向它。
 
-完整产品与技术规划见 [`docs/player-plan.md`](docs/player-plan.md)。
+完整产品与技术规划见 [`docs/player-plan.md`](docs/player-plan.md)；第三方许可证与发布合规见 [`docs/third-party-licenses.md`](docs/third-party-licenses.md)。
