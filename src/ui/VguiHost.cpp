@@ -5273,7 +5273,10 @@ void build_top_bar(vgui_context* ui, Shell& shell)
 	vgui_widget_set_background(top, kTopBar);
 
 	add_label(top, "music", 20.0f, kText);
-	add_label(top, "本地音乐库", 13.0f, kMuted);
+	// 品牌标签 grow 撑满中段：右侧按钮组（歌词/打开音频/扫描曲库）保持
+	// 靠右——搜索框移走前由它的 grow 1.0f 顶开，现在由这里接管。
+	vgui_widget* brand = add_label(top, "本地音乐库", 13.0f, kMuted);
+	vgui_widget_set_grow(brand, 1.0f);
 
 	// 搜索框已移入歌曲页（build_songs）：搜索是歌曲页的功能，放在全局
 	// 顶栏反而让人以为在别的页也能搜。
