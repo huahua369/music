@@ -85,6 +85,10 @@ cmake --build --preset x64-release
 
 **交叉淡化**：设置页可开启（默认关闭）并调 0.5–12 秒淡化时长。当前曲目临近结尾时，下一首提前淡入、本曲淡出，两首无缝重叠——走双 SDL 音频流混音，两首采样率不同（如 MP3 44.1 kHz → Opus 48 kHz）也能平滑过渡；均衡器对两路各自生效，转正后滤波状态无缝接管。随机模式会提前抽选下一首参与淡化（一轮内仍不重复）；单曲循环表现为无缝自我衔接，且不重复记播放历史。手动切歌 / seek / 停止会立即取消进行中的淡化。`--crossfade-test` 用两段不同采样率的正弦波验证无缝切歌、不经「结束」状态与第二首自然播完。
 
+**歌词页**（参考酷我音乐「歌词写真」）：点顶栏「歌词」、点播放栏封面或按 `L` 进入全屏沉浸页——隐藏顶栏与侧边栏，保留底部播放控制；左上角有 ← 箭头「返回主界面」，也可按 `Esc` 或再按 `L` 返回进入前的页面。左侧是大封面与曲目信息（曲库标签 → LRC `[ti:/ar:/al:]` → 解码器标题），右侧是随播放位置自动滚动的歌词：当前行放大变蓝、上下按距离渐隐，平滑推到视口中线；点击任意一行即 `seek` 到该句，手动滚动后暂停自动跟随 3 秒。无歌词时显示「暂无歌词」与放置说明，切歌（含交叉淡化转正）会自动换成对应文件。
+
+歌词文件按音频**同目录同名**查找 `.lrc`（兼容 `.LRC` 及 `Lyrics/`、`lyrics/` 子目录），支持 UTF-8 / UTF-8 BOM / GBK(CP936) / UTF-16LE、BE BOM、`[mm:ss.xx]` 与 `[mm:ss:xx]`、一行多个时间标签（含翻译双行）、`<mm:ss.xx>` 逐字增强标签降级为整行、以及 `[offset:±ms]` 整体时间校正；非法标签与乱序行会被忽略 / 稳定排序。`--lyrics-test` 覆盖以上解析与中文路径下的同目录查找。
+
 ## 曲库数据与持久化
 
 曲库不依赖数据库服务，全部保存在一个 JSON 文件中（使用 vcpkg 的 `nlohmann-json`，header-only）：
@@ -175,6 +179,14 @@ $env:SDL_AUDIODRIVER = 'dummy'
 $env:SDL_AUDIODRIVER = 'dummy'
 .\out\bin\x64d\music.exe --crossfade-test
 ```
+
+无头 LRC 自测（多时间标签 / `[offset:]` / 乱序稳定排序 / 逐字增强标签降级 / 空行间奏 / 百分秒与毫秒格式 / UTF-8 BOM、GBK、UTF-16LE BOM 三种编码 / 中文路径同目录 `.lrc` 查找与 `line_at` 边界）：
+
+```powershell
+.\out\bin\x64d\music.exe --lyrics-test
+```
+
+自测会在 `out/lyrics-test-media/` 造一对中文名假音频 + 歌词并**自动删除**，不会污染 `--library-test out` 的全量扫描。
 
 注意在 PowerShell 中单独设置 `SDL_AUDIODRIVER`。`cmd` 的 `set X=y &` 会把尾随空格带进变量，SDL 会报 `Audio target 'dummy ' not available`。
 

@@ -5,6 +5,7 @@
 #include "audio/Dsp.h"
 #include "library/CoverArt.h"
 #include "library/LibraryService.h"
+#include "library/Lyrics.h"
 #include "playback/PlayQueue.h"
 #include "playback/PlaybackStore.h"
 #include "playback/PlaylistIO.h"
@@ -1146,12 +1147,126 @@ int run_dsp_test()
 	return ok ? 0 : 1;
 }
 
+// 无头 M4 自测：LRC 多时间标签 / offset / 乱序 / 逐字标签 / 三种编码 /
+// 同目录 .lrc 查找。自测媒体文件必须删掉，否则 --library-test out 会扫到
+// 内容只有 "x" 的假音频而 FAILED。
+int run_lyrics_test()
+{
+	namespace ml = music::library;
+	namespace fs = std::filesystem;
+	bool ok = true;
+	auto check = [&](bool cond, const char* what)
+	{
+		if (!cond)
+		{
+			std::printf("[lyrics-test] FAIL: %s\n", what);
+			ok = false;
+		}
+	};
+
+	const std::string lrc =
+		"[ti:夜航]\n[ar:棱镜乐团]\n[al:霓虹夜航]\n[by:hua]\n"
+		"[offset:500]\n"
+		"[00:01.00][00:31.00]第一句\n"
+		"[00:05.50]第二<00:05.80>句\n"
+		"[00:03.00]乱序行\n"
+		"[00:09.00]\n"
+		"[length:3:45]\n[unknown:tag]\n"
+		"没有时间标签的一行\n";
+	const ml::Lyrics parsed = ml::parse_lrc(lrc);
+	check(parsed.title == "夜航" && parsed.artist == "棱镜乐团" &&
+		parsed.album == "霓虹夜航" && parsed.by == "hua", "metadata tags");
+	check(parsed.lines.size() == 5, "multi-timestamp + blank line count");
+	if (parsed.lines.size() == 5)
+	{
+		check(parsed.lines[0].time_ms == 500.0 && parsed.lines[0].text == "第一句",
+			"offset shifts timestamps earlier");
+		check(parsed.lines[1].time_ms == 2500.0 && parsed.lines[1].text == "乱序行",
+			"out-of-order lines are sorted");
+		check(parsed.lines[2].time_ms == 5000.0 && parsed.lines[2].text == "第二句",
+			"word-level tags are stripped");
+		check(parsed.lines[3].text.empty(), "instrumental blank line preserved");
+		check(parsed.lines[4].time_ms == 30500.0, "second timestamp of one line");
+	}
+	check(parsed.line_at(0.0) == ml::Lyrics::npos, "before first line is npos");
+	check(parsed.line_at(500.0) == 0 && parsed.line_at(2499.0) == 0,
+		"line_at holds until next timestamp");
+	check(parsed.line_at(2500.0) == 1, "line_at advances on exact timestamp");
+	check(parsed.line_at(999999.0) == 4, "line_at clamps to last line");
+
+	const ml::Lyrics frac = ml::parse_lrc("[01:02:50]百分秒\n[01:03.125]毫秒\n");
+	check(frac.lines.size() == 2 && frac.lines[0].time_ms == 62500.0 &&
+		frac.lines[1].time_ms == 63125.0, "centisecond / millisecond formats");
+
+	// UTF-8 BOM、GBK、UTF-16LE BOM 三种常见中文 LRC 文件编码。
+	const std::string utf8_bom = "\xEF\xBB\xBF[00:01.00]hello\n";
+	check(ml::parse_lrc(ml::decode_lyrics_bytes(utf8_bom)).lines.size() == 1 &&
+		ml::parse_lrc(ml::decode_lyrics_bytes(utf8_bom)).lines[0].text == "hello",
+		"UTF-8 BOM is stripped");
+	const std::string gbk = "[00:01.00]\xC4\xE3\xBA\xC3\n";
+	const std::string gbk_text = ml::decode_lyrics_bytes(gbk);
+	check(gbk_text.find("\xE4\xBD\xA0\xE5\xA5\xBD") != std::string::npos,
+		"GBK lyrics decode to UTF-8");
+	const std::u16string u16 = u"[00:01.00]中文\n";
+	std::string utf16;
+	utf16.push_back(static_cast<char>(0xFF));
+	utf16.push_back(static_cast<char>(0xFE));
+	for (const char16_t unit : u16)
+	{
+		utf16.push_back(static_cast<char>(unit & 0xFF));
+		utf16.push_back(static_cast<char>((unit >> 8) & 0xFF));
+	}
+	const ml::Lyrics wide = ml::parse_lrc(ml::decode_lyrics_bytes(utf16));
+	check(wide.lines.size() == 1 && wide.lines[0].text == "中文",
+		"UTF-16LE BOM lyrics decode");
+#if !defined(_WIN32)
+	(void)gbk_text;
+#endif
+
+	const fs::path media = fs::absolute("out/lyrics-test-media");
+	auto cleanup = [&]()
+	{
+		std::error_code e;
+		fs::remove_all(media, e);
+	};
+	cleanup();
+	{
+		std::error_code e;
+		fs::create_directories(media, e);
+		const fs::path audio = media / fs::path(u8"测试曲目.mp3");
+		const fs::path sidecar = media / fs::path(u8"测试曲目.lrc");
+		{
+			std::ofstream dummy(audio, std::ios::binary);
+			dummy << 'x';
+		}
+		{
+			std::ofstream out(sidecar, std::ios::binary);
+			out << "\xEF\xBB\xBF[00:01.00]第一行\n[00:02.00]第二行\n";
+		}
+		const std::string audio_utf8 = ml::path_to_utf8(audio);
+		const std::string found = ml::find_lyrics_file(audio_utf8);
+		check(!found.empty() && found == ml::path_to_utf8(sidecar),
+			"sidecar .lrc found beside audio (UTF-8 path)");
+		const ml::Lyrics loaded = ml::load_lyrics(audio_utf8);
+		check(loaded.lines.size() == 2 && loaded.lines[0].text == "第一行" &&
+			loaded.lines[1].text == "第二行" && !loaded.source.empty(),
+			"load_lyrics parses sidecar");
+		check(ml::load_lyrics("E:/不存在/无歌词.mp3").empty(),
+			"missing lyrics returns empty");
+	}
+	cleanup();
+
+	std::printf("[lyrics-test] %s\n", ok ? "ok" : "FAILED");
+	return ok ? 0 : 1;
+}
+
 int run_player(const std::vector<std::string>& args)
 {
 	bool smoke_test = false;
 	bool store_test = false;
 	bool dsp_test = false;
 	bool crossfade_test = false;
+	bool lyrics_test = false;
 	int smoke_frames = 120;
 	const char* audio_test_file = nullptr;
 	const char* open_file = nullptr;
@@ -1167,6 +1282,8 @@ int run_player(const std::vector<std::string>& args)
 			dsp_test = true;
 		else if (arg == "--crossfade-test")
 			crossfade_test = true;
+		else if (arg == "--lyrics-test")
+			lyrics_test = true;
 		else if (arg == "--frames" && i + 1 < args.size())
 			smoke_frames = std::atoi(args[++i].c_str());
 		else if (arg == "--audio-test" && i + 1 < args.size())
@@ -1181,6 +1298,8 @@ int run_player(const std::vector<std::string>& args)
 
 	if (crossfade_test)
 		return run_crossfade_test();
+	if (lyrics_test)
+		return run_lyrics_test();
 	if (store_test)
 		return run_store_test();
 	if (dsp_test)

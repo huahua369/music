@@ -722,6 +722,18 @@ vulkan-memory-allocator、icu、harfbuzz[icu]、fontconfig、entt、clipper2
 > - **UI**：设置页「播放」卡片：交叉淡化开关（切时提示行变文案+立即落盘）、时长滑杆 0.5–12 秒（0.5 步进，拖动走 5 秒节流）。单曲循环=淡出自己淡入自己（无缝循环）；随机模式预取的下一首参与淡化。
 > - **测试**：新增 `--crossfade-test`（内嵌 WAV 生成器）：440Hz@44.1k + 880Hz@48k 各 3 秒、1.5 秒淡化——断言转正时仍 Playing（无缝）、标题/时长/advance_path 已换、不经 Ended、第二首自然播完。UI 便携模式实测（30s+120s、8 秒淡化连拍）：alpha 到 0:30/0:30 时仍是「播放中」（自然结束必现「播放结束」），转正后 beta 显示 0:11（重叠已消耗 8s）——无缝链路实证。`--store-test` 加 crossfade 往返+钳制断言。回归全绿（crossfade/store/dsp/五格式 audio/smoke）。
 
+> **M4 第十二刀（2026-11-07 上午）**：歌词显示 / 全屏歌词页（参考酷我音乐）。
+> - **LRC 模块**：新增 `src/library/Lyrics.{h,cpp}`（无第三方依赖）。**整篇先解码再解析**——GBK 双字节第二字节可能落在 `[`、`:`、`]` 上，按原始字节找标签会切碎中文。编码探测：UTF-8 BOM / UTF-16LE、BE BOM（自写代理对合并）/ 合法 UTF-8 / 否则 Windows `MultiByteToWideChar(936)` → UTF-8。
+> - **语法覆盖**：`[ti:/ar:/al:/by:/offset:]` 元数据、`[mm:ss]` / `[mm:ss.xx]` / `[mm:ss:xx]` / `[mm:ss.xxx]`、一行多个时间标签（合唱/复用，也支持同时间戳翻译双行）、`<mm:ss.xx>` 逐字增强标签降级为整行、`[offset:+500]` 整体提前、空文本行（间奏）保留、`stable_sort` 处理乱序与重复。`line_at(ms)` 二分查最后一行 `time<=ms`，首行之前返回 npos（前奏不高亮成蓝色）。
+> - **文件查找**：音频同目录同名 `.lrc` / `.LRC` / `.Lrc`，另找 `Lyrics/`、`lyrics/` 子目录；全程 `path_from_utf8` / `path_to_utf8`（中文路径）；只按曲目路径缓存一份，切歌才重读盘。
+> - **页面骨架**：新增 `Page::Lyrics`（不进侧栏导航），`build_layout` 分流到 `build_lyrics_layout`——root = [header 64px, 主体, 播放栏]，**隐藏顶栏/侧栏但保留播放栏**（`refresh_player` 的所有控件引用因此仍有效）。`shell.content` 保持 nullptr，`pending_content_rebuild` 自然跳过，不会误清歌词行。进入/离开走 `pending_ui_rebuild` 整树重建（事件回调里销毁自己是崩溃源）。
+> - **左上角返回箭头**：新增 `IconKind::Back`（SDF 画的 ← 字形）+「返回主界面」标签；`Esc` 与 `L` 也可返回。入口三处：顶栏「歌词」按钮、播放栏封面点击（子 IMAGE 必须 `set_input_enabled(0)` 否则 PANEL 收不到 CLICK）、单键 `L`（`Ctrl+L` 仍是定位当前曲目）。返回目标是**进入前的页面**，不是写死首页。
+> - **滚动与高亮**：歌词行固定 46px，滚动面板上下各垫 `view_h/2 - row_h/2`，于是 `scroll_y = 当前行索引 × 46` 恒把当前行送到中线；每帧按 0.20 系数平滑插值并用 `content_h - view_h` 钳制。当前行 21px 蓝色、邻行 18/16px 逐级降 `opacity`，只在索引变化时整列重刷（约 2~4 秒一次，非逐帧开销）。`vgui_panel_set_scroll_listener` 区分用户滚动与程序化滚动（标志位屏蔽），手动滚动暂停跟随 3 秒。
+> - **交互**：点任意歌词行 `seek` 到该句；无歌词显示「暂无歌词 / 纯音乐，请欣赏」+ 放置说明；切歌（含交叉淡化转正）用 `snapshot.advance_path` 而非 UI 队列作 key，歌词跟得上引擎实际在播的文件。左侧大封面无封面时把 52px 占位音符缩到 100px `FIT_CONTAIN`（直接拉到 260px 会糊且偏心），有封面才 260px `FIT_COVER`。
+> - **坑**：滚动面板只设 background 透明仍会画默认边框（要 `make_flat`）；`vgui_widget_clear` 必须先于释放行回调载荷 `lyrics_targets`，否则 clear 过程里可能摸到悬垂指针；标题不用 LRC `[ti:]` 兜底会在起播瞬间从「夜航」跳成文件名。
+> - **测试**：新增 `--lyrics-test`（多时间标签 / offset / 乱序 / 逐字标签 / 三种编码 / 中文路径同目录查找 / `line_at` 边界），自测媒体自动删除以免污染 `--library-test out`。UI 便携实测：歌词页渲染、返回箭头 / `Esc` / `L` 三种返回、起播 0:10 蓝色高亮自动滚动、点歌词行 0:03→0:12、切歌换到 `lyric-b.lrc`、删掉 `.lrc` 后显示「暂无歌词」且无旧歌词残留、返回主界面后播放不中断。回归全绿（lyrics/store/dsp/crossfade/library/五格式 audio/smoke），Debug + Release 双配置 0 错误 0 警告。
+> 仍待做：睡眠定时、gapless、频谱、桌面歌词。
+
 > **M4 第九刀（2026-11-06 晚）**：大曲库（10 万首）压测与优化。
 > - **基线**：Debug `/Od` 加载 10 万首 JSON（约 40 MB）要 38 秒 —— 打点定位：解析 14.7s、字段 5.7s、排序 5.2s。Release 实际只要 1.5 秒，大头是 Debug 优化缺失 + MTd 调试堆。
 > - **构建侧**：新增 `x64-release` preset 与 `BUILD=x64-release bash out/build.sh`（SDK 的 `bin` 目录必须进 PATH，否则 CMake 探测 rc.exe 失败；winrt 头在 SDK 的 `cppwinrt/` 子目录，INCLUDE 要单独加）。`LibraryService.cpp` 单独开 `/O2`（`set_source_files_properties` + 从 Debug flags 去掉 `/RTC1`，二者互斥 D8016）—— 曲库加载是纯数据搬运，Debug 下也该秒开。

@@ -108,6 +108,8 @@ add_executable(music
     "src/library/MetadataReader.h"
     "src/library/CoverArt.cpp"
     "src/library/CoverArt.h"
+    "src/library/Lyrics.cpp"
+    "src/library/Lyrics.h"
     "src/library/LibraryService.cpp"
     "src/library/LibraryService.h"
     "src/ui/VguiHost.cpp"

@@ -7,6 +7,7 @@
 #include "audio/AudioEngine.h"
 #include "audio/Dsp.h"
 #include "library/LibraryService.h"
+#include "library/Lyrics.h"
 #include "playback/PlayQueue.h"
 #include "playback/PlaybackStore.h"
 #include "playback/PlaylistIO.h"
@@ -177,7 +178,7 @@ static void apply_app_icon(os_window* win)
 struct Shell;  // 前置声明：下方生成函数仅按引用使用 Shell
 enum class IconKind {
 	Home, Songs, Albums, Artists, List, Queue, Settings, Plus,
-	Shuffle, Prev, Play, Pause, Next, Repeat, Speaker
+	Shuffle, Prev, Play, Pause, Next, Repeat, Speaker, Back
 };
 
 struct IconCanvas {
@@ -383,6 +384,13 @@ static vgui_texture* make_glyph_icon(vgui_context* ui, IconKind kind)
 				d = std::min({ body, top, bot, edge, wave });
 				break;
 			}
+			case IconKind::Back: {
+				// 左向箭头：一条横杆 + 左侧三角箭头（歌词页返回主界面）。
+				const float shaft = sd_seg(fx, fy, 9.0f, 12.0f, 20.0f, 12.0f, 1.5f);
+				const float head = sd_triangle(fx, fy, 10.5f, 5.0f, 3.0f, 12.0f, 10.5f, 19.0f);
+				d = std::min(shaft, head);
+				break;
+			}
 			}
 			if (d < 1e8f)
 				c.set(fx, fy, std::clamp((aa - d) / (2.0f * aa), 0.0f, 1.0f));
@@ -466,7 +474,9 @@ const DemoTrack kDemoTracks[] = {
 	{ "霓虹", "棱镜乐团",      "霓虹夜航", "3:20" },
 	{ "信号", "林间信号",      "落日漫游", "4:50" },
 };
-enum class Page { Home, Songs, Albums, Artists, Playlists, Queue, Settings };
+// Lyrics 是全屏沉浸式页面：不进侧边栏导航（kNavPages），由顶栏「歌词」、
+// 播放栏封面点击或 L 键进入，左上角 ← 箭头返回进入前的页面。
+enum class Page { Home, Songs, Albums, Artists, Playlists, Queue, Settings, Lyrics };
 constexpr int kNavCount = 7;
 const Page kNavPages[kNavCount] = {
 	Page::Home, Page::Songs, Page::Albums, Page::Artists,
@@ -497,6 +507,14 @@ void fill_playlist_tracks(Shell& shell);
 void clear_search_or_selection(Shell& shell);
 void on_link_click(vgui_widget* w, const vgui_event* e, void* user);
 void on_card_click(vgui_widget* w, const vgui_event* e, void* user);
+
+// ---- 歌词页 ----
+void enter_lyrics(Shell& shell);
+void leave_lyrics(Shell& shell);
+void on_lyrics_entry_click(vgui_widget* w, const vgui_event* e, void* user);
+void build_lyrics_layout(vgui_context* ui, Shell& shell);
+void update_lyrics(Shell& shell, const music::audio::Snapshot& snap);
+constexpr float kLyricRowH = 46.0f;
 
 void configure_fontconfig()
 {
@@ -830,6 +848,39 @@ struct Shell {
 	vgui_widget* crossfade_sec_label = nullptr;
 	std::string shown_crossfade_sec;
 
+	// ---- 歌词页（全屏沉浸式，参考酷我音乐）----
+	// 数据只按曲目路径缓存一份；切歌（含交叉淡化转正）时重新读 .lrc。
+	// 控件随整棵 UI 重建，reset_ui_refs 会把下列指针全部置空并置
+	// lyrics_rows_dirty，由下一帧 update_lyrics 重新铺行。
+	Page lyrics_return_page = Page::Home;
+	vgui_texture* icon_back = nullptr;
+	vgui_widget* lyrics_scroll = nullptr;
+	vgui_widget* lyrics_top_pad = nullptr;
+	vgui_widget* lyrics_bottom_pad = nullptr;
+	vgui_widget* lyrics_hint = nullptr;
+	vgui_widget* lyrics_cover = nullptr;
+	vgui_widget* lyrics_title = nullptr;
+	vgui_widget* lyrics_artist = nullptr;
+	vgui_widget* lyrics_album = nullptr;
+	vgui_widget* lyrics_source = nullptr;
+	std::vector<vgui_widget*> lyrics_labels;
+	// 每行点击载荷（跳转到对应时间），随歌词行重建回收。
+	struct LyricTarget { Shell* shell; std::size_t index; };
+	std::vector<std::unique_ptr<LyricTarget>> lyrics_targets;
+	music::library::Lyrics lyrics;
+	std::string lyrics_path;
+	std::size_t lyrics_active = music::library::Lyrics::npos;
+	bool lyrics_rows_dirty = true;
+	float lyrics_view_h = 0.0f;
+	float lyrics_scroll_current = 0.0f;
+	bool lyrics_scroll_programmatic = false;
+	Uint64 lyrics_follow_at = 0;      // 用户手动滚动后的「恢复跟随」时刻
+	std::string shown_lyrics_title;
+	std::string shown_lyrics_artist;
+	std::string shown_lyrics_album;
+	std::string shown_lyrics_source;
+	std::string shown_lyrics_cover;
+
 	// ---- M4：歌单 / 播放历史 / 播放现场 ----
 	// 与 library.json 分开的 playback.json，跨页面与主题重建持久存在。
 	music::playback::PlaybackStore store;
@@ -1007,6 +1058,7 @@ static void create_icons(Shell& shell, vgui_context* ui)
 	shell.icon_next = make_glyph_icon(ui, IconKind::Next);
 	shell.icon_repeat = make_glyph_icon(ui, IconKind::Repeat);
 	shell.icon_speaker = make_glyph_icon(ui, IconKind::Speaker);
+	shell.icon_back = make_glyph_icon(ui, IconKind::Back);
 	shell.cover_placeholder = make_note_placeholder(ui);
 }
 
@@ -1708,6 +1760,8 @@ void refresh_player(Shell& shell)
 	push_next_to_engine(shell);
 	// 播放现场每 5 秒节流写盘；结构性变更由 persist_now() 立即落盘。
 	save_session(shell, snap, false);
+	// 歌词页：按引擎实际在播的文件刷新歌词、高亮与滚动（交叉淡化转正后同步）。
+	update_lyrics(shell, snap);
 }
 
 void pick_audio_file(Shell& shell)
@@ -4489,6 +4543,7 @@ void rebuild_content(Shell& shell)
 	case Page::Playlists: build_playlists(shell); break;
 	case Page::Queue:     build_queue(shell);  break;
 	case Page::Settings:  build_settings(shell); break;
+	case Page::Lyrics:    break;   // 全屏骨架由 build_lyrics_layout 负责
 	}
 	if (profile)
 		std::fprintf(stderr, "[profile] build page %d = %llums (%zu rows)\n",
@@ -4528,6 +4583,7 @@ void build_top_bar(vgui_context* ui, Shell& shell)
 	// 搜索框有输入时给一个显式的清除入口：Esc 在输入框里会被控件自己吃掉，
 	// 只靠快捷键容易让人觉得「清不掉」。
 	add_outlined_button(top, "清除", on_clear_search_click, &shell);
+	add_outlined_button(top, "歌词", on_lyrics_entry_click, &shell);
 	add_primary_button(top, "打开音频", on_open_click, &shell);
 	add_outlined_button(top, "扫描曲库", on_scan_click, &shell);
 }
@@ -4651,6 +4707,10 @@ void build_player_bar(vgui_context* ui, Shell& shell)
 	vgui_image_set_fit(shell.player_cover, VGUI_IMAGE_FIT_COVER);
 	vgui_widget_set_border(shell.player_cover, kTransparent, 0.0f);
 	vgui_widget_set_input_enabled(shell.player_cover, 0);
+	// 酷我式交互：点播放栏封面进入全屏歌词页。子 IMAGE 已关输入，
+	// PANEL 才收得到 CLICK。
+	vgui_widget_set_cursor(cover, VGUI_CURSOR_HAND);
+	vgui_widget_on_event(cover, on_lyrics_entry_click, &shell);
 
 	vgui_widget* info = vgui_widget_add(left, VGUI_PANEL, nullptr);
 	vgui_widget_set_layout(info, VGUI_LAYOUT_COLUMN);
@@ -4771,6 +4831,415 @@ void build_player_bar(vgui_context* ui, Shell& shell)
 	vgui_widget_on_value(shell.volume, on_volume_value, &shell);
 }
 
+// ---- 全屏歌词页（参考酷我音乐「歌词写真」）----
+// 结构与主界面不同：不画顶栏/侧边栏，root = [header(← 返回), 主体, 播放栏]。
+// 因此进入/离开必须整棵 UI 重建（pending_ui_rebuild），不能只 rebuild_content。
+
+void enter_lyrics(Shell& shell)
+{
+	if (shell.current_page == Page::Lyrics)
+		return;
+	shell.lyrics_return_page = shell.current_page;
+	shell.current_page = Page::Lyrics;
+	shell.pending_ui_rebuild = true;
+}
+
+void leave_lyrics(Shell& shell)
+{
+	if (shell.current_page != Page::Lyrics)
+		return;
+	shell.current_page = shell.lyrics_return_page == Page::Lyrics
+		? Page::Home : shell.lyrics_return_page;
+	shell.pending_ui_rebuild = true;
+}
+
+void on_lyrics_entry_click(vgui_widget* widget, const vgui_event* event, void* user)
+{
+	(void)widget;
+	if (!event || event->type != VGUI_EVENT_CLICK || !user)
+		return;
+	enter_lyrics(*static_cast<Shell*>(user));
+}
+
+void on_lyrics_back_click(vgui_widget* widget, const vgui_event* event, void* user)
+{
+	(void)widget;
+	if (!event || event->type != VGUI_EVENT_CLICK || !user)
+		return;
+	leave_lyrics(*static_cast<Shell*>(user));
+}
+
+void on_lyric_line_click(vgui_widget* widget, const vgui_event* event, void* user)
+{
+	(void)widget;
+	if (!event || event->type != VGUI_EVENT_CLICK || !user)
+		return;
+	const auto* target = static_cast<Shell::LyricTarget*>(user);
+	if (!target || !target->shell)
+		return;
+	Shell& shell = *target->shell;
+	if (target->index >= shell.lyrics.lines.size())
+		return;
+	const double at = std::max(0.0, shell.lyrics.lines[target->index].time_ms);
+	if (shell.audio)
+		shell.audio->seek(at);
+	shell.lyrics_follow_at = 0;   // 立即恢复自动跟随
+	show_notice(shell, "已跳转到所选歌词", 1400);
+}
+
+// 用户手动滚动后暂停自动跟随 3 秒；程序化滚动（每帧平滑推进）不算干预。
+void on_lyrics_scroll(vgui_widget* panel, float x, float y, void* user)
+{
+	(void)panel;
+	(void)x;
+	auto* shell = static_cast<Shell*>(user);
+	if (!shell || shell->lyrics_scroll_programmatic)
+		return;
+	shell->lyrics_follow_at = SDL_GetTicks() + 3000;
+	shell->lyrics_scroll_current = y;
+}
+
+// 上下留白 = 半个视口，配合「scroll_y = 当前行索引 × 行高」把当前行
+// 恒定停在中线；比按像素估算标签位置稳，也不受面板 padding 影响。
+vgui_widget* add_lyrics_pad(Shell& shell)
+{
+	vgui_widget* pad = vgui_widget_add(shell.lyrics_scroll, VGUI_PANEL, nullptr);
+	vgui_widget_set_size(pad, 0.0f,
+		std::max(0.0f, shell.lyrics_view_h * 0.5f - kLyricRowH * 0.5f));
+	make_flat(pad);
+	vgui_widget_set_input_enabled(pad, 0);
+	return pad;
+}
+
+void rebuild_lyrics_rows(Shell& shell)
+{
+	shell.lyrics_labels.clear();
+	shell.lyrics_top_pad = nullptr;
+	shell.lyrics_bottom_pad = nullptr;
+	if (!shell.lyrics_scroll)
+		return;
+	// 先销毁旧行再释放它们的回调载荷：控件可能在 clear 过程中仍持有
+	// LyricTarget*，反过来会留下悬垂指针。
+	vgui_widget_clear(shell.lyrics_scroll);
+	shell.lyrics_targets.clear();
+	const bool empty = shell.lyrics.empty();
+	if (shell.lyrics_hint)
+		vgui_widget_set_visible(shell.lyrics_hint, empty ? 1 : 0);
+	vgui_widget_set_visible(shell.lyrics_scroll, empty ? 0 : 1);
+	if (empty)
+		return;
+
+	shell.lyrics_top_pad = add_lyrics_pad(shell);
+	const std::size_t count = shell.lyrics.lines.size();
+	shell.lyrics_labels.reserve(count);
+	shell.lyrics_targets.reserve(count);
+	for (std::size_t i = 0; i < count; ++i)
+	{
+		const std::string& text = shell.lyrics.lines[i].text;
+		vgui_widget* row = vgui_widget_add(shell.lyrics_scroll, VGUI_PANEL, nullptr);
+		vgui_widget_set_layout(row, VGUI_LAYOUT_ROW);
+		vgui_widget_set_align_items(row, VGUI_ALIGN_CENTER);
+		vgui_widget_set_justify(row, VGUI_JUSTIFY_CENTER);
+		vgui_widget_set_size(row, 0.0f, kLyricRowH);
+		make_flat(row);
+		vgui_widget_set_cursor(row, VGUI_CURSOR_HAND);
+		vgui_widget* label = add_label(row,
+			text.empty() ? "· · ·" : text.c_str(), 16.0f, kMuted);
+		vgui_widget_set_grow(label, 1.0f);
+		vgui_widget_set_size(label, 0.0f, kLyricRowH);
+		vgui_widget_set_text_align(label, 0.5f, 0.5f);
+		// 子标签吃掉点击就没法 seek，输入必须关掉。
+		vgui_widget_set_input_enabled(label, 0);
+		shell.lyrics_labels.push_back(label);
+		auto target = std::make_unique<Shell::LyricTarget>(
+			Shell::LyricTarget{ &shell, i });
+		vgui_widget_on_event(row, on_lyric_line_click, target.get());
+		shell.lyrics_targets.push_back(std::move(target));
+	}
+	shell.lyrics_bottom_pad = add_lyrics_pad(shell);
+	vgui_panel_set_scroll_listener(shell.lyrics_scroll, on_lyrics_scroll, &shell);
+	vgui_panel_set_scroll(shell.lyrics_scroll, 0.0f, 0.0f);
+	shell.lyrics_scroll_current = 0.0f;
+}
+
+// 当前行放大变蓝，邻行按距离逐级降亮度/透明度，形成酷我那种上下渐隐。
+// 只在「当前行索引变化」时整列重刷（约每 2~4 秒一次），不是逐帧开销。
+void style_lyric_lines(Shell& shell, std::size_t active, bool leading)
+{
+	for (std::size_t i = 0; i < shell.lyrics_labels.size(); ++i)
+	{
+		vgui_widget* label = shell.lyrics_labels[i];
+		const int d = std::abs(static_cast<int>(i) - static_cast<int>(active));
+		float size = 15.0f;
+		vgui_color color = kMuted;
+		float opacity = 0.22f;
+		if (d == 0)
+		{
+			size = 21.0f;
+			color = leading ? kText : kAccent;
+			opacity = 1.0f;
+		}
+		else if (d == 1)
+		{
+			size = 18.0f;
+			color = kText;
+			opacity = 0.78f;
+		}
+		else if (d == 2)
+		{
+			size = 16.0f;
+			opacity = 0.55f;
+		}
+		else
+		{
+			opacity = std::max(0.12f, 0.38f - (d - 3) * 0.06f);
+		}
+		vgui_widget_set_font_size(label, size);
+		vgui_widget_set_text_color(label, color);
+		vgui_widget_set_opacity(label, opacity);
+	}
+}
+
+void update_lyrics(Shell& shell, const music::audio::Snapshot& snap)
+{
+	if (shell.current_page != Page::Lyrics)
+		return;
+
+	// 引擎的 advance_path 是「实际在播的文件」，交叉淡化转正后也会更新，
+	// 比只看 UI 队列更早反映切歌。
+	std::string path = snap.advance_path;
+	if (path.empty())
+		if (const auto* cur = shell.queue.current())
+			path = cur->path;
+	if (path != shell.lyrics_path)
+	{
+		shell.lyrics_path = path;
+		shell.lyrics = path.empty() ? music::library::Lyrics{}
+			: music::library::load_lyrics(path);
+		shell.lyrics_rows_dirty = true;
+		shell.lyrics_active = music::library::Lyrics::npos;
+		shell.lyrics_follow_at = 0;
+	}
+	if (shell.lyrics_rows_dirty && shell.lyrics_scroll)
+	{
+		shell.lyrics_scroll_programmatic = true;
+		rebuild_lyrics_rows(shell);
+		shell.lyrics_scroll_programmatic = false;
+		shell.lyrics_rows_dirty = false;
+	}
+
+	// 左侧唱片信息：曲库标签优先，回退到 LRC 元数据 / 解码器标题。
+	const music::library::Track* track =
+		path.empty() ? nullptr : shell.library.find_by_path(path);
+	std::string title = track && !track->title.empty()
+		? track->title : shell.lyrics.title;
+	// 曲库与 LRC 都没有标签时才回退解码器标题（无标签文件通常是文件名），
+	// 这样起播前后左侧标题不会从「夜航」突然跳成「lyric-a」。
+	if (title.empty())
+		title = snap.title;
+	if (title.empty())
+		title = "未在播放";
+	std::string artist = track && !track->artist.empty()
+		? track->artist : shell.lyrics.artist;
+	std::string album = track && !track->album.empty()
+		? track->album : shell.lyrics.album;
+	std::string source;
+	if (!shell.lyrics.source.empty())
+		source = "歌词：" + music::library::path_to_utf8(
+			music::library::path_from_utf8(shell.lyrics.source).filename());
+	else if (!path.empty())
+		source = "未找到同名 .lrc 歌词文件";
+	set_text(shell.lyrics_title, shell.shown_lyrics_title, title);
+	set_text(shell.lyrics_artist, shell.shown_lyrics_artist,
+		artist.empty() ? "未知艺术家" : artist);
+	set_text(shell.lyrics_album, shell.shown_lyrics_album, album);
+	set_text(shell.lyrics_source, shell.shown_lyrics_source, source);
+
+	const std::string cover_key = track ? track->cover : std::string();
+	if (shell.lyrics_cover && shell.shown_lyrics_cover != cover_key)
+	{
+		shell.shown_lyrics_cover = cover_key;
+		vgui_texture* tex = cover_texture(shell, cover_key);
+		vgui_image_set_texture(shell.lyrics_cover,
+			tex ? tex : shell.cover_placeholder);
+		vgui_image_set_tint(shell.lyrics_cover,
+			tex ? static_cast<vgui_color>(0xFFFFFFFFu) : kAccent);
+		// 占位音符纹理是给 52px 播放栏画的，直接拉到 260px 会糊且偏心；
+		// 无封面时缩小到 100px 并居中，有真实封面才铺满整块。
+		const float side = tex ? 260.0f : 100.0f;
+		vgui_widget_set_size(shell.lyrics_cover, side, side);
+		vgui_image_set_fit(shell.lyrics_cover,
+			tex ? VGUI_IMAGE_FIT_COVER : VGUI_IMAGE_FIT_CONTAIN);
+	}
+
+	if (!shell.lyrics_scroll)
+		return;
+	float view_h = 0.0f;
+	vgui_widget_get_rect(shell.lyrics_scroll, nullptr, nullptr, nullptr, &view_h);
+	if (view_h > 1.0f && std::fabs(view_h - shell.lyrics_view_h) > 0.5f)
+	{
+		shell.lyrics_view_h = view_h;
+		const float pad = std::max(0.0f, view_h * 0.5f - kLyricRowH * 0.5f);
+		if (shell.lyrics_top_pad)
+			vgui_widget_set_size(shell.lyrics_top_pad, 0.0f, pad);
+		if (shell.lyrics_bottom_pad)
+			vgui_widget_set_size(shell.lyrics_bottom_pad, 0.0f, pad);
+	}
+	if (shell.lyrics.empty())
+		return;
+
+	const std::size_t at = shell.lyrics.line_at(snap.position_ms);
+	const bool leading = at == music::library::Lyrics::npos;
+	const std::size_t shown = leading ? 0 : at;
+	if (shown != shell.lyrics_active)
+	{
+		shell.lyrics_active = shown;
+		style_lyric_lines(shell, shown, leading);
+	}
+	if (SDL_GetTicks() < shell.lyrics_follow_at)
+		return;
+
+	float content_h = 0.0f;
+	vgui_panel_get_content_size(shell.lyrics_scroll, nullptr, &content_h);
+	const float max_scroll = std::max(0.0f, content_h - shell.lyrics_view_h);
+	const float target = std::min(
+		static_cast<float>(shown) * kLyricRowH, max_scroll);
+	float next = shell.lyrics_scroll_current +
+		(target - shell.lyrics_scroll_current) * 0.20f;
+	if (std::fabs(target - next) < 0.6f)
+		next = target;
+	if (std::fabs(next - shell.lyrics_scroll_current) < 0.05f)
+		return;
+	shell.lyrics_scroll_current = next;
+	shell.lyrics_scroll_programmatic = true;
+	vgui_panel_set_scroll(shell.lyrics_scroll, 0.0f, next);
+	shell.lyrics_scroll_programmatic = false;
+}
+
+void build_lyrics_layout(vgui_context* ui, Shell& shell)
+{
+	vgui_widget* root = vgui_root(ui);
+
+	// 顶部：左上角返回箭头（用户要求的入口）+ 快捷键提示。
+	vgui_widget* header = vgui_widget_add(root, VGUI_PANEL, nullptr);
+	vgui_widget_set_layout(header, VGUI_LAYOUT_ROW);
+	vgui_widget_set_align_items(header, VGUI_ALIGN_CENTER);
+	vgui_widget_set_size(header, 0.0f, 64.0f);
+	vgui_widget_set_padding(header, 24.0f, 0.0f, 28.0f, 0.0f);
+	vgui_widget_set_gap(header, 12.0f);
+	vgui_widget_set_background(header, kPlayerBar);
+
+	IconButton back = add_icon_button(header, shell.icon_back,
+		38.0f, 38.0f, 20.0f, pick(0xFF232C3E, 0xFFE4EBF8), kText, 10.0f);
+	vgui_widget_set_cursor(back.box, VGUI_CURSOR_HAND);
+	vgui_widget_on_event(back.box, on_lyrics_back_click, &shell);
+	add_label(header, "返回主界面", 14.0f, kText);
+	vgui_widget* spacer = vgui_widget_add(header, VGUI_PANEL, nullptr);
+	vgui_widget_set_grow(spacer, 1.0f);
+	make_flat(spacer);
+	vgui_widget_set_input_enabled(spacer, 0);
+	add_label(header, "Esc / L 返回 · 点击歌词可跳转", 12.0f, kMuted);
+
+	vgui_widget* stage = vgui_widget_add(root, VGUI_PANEL, nullptr);
+	vgui_widget_set_layout(stage, VGUI_LAYOUT_ROW);
+	vgui_widget_set_align_items(stage, VGUI_ALIGN_STRETCH);
+	vgui_widget_set_grow(stage, 1.0f);
+	vgui_widget_set_padding(stage, 48.0f, 12.0f, 48.0f, 26.0f);
+	vgui_widget_set_gap(stage, 56.0f);
+	vgui_widget_set_background(stage, kBackground);
+
+	// 左侧：唱片封面 + 曲目信息。
+	vgui_widget* left = vgui_widget_add(stage, VGUI_PANEL, nullptr);
+	vgui_widget_set_layout(left, VGUI_LAYOUT_COLUMN);
+	vgui_widget_set_align_items(left, VGUI_ALIGN_CENTER);
+	vgui_widget_set_justify(left, VGUI_JUSTIFY_CENTER);
+	vgui_widget_set_size(left, 300.0f, 0.0f);
+	vgui_widget_set_gap(left, 12.0f);
+	make_flat(left);
+	vgui_widget* top_flex = vgui_widget_add(left, VGUI_PANEL, nullptr);
+	vgui_widget_set_grow(top_flex, 1.0f);
+	make_flat(top_flex);
+
+	vgui_widget* cover_box = vgui_widget_add(left, VGUI_PANEL, nullptr);
+	vgui_widget_set_layout(cover_box, VGUI_LAYOUT_COLUMN);
+	vgui_widget_set_align_items(cover_box, VGUI_ALIGN_CENTER);
+	vgui_widget_set_justify(cover_box, VGUI_JUSTIFY_CENTER);
+	vgui_widget_set_size(cover_box, 260.0f, 260.0f);
+	vgui_widget_set_rounding(cover_box, 20.0f);
+	vgui_widget_set_background(cover_box, kCard);
+	shell.lyrics_cover = vgui_widget_add(cover_box, VGUI_IMAGE, nullptr);
+	// 初始按「无封面」画：占位音符是 52px 纹理，缩到 100px 才清晰。
+	vgui_widget_set_size(shell.lyrics_cover, 100.0f, 100.0f);
+	vgui_widget_set_rounding(shell.lyrics_cover, 20.0f);
+	vgui_image_set_texture(shell.lyrics_cover, shell.cover_placeholder);
+	vgui_image_set_tint(shell.lyrics_cover, kAccent);
+	vgui_image_set_fit(shell.lyrics_cover, VGUI_IMAGE_FIT_CONTAIN);
+	vgui_widget_set_border(shell.lyrics_cover, kTransparent, 0.0f);
+	vgui_widget_set_input_enabled(shell.lyrics_cover, 0);
+	shell.shown_lyrics_cover.clear();
+
+	shell.lyrics_title = add_label(left, "未在播放", 23.0f, kText);
+	vgui_widget_set_max_size(shell.lyrics_title, 300.0f, 0.0f);
+	vgui_widget_set_text_align(shell.lyrics_title, 0.5f, 0.5f);
+	shell.lyrics_artist = add_label(left, "未知艺术家", 15.0f, kMuted);
+	vgui_widget_set_max_size(shell.lyrics_artist, 300.0f, 0.0f);
+	vgui_widget_set_text_align(shell.lyrics_artist, 0.5f, 0.5f);
+	shell.lyrics_album = add_label(left, "", 13.0f, kMuted);
+	vgui_widget_set_max_size(shell.lyrics_album, 300.0f, 0.0f);
+	vgui_widget_set_text_align(shell.lyrics_album, 0.5f, 0.5f);
+	shell.lyrics_source = add_label(left, "", 12.0f, kMuted);
+	vgui_widget_set_max_size(shell.lyrics_source, 300.0f, 0.0f);
+	vgui_widget_set_text_align(shell.lyrics_source, 0.5f, 0.5f);
+	add_label(left, "点击歌词行可跳转到对应时间", 12.0f, kMuted);
+	vgui_widget* bottom_flex = vgui_widget_add(left, VGUI_PANEL, nullptr);
+	vgui_widget_set_grow(bottom_flex, 1.0f);
+	make_flat(bottom_flex);
+
+	// 右侧：可滚动歌词，当前行由 update_lyrics 平滑推到中线。
+	vgui_widget* right = vgui_widget_add(stage, VGUI_PANEL, nullptr);
+	vgui_widget_set_layout(right, VGUI_LAYOUT_COLUMN);
+	vgui_widget_set_align_items(right, VGUI_ALIGN_STRETCH);
+	vgui_widget_set_grow(right, 1.0f);
+	make_flat(right);
+
+	shell.lyrics_scroll = vgui_widget_add(right, VGUI_PANEL, nullptr);
+	vgui_widget_set_layout(shell.lyrics_scroll, VGUI_LAYOUT_COLUMN);
+	vgui_widget_set_align_items(shell.lyrics_scroll, VGUI_ALIGN_STRETCH);
+	vgui_widget_set_grow(shell.lyrics_scroll, 1.0f);
+	vgui_widget_set_gap(shell.lyrics_scroll, 0.0f);
+	make_flat(shell.lyrics_scroll);
+	vgui_panel_set_scrollable(shell.lyrics_scroll, 0, 1);
+	vgui_panel_set_scrollbar_size(shell.lyrics_scroll, 0.0f, 0.5f, 0.0f);
+	vgui_panel_set_scroll_listener(shell.lyrics_scroll, on_lyrics_scroll, &shell);
+
+	shell.lyrics_hint = vgui_widget_add(right, VGUI_PANEL, nullptr);
+	vgui_widget_set_layout(shell.lyrics_hint, VGUI_LAYOUT_COLUMN);
+	vgui_widget_set_align_items(shell.lyrics_hint, VGUI_ALIGN_CENTER);
+	vgui_widget_set_justify(shell.lyrics_hint, VGUI_JUSTIFY_CENTER);
+	vgui_widget_set_grow(shell.lyrics_hint, 1.0f);
+	vgui_widget_set_gap(shell.lyrics_hint, 12.0f);
+	make_flat(shell.lyrics_hint);
+	vgui_widget* h1 = add_label(shell.lyrics_hint, "暂无歌词", 24.0f, kText);
+	vgui_widget_set_text_align(h1, 0.5f, 0.5f);
+	vgui_widget* h2 = add_label(shell.lyrics_hint,
+		"把与歌曲同名的 .lrc 放在音频同目录即可显示 · 纯音乐，请欣赏",
+		14.0f, kMuted);
+	vgui_widget_set_text_align(h2, 0.5f, 0.5f);
+	vgui_widget* h3 = add_label(shell.lyrics_hint,
+		"支持 UTF-8 / GBK / UTF-16、多时间标签、翻译双行与 offset 校正",
+		12.0f, kMuted);
+	vgui_widget_set_text_align(h3, 0.5f, 0.5f);
+	vgui_widget_set_visible(shell.lyrics_hint, 0);
+
+	// 播放控制始终保留，refresh_player 的所有控件引用因此依旧有效。
+	build_player_bar(ui, shell);
+	shell.lyrics_view_h = 0.0f;
+	shell.lyrics_rows_dirty = true;
+	shell.lyrics_active = music::library::Lyrics::npos;
+	shell.lyrics_scroll_current = 0.0f;
+	shell.lyrics_follow_at = 0;
+}
+
 void build_layout(vgui_context* ui, Shell& shell)
 {
 	vgui_widget* root = vgui_root(ui);
@@ -4778,6 +5247,15 @@ void build_layout(vgui_context* ui, Shell& shell)
 	vgui_widget_set_align_items(root, VGUI_ALIGN_STRETCH);
 	vgui_widget_set_gap(root, 0.0f);
 	vgui_widget_set_background(root, kBackground);
+
+	// 歌词页是另一套骨架（无顶栏/侧栏），单独走一条构建路径；
+	// shell.content 保持 nullptr，避免 pending_content_rebuild 去清一个
+	// 并不存在的控件（那样会连带销毁歌词行）。
+	if (shell.current_page == Page::Lyrics)
+	{
+		build_lyrics_layout(ui, shell);
+		return;
+	}
 
 	build_top_bar(ui, shell);
 
@@ -4846,6 +5324,30 @@ void reset_ui_refs(Shell& shell)
 	shell.playlist_list = nullptr;
 	shell.playlist_tracks = nullptr;
 	shell.playlist_name = nullptr;
+
+	// 歌词页整棵树一起销毁：控件指针与行载荷必须全部失效，下一帧由
+	// update_lyrics 按 lyrics_rows_dirty 重新铺行。
+	shell.lyrics_scroll = nullptr;
+	shell.lyrics_top_pad = nullptr;
+	shell.lyrics_bottom_pad = nullptr;
+	shell.lyrics_hint = nullptr;
+	shell.lyrics_cover = nullptr;
+	shell.lyrics_title = nullptr;
+	shell.lyrics_artist = nullptr;
+	shell.lyrics_album = nullptr;
+	shell.lyrics_source = nullptr;
+	shell.lyrics_labels.clear();
+	shell.lyrics_targets.clear();
+	shell.lyrics_rows_dirty = true;
+	shell.lyrics_active = music::library::Lyrics::npos;
+	shell.lyrics_view_h = 0.0f;
+	shell.lyrics_scroll_current = 0.0f;
+	shell.lyrics_follow_at = 0;
+	shell.shown_lyrics_title.clear();
+	shell.shown_lyrics_artist.clear();
+	shell.shown_lyrics_album.clear();
+	shell.shown_lyrics_source.clear();
+	shell.shown_lyrics_cover.clear();
 
 	// 菜单不在 root 下，vgui_widget_clear(root) 不会回收它。
 	if (shell.track_menu)
@@ -5000,6 +5502,12 @@ struct VguiHost::Impl {
 			apply_search(self->shell);   // 回车立即出结果，不用等防抖
 			return 1;
 		}
+		if (key == VGUI_KEY_ESCAPE &&
+			self->shell.current_page == Page::Lyrics)
+		{
+			leave_lyrics(self->shell);
+			return 1;
+		}
 		if (key == VGUI_KEY_ESCAPE)
 		{
 			clear_search_or_selection(self->shell);
@@ -5010,6 +5518,15 @@ struct VguiHost::Impl {
 		// 焦点在输入框、滑块或按钮上时，vgui 会让控件先消费这些键，
 		// 事件不会走到这里，因此不会与输入/拖动冲突。
 		const bool ctrl = (mods & VGUI_MOD_CTRL) != 0;
+		if (!ctrl && (key == 'l' || key == 'L'))
+		{
+			// L 是歌词页开关；Ctrl+L 仍是「定位当前曲目」。
+			if (self->shell.current_page == Page::Lyrics)
+				leave_lyrics(self->shell);
+			else
+				enter_lyrics(self->shell);
+			return 1;
+		}
 		if (!ctrl && key == ' ')
 		{
 			toggle_playback(self->shell);
