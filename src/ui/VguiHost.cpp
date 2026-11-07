@@ -44,6 +44,7 @@ namespace {
 // 这些颜色是**可变**全局：切主题时由 apply_palette() 重写。控件颜色在创建时
 // 就烘进去了，无法逐控件刷新，所以切换主题后必须重建整棵 UI（见 rebuild_ui）。
 bool g_dark_theme = true;
+int g_theme_index = 0;
 vgui_color kBackground  = 0xFF0F1218;
 vgui_color kTopBar      = 0xFF12161E;
 vgui_color kSideBar     = 0xFF141924;
@@ -61,38 +62,44 @@ constexpr vgui_color kTransparent = 0x00000000;  // PANEL：不绘制背景
 constexpr vgui_color kInvisible   = 0x00FFFFFF;  // BUTTON：非 0 才覆盖主题底色，alpha=0 实现真透明
 constexpr vgui_color kWhite       = 0xFFFFFFFF;
 
-// 深/浅两套取值；Light 来自 04-design-tokens.png 的 Light mode。
-void apply_palette(bool dark)
+// 配色主题表（M2 只有明暗两套；现在扩展到六套）。dark 标记决定 pick()
+// 取哪一列：新主题全部走深色列——它们的文字/悬浮 tint 都是中性偏暗色，
+// 与各主题的强调色（accent/selection 全局）组合即可成立。
+struct ThemePalette {
+	const char* name;
+	bool dark;
+	vgui_color background, top_bar, side_bar, player_bar, card;
+	vgui_color text, muted, accent, selection, hover_bg, border;
+};
+
+constexpr ThemePalette kThemes[] = {
+	//                bg         top        side       bar        card       text       muted      accent     selection  hover      border
+	{ "暗色", true, 0xFF0F1218, 0xFF12161E, 0xFF141924, 0xFF171C27, 0xFF151A24, 0xFFE8EBF2, 0xFF98A2B6, 0xFF4C8DFF, 0xFF243B66, 0xFF232C3D, 0xFF232936 },
+	// Light 来自 04-design-tokens.png 的 Light mode。
+	{ "亮色", false, 0xFFF5F7FB, 0xFFFFFFFF, 0xFFEDF1F8, 0xFFFFFFFF, 0xFFFFFFFF, 0xFF1A2233, 0xFF667085, 0xFF2F6FED, 0xFFDCE7FF, 0xFFE4EBF8, 0xFFD8DEE9 },
+	{ "深空蓝", true, 0xFF0B1220, 0xFF0E1626, 0xFF101A2C, 0xFF121D30, 0xFF0F1928, 0xFFE2EAF6, 0xFF8CA0BC, 0xFF3FC6E4, 0xFF16394E, 0xFF16273C, 0xFF1D2B40 },
+	{ "森林绿", true, 0xFF0E1512, 0xFF111A15, 0xFF132019, 0xFF15241B, 0xFF121D16, 0xFFE4EDE6, 0xFF94A89B, 0xFF5BC98C, 0xFF1F4030, 0xFF1A2B20, 0xFF223428 },
+	{ "暗紫", true, 0xFF120F1A, 0xFF16121F, 0xFF191425, 0xFF1C1729, 0xFF171223, 0xFFEAE5F4, 0xFFA296B8, 0xFFA97FF5, 0xFF3A2A5C, 0xFF241C36, 0xFF2C2340 },
+	{ "曜石黑", true, 0xFF000000, 0xFF050505, 0xFF070707, 0xFF0A0A0A, 0xFF080808, 0xFFEDEDED, 0xFF8F8F8F, 0xFFFFB13D, 0xFF3D2E14, 0xFF161616, 0xFF1F1F1F },
+};
+constexpr int kThemeCount = static_cast<int>(std::size(kThemes));
+
+void apply_palette(int index)
 {
-	g_dark_theme = dark;
-	if (dark)
-	{
-		kBackground = 0xFF0F1218;
-		kTopBar     = 0xFF12161E;
-		kSideBar    = 0xFF141924;
-		kPlayerBar  = 0xFF171C27;
-		kCard       = 0xFF151A24;
-		kText       = 0xFFE8EBF2;
-		kMuted      = 0xFF98A2B6;
-		kAccent     = 0xFF4C8DFF;
-		kSelection  = 0xFF243B66;
-		kHoverBg    = 0xFF232C3D;
-		kBorder     = 0xFF232936;
-	}
-	else
-	{
-		kBackground = 0xFFF5F7FB;
-		kTopBar     = 0xFFFFFFFF;
-		kSideBar    = 0xFFEDF1F8;
-		kPlayerBar  = 0xFFFFFFFF;
-		kCard       = 0xFFFFFFFF;
-		kText       = 0xFF1A2233;
-		kMuted      = 0xFF667085;
-		kAccent     = 0xFF2F6FED;
-		kSelection  = 0xFFDCE7FF;
-		kHoverBg    = 0xFFE4EBF8;
-		kBorder     = 0xFFD8DEE9;
-	}
+	g_theme_index = std::clamp(index, 0, kThemeCount - 1);
+	const ThemePalette& t = kThemes[g_theme_index];
+	g_dark_theme = t.dark;
+	kBackground = t.background;
+	kTopBar     = t.top_bar;
+	kSideBar    = t.side_bar;
+	kPlayerBar  = t.player_bar;
+	kCard       = t.card;
+	kText       = t.text;
+	kMuted      = t.muted;
+	kAccent     = t.accent;
+	kSelection  = t.selection;
+	kHoverBg    = t.hover_bg;
+	kBorder     = t.border;
 }
 
 // 按当前主题二选一，省得每个色值都写一遍 if。
@@ -757,6 +764,9 @@ struct Shell {
 	music::audio::AudioEngine* audio = nullptr;
 	vgui_context* ui = nullptr;          // 供主题切换重建整棵 UI 用
 	bool dark = true;
+	int theme_index = 0;   // kThemes 下标（外观卡片按钮 + Ctrl+T 循环）
+	// 主题按钮回调载荷，随设置页重建回收。
+	std::vector<std::unique_ptr<std::pair<Shell*, int>>> theme_targets;
 	bool pending_ui_rebuild = false;     // 延迟到下一帧重建，避免在事件回调里销毁控件
 	bool pending_content_rebuild = false; // 只重建内容区（歌单/收藏等数据变化后）
 
@@ -4554,23 +4564,39 @@ void build_queue(Shell& shell)
 
 // 主题切换：只改调色板 + 请求重建。真正的销毁/重建推迟到下一帧（见 frame），
 // 因为此刻仍在 SWITCH 的事件回调里，直接销毁整棵 UI 会 use-after-free。
-void toggle_theme(Shell& shell)
+// 应用主题选择：调色板、外观偏好持久化、整树重建。Ctrl+T 与设置页共用。
+void apply_theme_choice(Shell& shell, int index)
 {
-	shell.dark = !shell.dark;
-	apply_palette(shell.dark);
+	const int idx = std::clamp(index, 0, kThemeCount - 1);
+	shell.theme_index = idx;
+	shell.dark = kThemes[idx].dark;
+	apply_palette(idx);
+	if (shell.store.theme_index() != idx)
+	{
+		shell.store.set_theme_index(idx);
+		shell.store.save();   // 低频操作，立即落盘
+	}
+	show_notice(shell, std::string("配色主题：") + kThemes[idx].name, 2200);
 	shell.pending_ui_rebuild = true;
 }
 
-void on_theme_toggle(vgui_widget* widget, float value, void* user)
+void on_theme_button(vgui_widget* widget, const vgui_event* event, void* user)
 {
 	(void)widget;
-	auto* shell = static_cast<Shell*>(user);
-	if (!shell)
+	if (!event || event->type != VGUI_EVENT_CLICK)
 		return;
-	const bool dark = value > 0.5f;
-	if (shell->dark == dark)
+	auto* target = static_cast<std::pair<Shell*, int>*>(user);
+	if (!target || !target->first)
 		return;
-	toggle_theme(*shell);
+	Shell& shell = *target->first;
+	const int idx = target->second;
+	if (shell.theme_index != idx)
+		apply_theme_choice(shell, idx);
+}
+
+void toggle_theme(Shell& shell)
+{
+	apply_theme_choice(shell, (shell.theme_index + 1) % kThemeCount);
 }
 
 // ---- 均衡器 ----
@@ -5054,7 +5080,32 @@ void build_settings(Shell& shell)
 		12.0f, kMuted);
 
 	vgui_widget* appear = add_section_card(c, "外观");
-	add_switch_row(appear, "暗色主题", shell.dark, on_theme_toggle, &shell, false);
+	// 配色主题：一排按钮，当前主题用主色按钮高亮。控件颜色在创建时烘进
+	// 去且拾色按主题二选一，切换后必须整树重建（apply_theme_choice 里已
+	// 请求 rebuild；目标载荷随设置页重建回收，见 theme_targets）。
+	{
+		add_label(appear, "配色主题", 14.0f, kText);
+		vgui_widget* theme_row = vgui_widget_add(appear, VGUI_PANEL, nullptr);
+		vgui_widget_set_layout(theme_row, VGUI_LAYOUT_ROW);
+		vgui_widget_set_align_items(theme_row, VGUI_ALIGN_CENTER);
+		vgui_widget_set_gap(theme_row, 8.0f);
+		vgui_widget_set_size(theme_row, 0.0f, 34.0f);
+		make_flat(theme_row);
+		for (int i = 0; i < kThemeCount; ++i)
+		{
+			shell.theme_targets.emplace_back(
+				std::make_unique<std::pair<Shell*, int>>(&shell, i));
+			vgui_widget* button =
+				i == shell.theme_index
+					? add_primary_button(theme_row, kThemes[i].name,
+						on_theme_button, shell.theme_targets.back().get())
+					: add_outlined_button(theme_row, kThemes[i].name,
+						on_theme_button, shell.theme_targets.back().get());
+			vgui_widget_set_size(button, 76.0f, 28.0f);
+		}
+		add_label(appear, "Ctrl+T 依次循环切换；主题选择随 playback.json 持久化",
+			12.0f, kMuted);
+	}
 	add_switch_row(appear, "减少动画（悬停/勾选不再过渡）", shell.reduce_animations,
 		on_reduce_animations_value, &shell, false);
 
@@ -5235,6 +5286,8 @@ void rebuild_content(Shell& shell)
 	shell.album_card_targets.clear();
 	// 均衡器预设按钮的载荷同理。
 	shell.eq_preset_targets.clear();
+	// 主题按钮的载荷同理。
+	shell.theme_targets.clear();
 	// 可见曲目列表随页面重建：留着上一页的残量会让「本页没填列表却双击
 	// 某行」按旧列表入队。
 	shell.song_view.clear();
@@ -6708,6 +6761,14 @@ bool VguiHost::create(const char* title, int width, int height)
 			self.shell.store.playlists().size(),
 			self.shell.store.history(0).size(),
 			self.shell.store.session().queue.size());
+	}
+	// 恢复持久化的配色主题（调色板在 load 前已按默认暗色设过一遍；控件
+	// 树此时尚未创建，这里改值即可，首个重建自然取到）。
+	{
+		self.shell.theme_index = std::clamp(self.shell.store.theme_index(),
+			0, kThemeCount - 1);
+		self.shell.dark = kThemes[self.shell.theme_index].dark;
+		apply_palette(self.shell.theme_index);
 	}
 	// 恢复上次的窗口位置与大小（M6 窗口状态记忆）。窗口创建在 load 之前，
 	// 只能事后摆位——先位置后大小再最大化；目标点不在任何显示器上

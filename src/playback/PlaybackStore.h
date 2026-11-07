@@ -131,6 +131,11 @@ public:
 	const SessionState& session() const { return session_; }
 	void set_session(SessionState s) { session_ = std::move(s); }
 
+	// ---- 外观 ----
+	// 配色主题（kThemes 下标）。越界值由 UI 侧钳制；旧文件缺键时为 0（暗色）。
+	int theme_index() const { return theme_index_; }
+	void set_theme_index(int i) { theme_index_ = i; }
+
 	// ---- 均衡器 ----
 	// 只更新内存；由帧循环的 5 秒节流写盘与退出强制写盘带走（滑杆拖动
 	// 时每帧都可能变化，立即写盘会产生大量小 IO）。
@@ -154,6 +159,7 @@ private:
 	audio::EqSettings eq_;
 	CrossfadeSettings crossfade_;
 	std::uint64_t next_id_ = 1;
+	int theme_index_ = 0;
 	bool loaded_ = false;
 };
 
