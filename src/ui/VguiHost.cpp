@@ -946,6 +946,8 @@ struct Shell {
 
 	// ReplayGain（P1）：响度归一开关（随 playback.json 持久化）。
 	bool rg_enabled = false;
+	// 歌词频谱「中央对称」样式（低频居中、中间高两边低）。
+	bool spectrum_centered = false;
 
 	// ---- 系统集成（M6）----
 	bool sleep_guard_active = false;   // 播放中阻止系统休眠（状态变化才调 API）
@@ -4916,6 +4918,19 @@ void on_sleep_timer_value(vgui_widget* widget, float value, void* user)
 	}
 }
 
+void on_spectrum_centered_value(vgui_widget* widget, float value, void* user)
+{
+	(void)widget;
+	auto* shell = static_cast<Shell*>(user);
+	if (!shell)
+		return;
+	shell->spectrum_centered = value > 0.5f;
+	shell->store.set_spectrum_centered(shell->spectrum_centered);
+	shell->store.save();
+	show_notice(*shell, shell->spectrum_centered ? "频谱样式：中央对称"
+		: "频谱样式：线性", 2000);
+}
+
 void on_reduce_animations_value(vgui_widget* widget, float value, void* user)
 {
 	(void)widget;
@@ -5217,6 +5232,8 @@ void build_settings(Shell& shell)
 		add_label(appear, "Ctrl+T 依次循环切换；主题选择随 playback.json 持久化",
 			12.0f, kMuted);
 	}
+	add_switch_row(appear, "歌词频谱中央对称（中间高两边低）",
+		shell.spectrum_centered, on_spectrum_centered_value, &shell, false);
 	add_switch_row(appear, "减少动画（悬停/勾选不再过渡）", shell.reduce_animations,
 		on_reduce_animations_value, &shell, false);
 
@@ -6041,10 +6058,30 @@ void draw_spectrum(vgui_widget*, ovg_ctx_cb* cb, rvg_t* vg,
 	for (std::size_t i = 0; i < n; ++i)
 	{
 		// 频段到柱：用 kBands 个频段里等距取样，保证窗口变窄时不丢两端。
-		const std::size_t src = n == kBands ? i : (n > 1
-			? (i * (kBands - 1) + (n - 1) / 2) / (n - 1) : 0);
-		const float t = n > 1 ? static_cast<float>(i) /
-			static_cast<float>(n - 1) : 0.0f;
+		// 中央对称样式：频段按「到中心的距离」取——最低频在正中，向两边
+		// 升高。典型音乐能量集中在低中频，拱形自然出现（参考截图样式）。
+		float pos_t;   // 0=左端 1=右端（线性模式）/ 0=中心 1=两端（对称模式）
+		float band_t;  // 0=最低频 1=最高频
+		if (shell.spectrum_centered)
+		{
+			const float c = static_cast<float>(n - 1) * 0.5f;
+			const float dist = std::fabs(static_cast<float>(i) - c) /
+				(c > 0.0f ? c : 1.0f);   // 0=中心 1=边缘
+			band_t = dist;
+			pos_t = dist;
+		}
+		else
+		{
+			pos_t = n > 1 ? static_cast<float>(i) /
+				static_cast<float>(n - 1) : 0.0f;
+			band_t = pos_t;
+		}
+		const std::size_t src = n == kBands
+			? static_cast<std::size_t>(band_t * static_cast<float>(kBands - 1) + 0.5f)
+			: (n > 1
+				? static_cast<std::size_t>(band_t * static_cast<float>(kBands - 1) + 0.5f)
+				: 0);
+		const float t = band_t;
 		const Rgb col = t < 0.5f ? mix(low, mid, t * 2.0f)
 			: mix(mid, high, (t - 0.5f) * 2.0f);
 
@@ -6896,6 +6933,7 @@ bool VguiHost::create(const char* title, int width, int height)
 		apply_palette(self.shell.theme_index);
 		self.shell.reduce_animations = self.shell.store.reduce_animations();
 		self.shell.rg_enabled = self.shell.store.rg_enabled();
+		self.shell.spectrum_centered = self.shell.store.spectrum_centered();
 	}
 
 	// 窗口直接以保存的尺寸创建（M6 窗口状态记忆），避免「默认尺寸→
