@@ -33,11 +33,13 @@ public:
 	bool seek(std::uint64_t frame);
 
 private:
-	enum class Kind { None, Wav, Mp3, Flac, Ogg, Opus };
+	enum class Kind { None, Wav, Mp3, Flac, Ogg, Opus, MediaFoundation };
 
 	// .ogg / .oga 里既可能装 Vorbis 也可能装 Opus，分开尝试。
 	bool open_vorbis(const std::filesystem::path& path, std::string* error);
 	bool open_opus(const std::filesystem::path& path, std::string* error);
+	// M4A/AAC 等容器走 Windows Media Foundation（系统自带解码，无额外二进制）。
+	bool open_mf(const std::filesystem::path& path, std::string* error);
 
 	Kind kind_ = Kind::None;
 	void* file_ = nullptr;

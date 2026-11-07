@@ -2,13 +2,13 @@
 
 Windows 本地音乐播放器（开发中）。技术栈：C++23、SDL3、vgui（自研 GUI 库）。
 
-当前已完成窗口宿主、音频内核、M2 主界面与 M3 曲库（扫描 + JSON 持久化 + 真实标签 + 封面缓存）：七页导航（首页 / 歌曲 / 专辑 / 艺术家 / 歌单 / 队列 / 设置）、三段式播放栏、曲目右键菜单、明暗主题切换、键盘快捷键，可打开本地 WAV / MP3 / FLAC / OGG Vorbis / Opus 文件并播放、拖动进度、调节音量。M3 顶栏「扫描曲库」选择文件夹后，后台线程递归扫描，用 **TagLib** 读取真实标签（标题 / 艺术家 / 专辑 / 专辑艺术家 / 流派 / 年份 / 音轨号 / 碟号 / 时长 / 比特率），文件名启发式只补标签缺失的字段；歌曲/首页/专辑/艺术家页展示真实曲目，双击或右键菜单可播放。扫描结果按 `path + size + mtime` 增量更新并**持久化到 JSON 文件**，重启自动恢复。
+当前已完成窗口宿主、音频内核、M2 主界面与 M3 曲库（扫描 + JSON 持久化 + 真实标签 + 封面缓存）：七页导航（首页 / 歌曲 / 专辑 / 艺术家 / 歌单 / 队列 / 设置）、三段式播放栏、曲目右键菜单、明暗主题切换、键盘快捷键，可打开本地 WAV / MP3 / FLAC / OGG Vorbis / Opus / M4A 文件并播放、拖动进度、调节音量。M3 顶栏「扫描曲库」选择文件夹后，后台线程递归扫描，用 **TagLib** 读取真实标签（标题 / 艺术家 / 专辑 / 专辑艺术家 / 流派 / 年份 / 音轨号 / 碟号 / 时长 / 比特率），文件名启发式只补标签缺失的字段；歌曲/首页/专辑/艺术家页展示真实曲目，双击或右键菜单可播放。扫描结果按 `path + size + mtime` 增量更新并**持久化到 JSON 文件**，重启自动恢复。
 
 **封面**：TagLib 的 `complexProperties("PICTURE")` 统一提取内嵌图片（ID3v2 APIC / FLAC Picture / Vorbis METADATA_BLOCK_PICTURE / MP4 covr），无内嵌时回退同目录 `cover.jpg` / `folder.jpg` 等；解码后居中裁成正方形、缩放到 256×256 PNG 写入磁盘缓存。首页与专辑页的专辑卡、底部播放栏都显示真实封面，无封面时回退到标题哈希底色 + ♪ 占位。
 
 **M4 播放数据**：歌单（新建 / 重命名 / 删除 / 增删曲目 / 清空 / 收藏）、播放历史（最近播放、播放次数）、播放现场恢复（队列、进度、音量、随机与循环模式）全部落在独立的 `playback.json`。首页「最近播放」显示真实历史，队列页显示真实标签与「下一首」预览，右键菜单可把曲目加入任意歌单或收藏。随机播放一轮内不重复，「上一首」按本轮历史回退；循环模式为「关 / 列表循环 / 单曲循环」三态，单曲循环在循环图标右侧亮起「1」角标。队列与歌单曲目都支持按住行拖拽排序（拖动时显示插入线），歌单页还可导入 / 导出 M3U8。
 
-五种解码格式已全部接通；下一项是 TagLib 静态链接的发布合规检查。
+六种解码格式已全部接通；下一项是 TagLib 静态链接的发布合规检查。
 
 ## 环境要求
 
@@ -79,7 +79,7 @@ cmake --build --preset x64-release
 
 歌单页可以新建 / 重命名 / 删除歌单、双击曲目播放整张歌单；队列页可清空队列或把当前队列另存为歌单。侧边栏「我的歌单」列出最近 6 个歌单，点击直接打开对应歌单。
 
-当前支持 WAV、MP3、FLAC、OGG Vorbis（`.ogg` / `.oga`）与 Opus（`.opus`；以 `.ogg` 结尾的 Opus 文件会自动识别）。音量、位置与播放状态由底部播放栏实时显示；播放栏标题与封面都按当前曲目路径回曲库取，标签读不到时回退解码器结果与文件名。
+当前支持 WAV、MP3、FLAC、OGG Vorbis（`.ogg` / `.oga`）、Opus（`.opus`；以 `.ogg` 结尾的 Opus 文件会自动识别）与 **M4A（`.m4a`，走 Windows Media Foundation 系统解码，无第三方二进制）**。裸 ADTS `.aac` 未收录：MF 的 ADTS 媒体源实测会在第 ~3 帧后提前报 EOS，残缺支持比不支持更糟。音量、位置与播放状态由底部播放栏实时显示；播放栏标题与封面都按当前曲目路径回曲库取，标签读不到时回退解码器结果与文件名。
 
 **均衡器**：设置页内置十段图形 EQ（31 Hz–16 kHz，±12 dB，RBJ peaking 双二阶级联）与前级增益，附 8 个预设（平直/流行/摇滚/爵士/古典/电子/低音增强/人声，带提升的预设自动配负前级防削波）。设置随 `playback.json` 持久化，增益调整即时生效（重算系数但保留滤波状态，无咔嗒声）；关闭时逐位直通。`--dsp-test` 对中心增益、频段隔离、前级、限幅做纯数学自测。
 
@@ -156,7 +156,7 @@ $env:SDL_AUDIODRIVER = 'dummy'
 
 测试产物为 `out/library-test.json`（含 `.bak` 备份）与 `out/covers/`，退出码 0 表示全部校验通过。自测会打印每首曲目的时长、年份、音轨号、碟号、比特率与专辑艺术家，并校验：所有曲目都有时长与音频参数；带封面的曲目都能读回 256×256 缩略图且 JSON 往返不丢；二次增量扫描不重复生成封面；中文文件名的同目录 `cover.png` 回退能正确提取与解码；「重新定位」把记录指向新路径后可读、入库时间不变，且拒绝不存在的文件、非音频文件与已被占用的路径；`scan_async` 连续触发（含线程退出后再次启动与扫描中补扫）不再 `std::terminate`；嵌套根目录扫描同一文件只入库一次；扫描深度开关（递归 ↔ 仅顶层）切换后曲目随之增减且状态持久化；移除扫描目录后其曲目按「已移除」清理、目录临时不可达（改名模拟）仍按 `missing` 保留；扫描报告（`ScanReport`）分类明细与统计一致。
 
-带中文标签的多格式样本在 `out/tag-samples/`（由 ffmpeg 生成，覆盖 MP3 / FLAC / OGG / WAV），用于验证标签读取与中文路径播放。其中 MP3 / FLAC 带内嵌封面（`out/cover-source.png` 生成的彩条图）；本机 ffmpeg 构建不支持 OGG 封面流，OGG / WAV 保持无封面，用于验证无封面哨兵与占位回退。Opus 样本在 `out/opus-test/`（3 首中文名 `.opus`，用于 `relocate` 等需要多个文件的断言）：
+带中文标签的多格式样本在 `out/tag-samples/`（由 ffmpeg 生成，覆盖 MP3 / FLAC / OGG / WAV / M4A），用于验证标签读取与中文路径播放。其中 MP3 / FLAC 带内嵌封面（`out/cover-source.png` 生成的彩条图）；本机 ffmpeg 构建不支持 OGG 封面流，OGG / WAV 保持无封面，用于验证无封面哨兵与占位回退。Opus 样本在 `out/opus-test/`（3 首中文名 `.opus`，用于 `relocate` 等需要多个文件的断言）：
 
 ```powershell
 .\out\bin\x64d\music.exe --library-test .\out\tag-samples
@@ -235,7 +235,7 @@ cmake --build out/build/x64-debug --target music_icon_tool
 
 - 依赖清单位于 `vcpkg.json`，使用 baseline `45f9f39362a4c52e2b1fbe57b7e649db7f3d96d4`。
 - `CMakePresets.json` 通过 `VCPKG_ROOT` 使用 vcpkg 工具链，triplet 为 `x64-windows-static`。
-- 解码使用 `dr_wav` / `dr_mp3` / `dr_flac`（vcpkg 的 `drlibs`，header-only）、`stb_vorbis`（vcpkg 的 `stb`，OGG Vorbis）与 `OpusFile::opusfile`（vcpkg 的 `opusfile`，Opus）。三者都是流式读取，Windows 中文路径统一走 `_wfopen`：stb_vorbis 直接吃 `FILE*`，opusfile 则通过自定义 `OpusFileCallbacks`（read / seek / tell / close）包装 `FILE*`。
+- 解码使用 `dr_wav` / `dr_mp3` / `dr_flac`（vcpkg 的 `drlibs`，header-only）、`stb_vorbis`（vcpkg 的 `stb`，OGG Vorbis）、`OpusFile::opusfile`（vcpkg 的 `opusfile`，Opus）与 Windows Media Foundation SourceReader（M4A/AAC，`mfplat`/`mfreadwrite` 系统库）。流式读取，Windows 中文路径统一走 `_wfopen`：stb_vorbis 直接吃 `FILE*`，opusfile 则通过自定义 `OpusFileCallbacks`（read / seek / tell / close）包装 `FILE*`；MF 直接吃宽字符路径。
 - 音频标签使用 vcpkg 的 `TagLib::tag`。`vcpkg.json` 通过 `overrides` 把 taglib 锁在 **2.0**：该版本在本机 vcpkg 缓存中已有源码与二进制，可完全离线安装；baseline 默认的 2.3.1 需要联网下载源码。TagLib 是 `LGPL-2.1-only OR MPL-1.1` 双许可，静态链接时按 **MPL-1.1** 分支使用即可（无需提供可重链接的目标文件）；发布合规的完整结论、依赖许可表与检查清单见 `docs/third-party-licenses.md`，许可证全文用 `bash tools/collect-licenses.sh` 收集到 `dist/LICENSES/`。
 - 曲库与播放数据持久化都使用 vcpkg 的 `nlohmann-json`（各自一个 JSON 文件，原子写入 + `.bak` 备份），不依赖 SQLite；歌单 / 历史 / 播放现场在 `src/playback/PlaybackStore.cpp`。
 - 封面使用 vcpkg `stb` 端口的 `stb_image` / `stb_image_resize2` / `stb_image_write`，实现集中在 `src/library/CoverArt.cpp` 单个编译单元，并用 `STB_IMAGE_STATIC` 等宏改为内部链接——vgui 依赖的 `libovg` 已展开过 `stb_image_write`，否则会出现 LNK2005 重复符号。所有图片读写走内存 + `std::filesystem::path`，中文目录安全。

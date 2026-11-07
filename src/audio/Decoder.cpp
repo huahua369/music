@@ -20,6 +20,22 @@
 // vcpkg 的头文件在 include/opus/ 下（与 TagLib 的 opusfile.h 不同）。
 #include <opus/opusfile.h>
 
+// M4A/AAC 走 Windows Media Foundation（Windows 10/11 自带 AAC 解码器，
+// 不引入第三方二进制）。SourceReader 同步模式，输出请求 float32。
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <combaseapi.h>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
+#include <propvarutil.h>
+
+#pragma comment(lib, "mfplat.lib")
+#pragma comment(lib, "mfreadwrite.lib")
+#pragma comment(lib, "mfuuid.lib")
+#pragma comment(lib, "ole32.lib")
+
 // stb_vorbis 是 header-only（vcpkg 的 stb 端口直接提供 .c）。在本 TU 内展开实现；
 // 不定义 STB_VORBIS_NO_STDIO，以便用 FILE* 流式读取（大文件无需整块载入内存）。
 // 其实现内部有一处 MSVC 的 C4701 误报，仅在这个 include 期间关闭，不影响本项目代码。
@@ -54,6 +70,15 @@ struct OpusStream {
 struct OpusHandle {
 	OggOpusFile* of = nullptr;
 	OpusStream* stream = nullptr;
+};
+
+// Media Foundation 句柄：SourceReader 同步模式。COM/MF 的初始化归属记录在
+// 标志里，close 时按「谁初始化谁释放」配对——解码线程可能已被别的组件
+// 初始化过 COM（RPC_E_CHANGED_MODE），那种情况我们不能替它 Uninit。
+struct MfHandle {
+	IMFSourceReader* reader = nullptr;
+	bool mf_started = false;    // 本实例调用过 MFStartup
+	bool com_owned = false;     // 本实例调用过 CoInitializeEx
 };
 
 int opus_stream_read(void* stream, unsigned char* ptr, int nbytes)
@@ -267,6 +292,11 @@ bool Decoder::open(const std::filesystem::path& path, std::string* error)
 		channels_ = static_cast<int>(flac->channels);
 		total_frames_ = flac->totalPCMFrameCount;
 	}
+	else if (ext == ".m4a")
+	{
+		if (!open_mf(path, error))
+			return false;
+	}
 	else if (ext == ".ogg" || ext == ".oga" || ext == ".opus")
 	{
 		// .ogg 里也可能装的是 Opus（不少编码器与下载源就这么命名），
@@ -365,6 +395,98 @@ bool Decoder::open_opus(const std::filesystem::path& path, std::string* error)
 	return true;
 }
 
+// M4A/AAC：Media Foundation SourceReader（同步模式）。系统自带 AAC 解码器，
+// 输出请求 float32、保留原生采样率与声道数——与 dr_libs 系解码器的口径
+// 一致（多声道由 read_stereo 取前两声道）。
+bool Decoder::open_mf(const std::filesystem::path& path, std::string* error)
+{
+	auto fail = [&](const char* message, MfHandle* h)
+	{
+		if (h)
+		{
+			if (h->reader)
+				h->reader->Release();
+			if (h->mf_started)
+				MFShutdown();
+			if (h->com_owned)
+				CoUninitialize();
+			delete h;
+		}
+		set_error(error, message);
+		return false;
+	};
+
+	// COM：解码可能发生在音频回调线程。S_OK/S_FALSE 都要求配对 Uninit；
+	// RPC_E_CHANGED_MODE 表示模式不同但已初始化，此时不拥有、不配对。
+	HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+	auto* h = new MfHandle();
+	if (hr == S_OK || hr == S_FALSE)
+		h->com_owned = true;
+	else if (hr != RPC_E_CHANGED_MODE)
+		return fail("COM 初始化失败", h);
+
+	if (FAILED(MFStartup(MF_VERSION, MFSTARTUP_LITE)))
+		return fail("Media Foundation 初始化失败", h);
+	h->mf_started = true;
+
+	IMFSourceReader* reader = nullptr;
+	if (FAILED(MFCreateSourceReaderFromURL(path.c_str(), nullptr, &reader)))
+		return fail("无法打开 M4A/AAC 文件", h);
+	h->reader = reader;
+
+	reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS), FALSE);
+	reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM), TRUE);
+
+	// 输出转 float32（部分类型只给主类型/子类型，让内置转换器补齐其余字段）。
+	IMFMediaType* partial = nullptr;
+	if (FAILED(MFCreateMediaType(&partial)))
+		return fail("Media Foundation 媒体类型创建失败", h);
+	partial->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+	partial->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_Float);
+	HRESULT set_hr = reader->SetCurrentMediaType(
+		static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM), nullptr, partial);
+	partial->Release();
+	if (FAILED(set_hr))
+		return fail("该文件的音频编码不受支持", h);
+
+	// 实际生效的输出参数（转换器可能调整，以 SetCurrentMediaType 后的为准）。
+	UINT32 rate = 0, channels = 0;
+	IMFMediaType* actual = nullptr;
+	if (SUCCEEDED(reader->GetCurrentMediaType(
+			static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM), &actual)) && actual)
+	{
+		actual->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate);
+		actual->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &channels);
+		actual->Release();
+	}
+	if (rate == 0 || channels == 0)
+		return fail("音频参数无效", h);
+
+	kind_ = Kind::MediaFoundation;
+	file_ = h;
+	sample_rate_ = static_cast<int>(rate);
+	channels_ = static_cast<int>(channels);
+
+	// 时长（100ns 单位）→ 总帧数估算，供进度条与结尾判定使用。
+	// MF 对该属性返回 VT_UI8（部分源给 VT_I8），两种都收。
+	PROPVARIANT var{};
+	if (SUCCEEDED(reader->GetPresentationAttribute(
+			MF_SOURCE_READER_MEDIASOURCE, MF_PD_DURATION, &var)) &&
+		(var.vt == VT_UI8 || var.vt == VT_I8))
+	{
+		const LONGLONG dur_100ns = var.vt == VT_I8
+			? var.hVal.QuadPart
+			: static_cast<LONGLONG>(var.uhVal.QuadPart);
+		PropVariantClear(&var);
+		if (dur_100ns > 0)
+		{
+			total_frames_ = static_cast<std::uint64_t>(
+				dur_100ns * static_cast<LONGLONG>(rate) / 10'000'000LL);
+		}
+	}
+	return true;
+}
+
 void Decoder::close()
 {
 	switch (kind_)
@@ -424,6 +546,22 @@ void Decoder::close()
 		}
 		break;
 	}
+	case Kind::MediaFoundation:
+	{
+		auto* h = static_cast<MfHandle*>(file_);
+		if (h)
+		{
+			// 释放顺序：reader → MFShutdown → CoUninitialize（谁初始化谁释放）。
+			if (h->reader)
+				h->reader->Release();
+			if (h->mf_started)
+				MFShutdown();
+			if (h->com_owned)
+				CoUninitialize();
+			delete h;
+		}
+		break;
+	}
 	case Kind::None:
 		break;
 	}
@@ -447,6 +585,89 @@ std::uint64_t Decoder::read_stereo(float* out, std::uint64_t frames)
 {
 	if (!is_open() || !out || frames == 0)
 		return 0;
+
+	// Media Foundation：一包一包读 IMFSample，转成立体声写进 out。
+	// 极坏文件可能连续返回空样本，stall 计数避免死循环。
+	if (kind_ == Kind::MediaFoundation)
+	{
+		auto* h = static_cast<MfHandle*>(file_);
+		if (!h || !h->reader)
+			return 0;
+		const int src_channels = channels_ > 0 ? channels_ : 2;
+		std::uint64_t written = 0;
+		int stall = 0;
+		while (written < frames)
+		{
+			DWORD flags = 0;
+			IMFSample* sample = nullptr;
+			const HRESULT hr = h->reader->ReadSample(
+				static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM), 0,
+				nullptr, &flags, nullptr, &sample);
+			if (FAILED(hr))
+				break;
+			if (flags & MF_SOURCE_READERF_ENDOFSTREAM)
+			{
+				if (sample)
+					sample->Release();
+				break;
+			}
+			if (!sample)
+			{
+				if (++stall > 64)
+					break;
+				continue;
+			}
+
+			std::uint64_t take = 0;
+			IMFMediaBuffer* buf = nullptr;
+			if (SUCCEEDED(sample->ConvertToContiguousBuffer(&buf)) && buf)
+			{
+				BYTE* data = nullptr;
+				DWORD len = 0;
+				if (SUCCEEDED(buf->Lock(&data, nullptr, &len)) && data && len)
+				{
+					const auto* src = reinterpret_cast<const float*>(data);
+					const std::uint64_t src_frames =
+						static_cast<std::uint64_t>(len / sizeof(float)) /
+						static_cast<std::uint64_t>(src_channels);
+					take = std::min<std::uint64_t>(src_frames, frames - written);
+					if (take > 0)
+					{
+						float* dst = out + written * 2;
+						if (src_channels == 2)
+						{
+							std::memcpy(dst, src,
+								static_cast<std::size_t>(take) * 2 * sizeof(float));
+						}
+						else if (src_channels == 1)
+						{
+							for (std::uint64_t i = 0; i < take; ++i)
+							{
+								dst[i * 2] = src[i];
+								dst[i * 2 + 1] = src[i];
+							}
+						}
+						else
+						{
+							for (std::uint64_t i = 0; i < take; ++i)
+							{
+								dst[i * 2] = src[i * src_channels];
+								dst[i * 2 + 1] = src[i * src_channels + 1];
+							}
+						}
+						written += take;
+					}
+					buf->Unlock();
+				}
+				buf->Release();
+			}
+			sample->Release();
+			stall = take > 0 ? 0 : stall + 1;
+			if (stall > 64)
+				break;
+		}
+		return written;
+	}
 
 	// Opus 直接让 opusfile 写交错立体声，跳过下面的声道转换。
 	if (kind_ == Kind::Opus)
@@ -484,7 +705,8 @@ std::uint64_t Decoder::read_stereo(float* out, std::uint64_t frames)
 		break;
 	}
 	case Kind::None:
-	case Kind::Opus:   // 已在函数开头单独处理
+	case Kind::Opus:             // 已在函数开头单独处理
+	case Kind::MediaFoundation:  // 已在函数开头单独处理
 		return 0;
 	}
 
@@ -542,6 +764,22 @@ bool Decoder::seek(std::uint64_t frame)
 	{
 		auto* handle = static_cast<OpusHandle*>(file_);
 		return op_pcm_seek(handle->of, static_cast<opus_int64>(frame)) == 0;
+	}
+	case Kind::MediaFoundation:
+	{
+		// MF 按时间 seek（100ns 单位），精度受关键帧粒度影响；位置统计
+		// 由引擎按实际解码帧数累计，内部自洽。
+		auto* h = static_cast<MfHandle*>(file_);
+		if (!h || !h->reader || sample_rate_ <= 0)
+			return false;
+		PROPVARIANT pos{};
+		pos.vt = VT_I8;
+		pos.hVal.QuadPart = static_cast<LONGLONG>(
+			static_cast<std::uint64_t>(frame) * 10'000'000ULL /
+			static_cast<std::uint64_t>(sample_rate_));
+		const HRESULT hr = h->reader->SetCurrentPosition(GUID_NULL, pos);
+		PropVariantClear(&pos);
+		return SUCCEEDED(hr);
 	}
 	case Kind::None:
 		return false;

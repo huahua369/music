@@ -197,7 +197,10 @@ bool read_json_file(const fs::path& path, json& out)
 std::vector<std::string> supported_extensions()
 {
 	// 只收录当前 Decoder 能播放的格式（与 Decoder::open 的分支保持一致）。
-	return { ".mp3", ".flac", ".wav", ".ogg", ".oga", ".opus" };
+	// .m4a 走 Media Foundation（MP4 容器，M4A 是 AAC 的主流封装）。裸 ADTS
+	// .aac 文件罕见且 MF 的 ADTS 媒体源实测会在第 ~3 帧后提前报 EOS，
+	// 残缺支持比不支持更糟，故不收录。
+	return { ".mp3", ".flac", ".wav", ".ogg", ".oga", ".opus", ".m4a" };
 }
 
 LibraryService::LibraryService() = default;
