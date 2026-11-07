@@ -401,27 +401,55 @@ int run_library_test(const std::string& dir)
 		lib2.tracks().size(), s2.added, s2.unchanged, s2.updated,
 		s2.elapsed_ms);
 
-	// ---- 第三次：目录全部不可达时，绝不能把曲库清空并写进 JSON ----
-	// 用独立实例 + 独立文件，避免把主测试 JSON 覆写成异常状态。
+	// ---- 第三次：目录临时不可达时，绝不能把曲库清空并写进 JSON ----
+	// 独立实例 + 独立目录：扫描后把整个目录改名，等价于移动硬盘断开
+	// （路径仍登记在 folders_ 里但不可达）。记录应保留并标记 missing，
+	// 而不是被当成「已移除」——那要用设置页的「移除目录」，语义不同。
 	const std::filesystem::path storage3 =
 		std::filesystem::absolute("out/library-test-unavailable.json");
-	mlib::LibraryService lib3;
-	lib3.set_storage_path(storage);
-	lib3.load();
-	lib3.set_storage_path(storage3);
-	if (!lib3.folders().empty())
+	const auto unreach_dir = std::filesystem::absolute("out/library-unreachable");
+	const auto unreach_gone = std::filesystem::absolute("out/library-unreachable-gone");
+	std::filesystem::remove_all(unreach_dir, ec);
+	std::filesystem::remove_all(unreach_gone, ec);
+	std::filesystem::create_directories(unreach_dir, ec);
+	std::filesystem::remove(storage3, ec);
+	std::filesystem::remove(std::filesystem::path(
+		mlib::path_to_utf8(storage3) + ".bak"), ec);
+	// 借主曲库的真实文件当样本（空壳文件读不出元数据）。
+	std::vector<std::filesystem::path> seeds3;
+	for (const auto& t : lib.tracks())
 	{
-		const std::string only_root = lib3.folders().front();
-		lib3.remove_folder(only_root);
+		if (!t.missing && !t.path.empty())
+			seeds3.push_back(mlib::path_from_utf8(t.path));
+		if (seeds3.size() >= 1)
+			break;
 	}
-	lib3.scan_blocking();
-	const auto s3 = lib3.last_scan_stats();
-	int missing = 0;
-	for (const auto& t : lib3.tracks())
-		if (t.missing) ++missing;
-	std::printf("[library-test] #3 roots-unavailable: tracks=%zu removed=%zu "
-		"missing=%d\n", lib3.tracks().size(), s3.removed, missing);
-	const bool kept = lib3.tracks().size() == count1 && s3.removed == 0;
+	const std::size_t expect3 = seeds3.empty() ? 0 : 1;
+	bool kept = true;
+	{
+		mlib::LibraryService lib3;
+		lib3.set_storage_path(storage3);
+		if (!seeds3.empty())
+		{
+			std::filesystem::copy_file(seeds3[0],
+				unreach_dir / seeds3[0].filename(),
+				std::filesystem::copy_options::overwrite_existing, ec);
+		}
+		lib3.add_folder(mlib::path_to_utf8(unreach_dir));
+		lib3.scan_blocking();
+		// 断开：目录改名，扫描时 exists/is_directory 都失败，根被跳过。
+		std::filesystem::rename(unreach_dir, unreach_gone, ec);
+		lib3.scan_blocking();
+		const auto s3 = lib3.last_scan_stats();
+		int missing = 0;
+		for (const auto& t : lib3.tracks())
+			if (t.missing) ++missing;
+		std::printf("[library-test] #3 roots-unavailable: tracks=%zu removed=%zu "
+			"missing=%d\n", lib3.tracks().size(), s3.removed, missing);
+		kept = lib3.tracks().size() == expect3 && s3.removed == 0 &&
+			missing == static_cast<int>(expect3);
+	}
+	std::filesystem::remove_all(unreach_gone, ec);
 	std::filesystem::remove(storage3, ec);
 	std::filesystem::remove(std::filesystem::path(
 		mlib::path_to_utf8(storage3) + ".bak"), ec);
@@ -717,6 +745,46 @@ int run_library_test(const std::string& dir)
 			mlib::path_to_utf8(depth_json) + ".bak"), ec);
 	}
 
+	// ---- 移除扫描目录：目录下的曲目按「已移除」清掉（不是 missing 保留）；
+	// 重新加入同一目录后恢复正常扫描语义 ----
+	bool remove_ok = false;
+	{
+		const auto rm_dir = std::filesystem::absolute("out/library-remove-test");
+		const auto rm_json = std::filesystem::absolute("out/library-remove.json");
+		std::filesystem::remove_all(rm_dir, ec);
+		std::filesystem::remove(rm_json, ec);
+		std::filesystem::create_directories(rm_dir, ec);
+		if (!seeds_cache.empty())
+		{
+			std::filesystem::copy_file(seeds_cache[0],
+				rm_dir / seeds_cache[0].filename(),
+				std::filesystem::copy_options::overwrite_existing, ec);
+		}
+		mlib::LibraryService rl2;
+		rl2.set_storage_path(rm_json);
+		rl2.add_folder(mlib::path_to_utf8(rm_dir));
+		rl2.scan_blocking();
+		const bool scanned = rl2.tracks().size() == 1 && !rl2.folders().empty();
+		const std::string root_u8 = rl2.folders().front();
+		rl2.remove_folder(root_u8);
+		rl2.scan_blocking();
+		const auto& rr = rl2.last_scan_report();
+		const bool removed = rl2.tracks().empty() && rl2.folders().empty() &&
+			rr.stats.removed == 1 && rr.missing.empty();
+		rl2.add_folder(root_u8);
+		rl2.scan_blocking();
+		const bool restored = rl2.tracks().size() == 1;
+		remove_ok = scanned && removed && restored;
+		std::printf("[library-test] remove-folder: scanned=%d removed=%d "
+			"restored=%d → %s\n",
+			scanned ? 1 : 0, removed ? 1 : 0, restored ? 1 : 0,
+			remove_ok ? "ok" : "FAIL");
+		std::filesystem::remove_all(rm_dir, ec);
+		std::filesystem::remove(rm_json, ec);
+		std::filesystem::remove(std::filesystem::path(
+			mlib::path_to_utf8(rm_json) + ".bak"), ec);
+	}
+
 	// 每首曲目都必须有可用时长与音频参数（TagLib 优先，Decoder 兜底）。
 	const bool metadata_ok = with_duration == count1 && with_audio == count1;
 
@@ -744,7 +812,7 @@ int run_library_test(const std::string& dir)
 	const bool ok = json_size > 0 && loaded && count2 == count1 &&
 		s2.added == 0 && lib2.tracks().size() == count1 && kept &&
 		metadata_ok && cover_ok && sidecar_ok && relocate_ok &&
-		async_ok && nested_ok && depth_ok && report_ok;
+		async_ok && nested_ok && depth_ok && remove_ok && report_ok;
 	std::printf("[library-test] %s\n", ok ? "ok" : "FAILED");
 	return ok ? 0 : 1;
 }

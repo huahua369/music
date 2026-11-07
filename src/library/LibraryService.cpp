@@ -439,6 +439,11 @@ void LibraryService::add_folder(std::string path)
 	const std::string s = path_to_utf8(p);
 	// 补扫的 worker 线程会在锁内拷贝 folders_ 快照，增删必须持锁。
 	std::lock_guard<std::mutex> lk(mutex_);
+	// 目录被重新加入：撤销之前的「移除」标记，恢复正常的扫描语义。
+	std::erase_if(removed_prefixes_, [&](const std::string& pre)
+	{
+		return pre == s;
+	});
 	for (const auto& f : folders_)
 		if (f == s)
 			return;
@@ -447,8 +452,16 @@ void LibraryService::add_folder(std::string path)
 
 void LibraryService::remove_folder(const std::string& path)
 {
+	const fs::path p = fs::weakly_canonical(path_from_utf8(path));
+	const std::string prefix = path_to_utf8(p);
 	std::lock_guard<std::mutex> lk(mutex_);
-	std::erase_if(folders_, [&](const std::string& f) { return f == path; });
+	std::erase_if(folders_, [&](const std::string& f) { return f == prefix; });
+	if (std::find(removed_prefixes_.begin(), removed_prefixes_.end(), prefix) ==
+		removed_prefixes_.end())
+		removed_prefixes_.push_back(prefix);
+	// 正在扫描时本轮用的是旧快照，结束后靠补扫按新范围重新归并。
+	if (scan_in_progress_.load())
+		rescan_pending_.store(true);
 }
 
 void LibraryService::set_scan_recursive(bool on)
@@ -519,9 +532,11 @@ void LibraryService::run_scan(const std::vector<std::string>& folders, bool recu
 
 	// 旧记录快照（后台只在锁内取一次，之后完全使用局部数据）。
 	std::vector<Track> old;
+	std::vector<std::string> removed_roots;
 	{
 		std::lock_guard<std::mutex> lk(mutex_);
 		old = tracks_;
+		removed_roots = removed_prefixes_;
 	}
 	std::unordered_map<std::string, std::size_t> old_by_path;
 	old_by_path.reserve(old.size() * 2 + 1);
@@ -742,11 +757,23 @@ void LibraryService::run_scan(const std::vector<std::string>& folders, bool recu
 		}
 		return false;
 	};
+	// 用户主动移除的目录：记录按「已移除」清掉，而不是当成目录不可达。
+	auto under_removed_root = [&](const std::string& p)
+	{
+		for (const auto& r : removed_roots)
+		{
+			if (p.size() < r.size() || p.compare(0, r.size(), r) != 0)
+				continue;
+			if (p.size() == r.size() || p[r.size()] == '\\' || p[r.size()] == '/')
+				return true;
+		}
+		return false;
+	};
 	for (const auto& prev : old)
 	{
 		if (seen_paths.find(prev.path) != seen_paths.end())
 			continue;
-		if (under_scanned_root(prev.path))
+		if (under_removed_root(prev.path) || under_scanned_root(prev.path))
 		{
 			++stats.removed;
 			report_push(report.removed, report.removed_truncated, prev);

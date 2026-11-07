@@ -131,6 +131,11 @@ private:
 	std::filesystem::path storage_path_;
 	CoverCache covers_;                   // 扫描线程写，UI 只读 load()/has()
 	std::vector<std::string> folders_;
+	// 用户主动移除的扫描目录（规范化 UTF-8 前缀）。扫描归并时落在这些
+	// 前缀下的旧记录按「已移除」处理，而不是「目录不可达→missing 保留」
+	// ——目录是用户故意移出范围的，不是临时断开。只增不删（重加目录时
+	// 会从列表里抹掉对应前缀），体量极小。
+	std::vector<std::string> removed_prefixes_;
 	bool scan_recursive_ = true;          // 受 mutex_ 保护（worker 每轮取快照）
 	std::vector<Track> tracks_;              // 仅主线程读写
 	std::vector<std::uint64_t> id_to_index_;

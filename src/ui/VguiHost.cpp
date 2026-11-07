@@ -932,6 +932,7 @@ struct Shell {
 	vgui_widget* playlist_tracks = nullptr;
 	vgui_widget* playlist_name = nullptr;
 	int playlist_dialog_action = 0;                // 见 on_playlist_dialog
+	int library_dialog_action = 0;                 // 1=确认清空曲库（on_library_dialog）
 	vgui_widget* next_up = nullptr;                 // 队列页「下一首」预览
 	std::string shown_next_up;
 	// 启动时恢复的上次播放位置：等解码器真正进入 Playing 后再 seek。
@@ -4426,6 +4427,82 @@ void on_scan_recursive_value(vgui_widget* widget, float value, void* user)
 	shell->library.scan_async();
 }
 
+// ---- 曲库目录管理（设置页「曲库」卡片）----
+// 每个扫描目录一行「移除」按钮；按钮 user 携带目录路径，点完即释放。
+struct FolderRemoveTarget
+{
+	Shell* shell;
+	std::string path;
+};
+
+void on_remove_folder_click(vgui_widget* widget, const vgui_event* event, void* user)
+{
+	(void)widget;
+	if (!event || event->type != VGUI_EVENT_CLICK)
+		return;
+	auto* target = static_cast<FolderRemoveTarget*>(user);
+	if (!target || !target->shell)
+	{
+		delete target;
+		return;
+	}
+	Shell& shell = *target->shell;
+	const std::string path = target->path;
+	delete target;
+	shell.library.remove_folder(path);
+	// 移除目录下的曲目由下一次扫描按「已移除」清掉（removed_prefixes_），
+	// 这里立即补扫让结果页直接展示差异。
+	show_notice(shell, "已移除目录，正在重新扫描…", 2500);
+	shell.library.scan_async();
+}
+
+// 清空曲库确认框回调（vgui 不负责释放回调 user，Shell 由宿主持有）。
+// 1=确认清空：逐个移除扫描目录，曲目由补扫统一按「已移除」清理。
+void on_library_dialog(vgui_context*, int result, const char* text, void* user)
+{
+	(void)text;
+	auto* shell = static_cast<Shell*>(user);
+	if (!shell)
+		return;
+	const int action = std::exchange(shell->library_dialog_action, 0);
+	if (result != VGUI_MODAL_RESULT_CONFIRM)
+		return;
+	if (action == 1)
+	{
+		const std::vector<std::string> folders = shell->library.folders();
+		for (const auto& f : folders)
+			shell->library.remove_folder(f);
+		show_notice(*shell, "已清空曲库，正在重新扫描…", 3000);
+		shell->library.scan_async();
+	}
+}
+
+void confirm_clear_library(Shell& shell)
+{
+	if (!shell.ui)
+		return;
+	if (shell.library.folders().empty())
+	{
+		show_notice(shell, "曲库还没有扫描目录", 1800);
+		return;
+	}
+	shell.library_dialog_action = 1;
+	const std::string msg = "确定清空曲库？将移除全部 " +
+		std::to_string(shell.library.folders().size()) + " 个扫描目录与 " +
+		std::to_string(shell.library.tracks().size()) +
+		" 首曲目（磁盘上的音乐文件不受影响，重新扫描即可恢复）。";
+	vgui_dialog_confirm(shell.ui, "清空曲库", msg.c_str(), 1,
+		on_library_dialog, &shell);
+}
+
+void on_clear_library_click(vgui_widget* widget, const vgui_event* event, void* user)
+{
+	(void)widget;
+	if (!event || event->type != VGUI_EVENT_CLICK)
+		return;
+	confirm_clear_library(*static_cast<Shell*>(user));
+}
+
 void build_scan_results(Shell& shell)
 {
 	vgui_widget* c = shell.content;
@@ -4557,6 +4634,27 @@ void build_settings(Shell& shell)
 		music::library::path_to_utf8(shell.library.storage_path());
 	vgui_widget* path_label = add_label(lib, path.c_str(), 12.0f, kMuted);
 	vgui_widget_set_max_size(path_label, 620.0f, 0.0f);
+
+	// 扫描目录列表：逐个可移除（连带清理其曲目），配合「清空曲库」。
+	if (!shell.library.folders().empty())
+	{
+		add_label(lib, "扫描目录", 13.0f, kText);
+		for (const auto& folder : shell.library.folders())
+		{
+			vgui_widget* row = vgui_widget_add(lib, VGUI_PANEL, nullptr);
+			vgui_widget_set_layout(row, VGUI_LAYOUT_ROW);
+			vgui_widget_set_align_items(row, VGUI_ALIGN_CENTER);
+			vgui_widget_set_size(row, 0.0f, 30.0f);
+			vgui_widget_set_gap(row, 10.0f);
+			make_flat(row);
+			vgui_widget* name = add_label(row, folder.c_str(), 12.0f, kMuted);
+			vgui_widget_set_grow(name, 1.0f);
+			vgui_widget_set_max_size(name, 520.0f, 0.0f);
+			add_outlined_button(row, "移除", on_remove_folder_click,
+				new FolderRemoveTarget{ &shell, folder });
+		}
+		add_outlined_button(lib, "清空曲库", on_clear_library_click, &shell);
+	}
 	add_label(lib, "扫描后自动写入，重启自动恢复；另有 .bak 备份", 12.0f, kMuted);
 	// 扫描深度：递归（默认）或仅顶层。切换即重扫，结果页看差异。
 	add_switch_row(lib, "扫描包含子文件夹", shell.library.scan_recursive(),
