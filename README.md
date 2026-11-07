@@ -202,6 +202,12 @@ $env:SDL_AUDIODRIVER = 'dummy'
 
 自测会在 `out/lyrics-test-media/` 造一对中文名假音频 + 歌词并**自动删除**，不会污染 `--library-test out` 的全量扫描。
 
+崩溃转储自测（触发空指针异常，`%APPDATA%\music\MusicPlayer\dumps\` 下应出现 `.dmp`；`std::terminate` 路径同样覆盖）：
+
+```powershell
+.\outindd\music.exe --crash-test
+```
+
 注意在 PowerShell 中单独设置 `SDL_AUDIODRIVER`。`cmd` 的 `set X=y &` 会把尾随空格带进变量，SDL 会报 `Audio target 'dummy ' not available`。
 
 控制台会输出版本信息与测试结果，例如：
@@ -241,5 +247,18 @@ cmake --build out/build/x64-debug --target music_icon_tool
 - 封面使用 vcpkg `stb` 端口的 `stb_image` / `stb_image_resize2` / `stb_image_write`，实现集中在 `src/library/CoverArt.cpp` 单个编译单元，并用 `STB_IMAGE_STATIC` 等宏改为内部链接——vgui 依赖的 `libovg` 已展开过 `stb_image_write`，否则会出现 LNK2005 重复符号。所有图片读写走内存 + `std::filesystem::path`，中文目录安全。
 - vgui 的 samples、editor kit、chart 和 install 在子目录集成时关闭，以缩短构建时间。
 - 构建时会把 vcpkg 的 fontconfig 配置复制到 `out/bin/x64d/fonts/`，程序启动时通过 `FONTCONFIG_FILE` 指向它。
+
+## 打包（M7）
+
+Release 构建后用 CPack 出便携 ZIP（music.exe + fontconfig 配置 + 文档与许可证）：
+
+```powershell
+cmake --build --preset x64-release
+cd outuildd-release
+cpack -G ZIP -B ..\..\package
+# 产物 out/package/music-<版本>-win-x64.zip，解压即用
+```
+
+崩溃转储：未处理 SEH 异常与 `std::terminate` 会把 minidump 写到 `%APPDATA%\music\MusicPlayer\dumps\`（`--crash-test` 可人工验证）。
 
 完整产品与技术规划见 [`docs/player-plan.md`](docs/player-plan.md)；第三方许可证与发布合规见 [`docs/third-party-licenses.md`](docs/third-party-licenses.md)。

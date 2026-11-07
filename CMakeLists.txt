@@ -115,7 +115,9 @@ add_executable(music
     "src/library/LibraryService.cpp"
     "src/library/LibraryService.h"
     "src/ui/VguiHost.cpp"
-    "src/ui/VguiHost.h")
+    "src/ui/VguiHost.h"
+    "src/ui/CrashDump.cpp"
+    "src/ui/CrashDump.h")
 
 target_compile_features(music PRIVATE cxx_std_23)
 target_include_directories(music PRIVATE "${MUSIC_SOURCE_DIR}/src" ${DRLIBS_INCLUDE_DIR})
@@ -159,3 +161,23 @@ endif()
 if(MUSIC_BUILD_TESTS)
     enable_testing()
 endif()
+
+# ---- 打包（M7）：便携 ZIP（CPack）----
+# 内容：music.exe + fontconfig 配置 + 文档与许可证（存在才打包）。
+# 产物：构建目录下 music-<version>-win-x64.zip，命令：cpack -G ZIP -B <目录>。
+install(TARGETS music RUNTIME DESTINATION .)
+if(WIN32 AND VCPKG_INSTALLED_DIR AND VCPKG_TARGET_TRIPLET
+    AND EXISTS "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/etc/fonts")
+    install(DIRECTORY "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/etc/fonts"
+        DESTINATION .)
+endif()
+install(FILES README.md LICENSE.txt DESTINATION . OPTIONAL)
+if(EXISTS "${MUSIC_SOURCE_DIR}/dist/LICENSES")
+    install(DIRECTORY "${MUSIC_SOURCE_DIR}/dist/LICENSES" DESTINATION .)
+endif()
+set(CPACK_GENERATOR "ZIP")
+set(CPACK_PACKAGE_NAME "music")
+set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")
+set(CPACK_PACKAGE_FILE_NAME "music-${PROJECT_VERSION}-win-x64")
+set(CPACK_VERBATIM_VARIABLES YES)
+include(CPack)

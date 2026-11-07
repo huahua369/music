@@ -19,6 +19,7 @@
 #include "playback/PlaybackStore.h"
 #include "playback/PlaylistIO.h"
 #include "ui/VguiHost.h"
+#include "ui/CrashDump.h"
 
 #include <SDL3/SDL.h>
 #include <vgui/vgui.h>
@@ -1643,6 +1644,7 @@ int run_player(const std::vector<std::string>& args)
 	bool crossfade_test = false;
 	bool lyrics_test = false;
 	bool spectrum_test = false;
+	bool crash_test = false;
 	int smoke_frames = 120;
 	const char* audio_test_file = nullptr;
 	const char* open_file = nullptr;
@@ -1662,6 +1664,8 @@ int run_player(const std::vector<std::string>& args)
 			lyrics_test = true;
 		else if (arg == "--spectrum-test")
 			spectrum_test = true;
+		else if (arg == "--crash-test")
+			crash_test = true;
 		else if (arg == "--frames" && i + 1 < args.size())
 			smoke_frames = std::atoi(args[++i].c_str());
 		else if (arg == "--audio-test" && i + 1 < args.size())
@@ -1673,6 +1677,15 @@ int run_player(const std::vector<std::string>& args)
 	}
 	if (smoke_frames < 1)
 		smoke_frames = 1;
+
+	if (crash_test)
+	{
+		// 崩溃转储自测（M7）：故意触发未处理异常，dumps/ 下应出现新的
+		// .dmp 文件。退出码与崩溃方式都与真实崩溃一致，用于人工验证。
+		std::printf("[crash-test] 触发空指针写入，等待转储生成…\n");
+		*reinterpret_cast<volatile int*>(nullptr) = 0;
+		return 2;   // 不可达：异常过滤器不返回
+	}
 
 	if (crossfade_test)
 		return run_crossfade_test();
@@ -1739,6 +1752,8 @@ int wmain(int argc, wchar_t* argv[])
 {
 	// 测试/诊断输出不进缓冲：段错误等异常退出时已打印的内容不会丢。
 	std::setvbuf(stdout, nullptr, _IONBF, 0);
+	// 未处理异常 / std::terminate 时写 minidump（M7 崩溃转储）。
+	music::diag::install_crash_dump();
 	std::vector<std::string> args;
 	args.reserve(static_cast<std::size_t>(argc));
 	for (int i = 0; i < argc; ++i)
