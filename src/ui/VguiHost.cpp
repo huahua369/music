@@ -10,6 +10,8 @@
 #include "AppIcon.h"
 #include "Smtc.h"
 
+#include <SDL3/SDL_tray.h>
+
 #include "audio/AudioEngine.h"
 #include "audio/Dsp.h"
 #include "audio/Spectrum.h"
@@ -944,7 +946,6 @@ struct Shell {
 
 	// ---- 系统集成（M6）----
 	bool sleep_guard_active = false;   // 播放中阻止系统休眠（状态变化才调 API）
-	std::vector<std::string> external_files;   // 二次实例转交的文件路径
 
 	// ---- SMTC 系统媒体面板（M6）：懒初始化（无头测试不注册）----
 	SmtcBridge smtc;
@@ -6411,6 +6412,34 @@ void restore_session(Shell& shell)
 
 struct VguiHost::Impl {
 	app_mgr* app = nullptr;
+	SDL_Tray* tray = nullptr;
+	// 托盘菜单项回调载荷（命令编号），随托盘销毁回收。
+	std::vector<std::unique_ptr<int>> tray_targets;
+
+	// 托盘菜单命令（SDL_tray 回调在主线程触发）：
+	// 0=播放/暂停 1=上一首 2=下一首 3=退出
+	void handle_tray_command(int cmd)
+	{
+		switch (cmd)
+		{
+		case 0:
+			audio.toggle_pause();
+			break;
+		case 1:
+		case 2:
+		{
+			vgui_event ev{};
+			ev.type = VGUI_EVENT_CLICK;
+			(cmd == 1 ? on_prev_click : on_next_click)(nullptr, &ev, &shell);
+			break;
+		}
+		case 3:
+			running = false;   // 正常退出路径：destroy 会落盘播放现场
+			break;
+		default:
+			break;
+		}
+	}
 	font_familys_t* fonts = nullptr;
 	ovg_ctx_cb* commands = nullptr;
 	rvg_t* canvas = nullptr;
@@ -6571,6 +6600,11 @@ struct VguiHost::Impl {
 				shell.store.set_session(ses);
 			}
 			shell.store.save();
+		}
+		if (tray)
+		{
+			SDL_DestroyTray(tray);
+			tray = nullptr;
 		}
 		audio.shutdown();
 		if (!app)
@@ -6909,6 +6943,42 @@ bool VguiHost::create(const char* title, int width, int height)
 		file_drop_target.user = &self.shell;
 		vgui_widget_set_drop_target(vgui_root(self.ui), &file_drop_target);
 	}
+
+	// ---- 托盘（M6，SDL_tray）：播放控制 + 退出 ----
+	{
+		const std::vector<std::uint8_t> rgba = render_app_icon(64);
+		SDL_Surface* icon = SDL_CreateSurfaceFrom(64, 64,
+			SDL_PIXELFORMAT_RGBA32,
+			const_cast<std::uint8_t*>(rgba.data()), 64 * 4);
+		self.tray = SDL_CreateTray(icon, "music — 本地音乐播放器");
+		SDL_DestroySurface(icon);
+		if (self.tray)
+		{
+			SDL_TrayMenu* menu = SDL_CreateTrayMenu(self.tray);
+			auto add_cmd = [&](const char* label, int cmd)
+			{
+				self.tray_targets.emplace_back(
+					std::make_unique<int>(cmd));
+				SDL_TrayEntry* entry = SDL_InsertTrayEntryAt(menu, -1, label,
+					SDL_TRAYENTRY_BUTTON);
+				if (entry)
+				{
+					SDL_SetTrayEntryCallback(entry,
+						[](void* ud, SDL_TrayEntry*)
+						{
+							auto* self = static_cast<Impl*>(ud);
+							if (self)
+								self->handle_tray_command(*static_cast<int*>(ud));
+						}, self.tray_targets.back().get());
+				}
+			};
+			add_cmd("播放 / 暂停", 0);
+			add_cmd("上一首", 1);
+			add_cmd("下一首", 2);
+			SDL_InsertTrayEntryAt(menu, -1, nullptr, 0);   // label=null 即分隔线
+			add_cmd("退出", 3);
+		}
+	}
 	// 恢复窗口位置：目标点不在任何显示器上（拔掉显示器等）时保留默认
 	// 位置，避免窗口丢到屏幕外；尺寸已在建窗时采用，最后再最大化。
 	{
@@ -6936,6 +7006,19 @@ bool VguiHost::create(const char* title, int width, int height)
 	if (self.audio.initialize())
 	{
 		self.audio.set_volume(0.8f);
+		// 设备热插拔（M6）：输出设备被移除时重建输出并恢复播放。事件监听
+		// 只做比对与置请求，实际重建由引擎 worker 线程安全执行。
+		SDL_AddEventWatch([](void* ud, SDL_Event* event) -> bool
+		{
+			auto* self = static_cast<Impl*>(ud);
+			if (!self ||
+				event->type != SDL_EVENT_AUDIO_DEVICE_REMOVED)
+				return true;
+			if (self->audio.output_device() != 0 &&
+				event->adevice.which == self->audio.output_device())
+				self->audio.recover_device();
+			return true;
+		}, &self);
 	}
 	else
 	{

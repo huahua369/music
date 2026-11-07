@@ -77,6 +77,7 @@ struct AudioEngine::Impl {
 	bool stop_requested = false;
 	bool pause_requested = false;
 	bool restart_requested = false;
+	bool device_recover_requested = false;   // 设备热插拔恢复（worker 执行）
 	double seek_request_ms = -1.0;
 	float volume = 0.8f;
 	EqSettings eq_next;              // 新的均衡器设置，worker 应用后清脏标记
@@ -119,8 +120,8 @@ struct AudioEngine::Impl {
 
 	// ---- 交叉淡化（worker 线程内部状态）----
 	// 喂料流：当前曲目写入的流。绝大多数时候就是设备宿主流 stream；
-	// 一次淡化转正后指向原来的淡入流。宿主流由 SDL_OpenAudioDeviceStream
-	// 创建（销毁它会连设备一起关掉），因此永远保持绑定、绝不销毁。
+	// 一次淡化转正后指向原来的淡入流。宿主流由手动 SDL_CreateAudioStream
+	// 创建（设备热插拔恢复时会随设备一起销毁重建，见 recover_output_locked）。
 	SDL_AudioStream* active = nullptr;
 	// 淡入流：淡化开始时创建、绑到同一设备（SDL 自动混音 + 重采样，
 	// 两首采样率不同也能淡），转正后成为 active。
@@ -139,6 +140,7 @@ struct AudioEngine::Impl {
 	void run();
 	void clear_track();
 	void apply_seek(double target_ms);
+	void recover_output_locked();   // 设备重建（worker 锁内调用）
 	void update_position();
 	std::uint64_t queued_frames() const;
 	std::int64_t target_bytes() const;
@@ -287,6 +289,91 @@ void AudioEngine::Impl::apply_seek(double target_ms)
 	}
 	position_ms = seek_base_ms;
 	update_position();
+}
+
+// 输出设备被移除后的恢复（worker 锁内调用）：重建逻辑设备与主流，
+// 保持当前曲目与位置——解码器读的是文件，与设备无关，按需 seek 即可。
+void AudioEngine::Impl::recover_output_locked()
+{
+	const bool was_playing = state == PlayerState::Playing
+		|| state == PlayerState::Loading;
+	const double pos = position_ms;
+
+	cancel_fade();
+	if (active && active != stream)
+	{
+		SDL_UnbindAudioStream(active);
+		SDL_DestroyAudioStream(active);
+	}
+	active = nullptr;
+	if (stream)
+	{
+		SDL_UnbindAudioStream(stream);
+		SDL_DestroyAudioStream(stream);
+		stream = nullptr;
+	}
+	if (device)
+	{
+		SDL_CloseAudioDevice(device);
+		device = 0;
+	}
+
+	SDL_AudioSpec spec = {};
+	spec.format = SDL_AUDIO_F32;
+	spec.channels = 2;
+	spec.freq = 48000;
+	device = SDL_OpenAudioDevice(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec);
+	if (device == 0)
+	{
+		state = PlayerState::Error;
+		error = std::string("音频设备恢复失败: ") + SDL_GetError();
+		return;
+	}
+	stream = SDL_CreateAudioStream(&spec, &spec);
+	if (!stream || !SDL_BindAudioStream(device, stream))
+	{
+		const std::string reason = stream
+			? std::string("绑定音频流失败: ") + SDL_GetError()
+			: std::string("创建音频流失败: ") + SDL_GetError();
+		if (stream)
+		{
+			SDL_DestroyAudioStream(stream);
+			stream = nullptr;
+		}
+		SDL_CloseAudioDevice(device);
+		device = 0;
+		state = PlayerState::Error;
+		error = reason;
+		return;
+	}
+	SDL_SetAudioStreamGain(stream, volume);
+	active = stream;
+	eof = false;
+	eof_last_queued = 0;
+	eof_stalls = 0;
+	spectrum.reset();
+
+	if (!play_path.empty() && decoder.is_open())
+	{
+		// 回到原位置继续（或保持暂停）。
+		apply_seek(pos);
+		state = was_playing ? PlayerState::Playing : PlayerState::Paused;
+		if (was_playing)
+		{
+			fed_frames = static_cast<std::uint64_t>(
+				pos * static_cast<double>(sample_rate) / 1000.0 + 0.5);
+		}
+		else
+		{
+			SDL_PauseAudioStreamDevice(stream);
+		}
+		position_ms = pos;
+		update_position();
+	}
+	else
+	{
+		state = PlayerState::Stopped;
+	}
 }
 
 // 淡化推进：两路补水 + 按可听位置推进增益斜坡 + 完成判定。
@@ -579,12 +666,33 @@ void AudioEngine::Impl::run()
 			}
 			continue;
 		}
+		if (device_recover_requested)
+		{
+			device_recover_requested = false;
+			recover_output_locked();
+			continue;
+		}
 		if (pause_requested)
 		{
 			if (state == PlayerState::Playing)
 			{
 				update_position();
+				// 暂停淡出（约 70ms）：流增益从当前音量斜坡到 0 再挂起，
+				// 避免直接暂停产生的「啪」声；挂起后恢复增益，恢复播放
+				// 时再淡入。持锁 70ms 一次，感知不到。
+				const float base = volume;
+				for (int i = 6; i >= 0; --i)
+				{
+					const float g = base * static_cast<float>(i) / 6.0f;
+					SDL_SetAudioStreamGain(stream, g);
+					if (active && active != stream)
+						SDL_SetAudioStreamGain(active, g);
+					cv.wait_for(lock, std::chrono::milliseconds(10));
+				}
 				SDL_PauseAudioStreamDevice(stream);
+				SDL_SetAudioStreamGain(stream, base);
+				if (active && active != stream)
+					SDL_SetAudioStreamGain(active, base);
 				state = PlayerState::Paused;
 			}
 			update_position();
@@ -593,7 +701,20 @@ void AudioEngine::Impl::run()
 		}
 		if (state == PlayerState::Paused)
 		{
+			// 恢复淡入：先以 0 增益解除挂起，再斜坡回到当前音量。
+			const float base = volume;
+			SDL_SetAudioStreamGain(stream, 0.0f);
+			if (active && active != stream)
+				SDL_SetAudioStreamGain(active, 0.0f);
 			SDL_ResumeAudioStreamDevice(stream);
+			for (int i = 1; i <= 6; ++i)
+			{
+				const float g = base * static_cast<float>(i) / 6.0f;
+				SDL_SetAudioStreamGain(stream, g);
+				if (active && active != stream)
+					SDL_SetAudioStreamGain(active, g);
+				cv.wait_for(lock, std::chrono::milliseconds(10));
+			}
 			state = PlayerState::Playing;
 			continue;
 		}
@@ -967,6 +1088,21 @@ void AudioEngine::toggle_pause()
 		self.restart_requested = true;
 	}
 	self.cv.notify_all();
+}
+
+void AudioEngine::recover_device()
+{
+	Impl& self = *impl_;
+	std::lock_guard lock(self.mutex);
+	self.device_recover_requested = true;
+	self.cv.notify_all();
+}
+
+unsigned int AudioEngine::output_device() const
+{
+	Impl& self = *impl_;
+	std::lock_guard lock(self.mutex);
+	return static_cast<unsigned int>(self.device);
 }
 
 void AudioEngine::stop()

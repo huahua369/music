@@ -53,6 +53,11 @@ public:
 	void stop();
 	void seek(double position_ms);
 	void set_volume(float volume);
+	// 设备热插拔（M6）：输出设备被移除后重建设备与流，尽量保持当前
+	// 曲目与位置。线程安全（内部经 worker 线程执行重建）。
+	void recover_device();
+	// 当前输出设备 id（热插拔比对用；0 = 未打开）。
+	unsigned int output_device() const;
 	// 均衡器设置（十段 peaking + 前级增益）。线程安全；应用到的是其后
 	// 解码出的音频（缓冲里已有的最多 1.5 秒旧设置）。
 	void set_equalizer(const EqSettings& settings);
