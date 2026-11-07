@@ -6257,6 +6257,17 @@ void reset_ui_refs(Shell& shell)
 	shell.slider_duration_ms = -1.0;
 	shell.sleep_time_label = nullptr;
 	shell.shown_sleep_text.clear();
+	// 设置页滚动位置：整树重建（切主题等）同样会销毁内容区，取值必须在
+	// 随后的 vgui_widget_clear 之前。rebuild_content 开头的同名捕获只覆盖
+	// 「内容区级重建」（此时面板还活着）；整树重建走到那里时面板已释放，
+	// 读它就是悬垂指针（设置页切主题崩溃实测）。取完置空，两处互不重复生效。
+	if (shell.current_page == Page::Settings && shell.settings_scroll)
+	{
+		float sx = 0.0f, sy = 0.0f;
+		vgui_panel_get_scroll(shell.settings_scroll, &sx, &sy);
+		shell.settings_scroll_y = sy;
+	}
+	shell.settings_scroll = nullptr;
 }
 
 // 清空 vgui root 后按当前调色板重建整个界面，再恢复开关态。
