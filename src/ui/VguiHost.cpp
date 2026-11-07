@@ -884,6 +884,16 @@ struct Shell {
 	vgui_widget* crossfade_sec_label = nullptr;
 	std::string shown_crossfade_sec;
 
+	// ---- 睡眠定时（设置页·播放卡片）----
+	vgui_widget* sleep_time_label = nullptr;
+	std::string shown_sleep_text;   // 剩余时间标签的差量刷新缓存
+	bool sleep_timer_on = false;
+	Uint64 sleep_deadline = 0;      // SDL_GetTicks 基准
+	int sleep_minutes = 30;
+
+	// 外观：减少动画（vgui 悬停/勾选过渡近似直通）。会话内生效。
+	bool reduce_animations = false;
+
 	// ---- 歌词页（全屏沉浸式，参考酷我音乐）----
 	// 数据只按曲目路径缓存一份；切歌（含交叉淡化转正）时重新读 .lrc。
 	// 控件随整棵 UI 重建，reset_ui_refs 会把下列指针全部置空并置
@@ -1137,6 +1147,73 @@ void show_notice(Shell& shell, std::string text, Uint64 duration_ms = 2500)
 {
 	shell.notice = std::move(text);
 	shell.notice_until = SDL_GetTicks() + duration_ms;
+}
+
+// ---- 睡眠定时（不持久化：每次启动都是关的）----
+// 到点前 10 秒按剩余时间线性淡出引擎音量（不动 shell 的音量基准），
+// 到点暂停并恢复音量——用户下次手动播放还是原来的响度。
+
+// 剩余时间的展示文案；定时关闭时返回空串（设置页标签隐藏语义）。
+std::string sleep_remaining_text(Shell& shell)
+{
+	if (!shell.sleep_timer_on)
+		return {};
+	const Uint64 now = SDL_GetTicks();
+	if (now >= shell.sleep_deadline)
+		return "即将暂停";
+	const Uint64 remain_s = (shell.sleep_deadline - now) / 1000;
+	char buf[32];
+	if (remain_s >= 60)
+		std::snprintf(buf, sizeof(buf), "%u 分 %u 秒后暂停",
+			static_cast<unsigned>(remain_s / 60),
+			static_cast<unsigned>(remain_s % 60));
+	else
+		std::snprintf(buf, sizeof(buf), "%u 秒后暂停",
+			static_cast<unsigned>(remain_s));
+	return buf;
+}
+
+void arm_sleep_timer(Shell& shell, int minutes)
+{
+	shell.sleep_minutes = minutes;
+	shell.sleep_deadline = SDL_GetTicks() +
+		static_cast<Uint64>(minutes) * 60'000;
+	shell.sleep_timer_on = true;
+	show_notice(shell, "睡眠定时已开启：" + std::to_string(minutes) +
+		" 分钟后暂停播放", 3000);
+}
+
+void tick_sleep_timer(Shell& shell, const music::audio::Snapshot& snap)
+{
+	if (!shell.sleep_timer_on || !shell.audio)
+		return;
+	const Uint64 now = SDL_GetTicks();
+	if (now >= shell.sleep_deadline)
+	{
+		shell.sleep_timer_on = false;
+		// 恢复基础音量再暂停：淡出只动引擎瞬时音量，用户基准不变。
+		shell.audio->set_volume(snap.volume);
+		shell.audio->pause();
+		show_notice(shell, "睡眠定时：已暂停播放", 3500);
+		return;
+	}
+	const Uint64 remain = shell.sleep_deadline - now;
+	if (remain < 10'000)
+		shell.audio->set_volume(snap.volume *
+			static_cast<float>(remain) / 10'000.0f);
+}
+
+// ---- 减少动画：把 vgui 的悬停/勾选过渡速率拉高到近似直通 ----
+// vgui 默认 animation_speed=18（指数趋近），1000 时一帧内完成，视觉上
+// 就是「无过渡」。主题切换会重设样式，apply_theme 之后要重新应用。
+void apply_animation_speed(Shell& shell)
+{
+	if (!shell.ui)
+		return;
+	vgui_style style;
+	vgui_context_get_style(shell.ui, &style);
+	style.animation_speed = shell.reduce_animations ? 1000.0f : 18.0f;
+	vgui_context_set_style(shell.ui, &style);
 }
 
 // 队列项只存路径；显示时优先用曲库里的真实标签（--open 的外部文件回退文件名）。
@@ -1577,17 +1654,138 @@ int drag_drop_impl(Shell& shell, int kind, vgui_widget* list, float x, float y)
 	return 1;
 }
 
+// ---- 资源管理器拖入（M6）：音频文件加入队列并从第一个开始播放，
+// 文件夹加入扫描目录并立即补扫。整窗生效——根控件挂同一个 drop target，
+// 队列/歌单列表的行拖拽目标是更深的控件，只拦截内部 CUSTOM 拖拽；
+// 文件拖到列表上方时也转发到这里（否则会被列表目标拒绝且不上溯）。
+void handle_os_file_drop(Shell& shell, const vgui_drag_payload* payload)
+{
+	if (!payload || payload->kind != VGUI_DRAG_FILES ||
+		payload->file_count <= 0)
+		return;
+	const auto extensions = music::library::supported_extensions();
+	int added = 0, folders = 0, skipped = 0;
+	std::size_t first_index = music::playback::PlayQueue::npos;
+	for (int i = 0; i < payload->file_count; ++i)
+	{
+		const char* raw = payload->files[i];
+		if (!raw || !*raw)
+			continue;
+		// SDL 交付的路径是 UTF-8；fs::path 窄字符构造走 ACP，中文路径必须
+		// 走 path_from_utf8（与曲库统一）。
+		const std::filesystem::path p = music::library::path_from_utf8(raw);
+		std::error_code ec;
+		if (std::filesystem::is_directory(p, ec))
+		{
+			shell.library.add_folder(raw);
+			++folders;
+			continue;
+		}
+		std::string ext = music::library::path_to_utf8(p.extension());
+		for (char& c : ext)
+			c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+		if (std::find(extensions.begin(), extensions.end(), ext) ==
+			extensions.end())
+		{
+			++skipped;
+			continue;
+		}
+		shell.queue.add(raw);
+		if (first_index == music::playback::PlayQueue::npos)
+			first_index = shell.queue.size() - 1;
+		++added;
+	}
+	if (folders > 0)
+	{
+		shell.library.scan_async();
+		show_notice(shell, "已加入 " + std::to_string(folders) +
+			" 个扫描目录，正在扫描…", 2500);
+	}
+	if (added > 0)
+	{
+		play_queue_index(shell, first_index);
+		std::string msg = "已加入 " + std::to_string(added) + " 首并开始播放";
+		if (folders > 0)
+			msg += "（另有 " + std::to_string(folders) + " 个目录正在扫描）";
+		if (skipped > 0)
+			msg += " · 跳过 " + std::to_string(skipped) + " 个不支持的文件";
+		show_notice(shell, msg, 3000);
+	}
+	else if (folders == 0 && skipped > 0)
+	{
+		show_notice(shell, "拖入的文件都不是受支持的音频格式", 2500);
+	}
+}
+
+int osfile_can_accept(void* user, const vgui_drag_payload* payload)
+{
+	(void)user;
+	return payload && payload->kind == VGUI_DRAG_FILES;
+}
+
+void osfile_hover(void* user, const vgui_drag_payload* payload, float x, float y,
+	vgui_drop_hint* hint)
+{
+	// 整窗接收不需要插入指示；把 hint 置空即可。
+	(void)user;
+	(void)payload;
+	(void)x;
+	(void)y;
+	if (hint)
+		*hint = {};
+}
+
+int osfile_drop(void* user, const vgui_drag_payload* payload, float x, float y)
+{
+	(void)x;
+	(void)y;
+	auto* shell = static_cast<Shell*>(user);
+	if (!shell)
+		return 0;
+	handle_os_file_drop(*shell, payload);
+	return 1;
+}
+
+// 窗口状态恢复用：点是否落在某个显示器的范围内（SDL3 DisplayID 接口）。
+bool window_point_on_display(int x, int y)
+{
+	int count = 0;
+	SDL_DisplayID* displays = SDL_GetDisplays(&count);
+	if (!displays)
+		return false;
+	bool on_screen = false;
+	for (int i = 0; i < count; ++i)
+	{
+		SDL_Rect bounds{};
+		if (SDL_GetDisplayBounds(displays[i], &bounds) &&
+			x >= bounds.x && x < bounds.x + bounds.w &&
+			y >= bounds.y && y < bounds.y + bounds.h)
+		{
+			on_screen = true;
+			break;
+		}
+	}
+	SDL_free(displays);
+	return on_screen;
+}
+
 int queue_can_accept(void* user, const vgui_drag_payload* payload)
 {
 	auto* shell = static_cast<Shell*>(user);
-	return shell && payload && payload->kind == VGUI_DRAG_CUSTOM &&
-		shell->drag_kind == 1;
+	return shell && payload && (payload->kind == VGUI_DRAG_FILES ||
+		(payload->kind == VGUI_DRAG_CUSTOM && shell->drag_kind == 1));
 }
 
 void queue_hover(void* user, const vgui_drag_payload* payload, float x, float y,
 	vgui_drop_hint* hint)
 {
-	(void)payload;
+	// 系统文件拖入不在列表里画插入线（落点交给 osfile 逻辑）。
+	if (payload && payload->kind == VGUI_DRAG_FILES)
+	{
+		if (hint)
+			*hint = {};
+		return;
+	}
 	auto* shell = static_cast<Shell*>(user);
 	if (shell)
 		drag_hover_impl(*shell, 1, shell->song_list, x, y, hint);
@@ -1595,22 +1793,33 @@ void queue_hover(void* user, const vgui_drag_payload* payload, float x, float y,
 
 int queue_drop(void* user, const vgui_drag_payload* payload, float x, float y)
 {
-	(void)payload;
 	auto* shell = static_cast<Shell*>(user);
-	return shell ? drag_drop_impl(*shell, 1, shell->song_list, x, y) : 0;
+	if (!shell)
+		return 0;
+	if (payload && payload->kind == VGUI_DRAG_FILES)
+	{
+		handle_os_file_drop(*shell, payload);
+		return 1;
+	}
+	return drag_drop_impl(*shell, 1, shell->song_list, x, y);
 }
 
 int playlist_can_accept(void* user, const vgui_drag_payload* payload)
 {
 	auto* shell = static_cast<Shell*>(user);
-	return shell && payload && payload->kind == VGUI_DRAG_CUSTOM &&
-		shell->drag_kind == 2;
+	return shell && payload && (payload->kind == VGUI_DRAG_FILES ||
+		(payload->kind == VGUI_DRAG_CUSTOM && shell->drag_kind == 2));
 }
 
 void playlist_hover(void* user, const vgui_drag_payload* payload, float x, float y,
 	vgui_drop_hint* hint)
 {
-	(void)payload;
+	if (payload && payload->kind == VGUI_DRAG_FILES)
+	{
+		if (hint)
+			*hint = {};
+		return;
+	}
 	auto* shell = static_cast<Shell*>(user);
 	if (shell)
 		drag_hover_impl(*shell, 2, shell->playlist_tracks, x, y, hint);
@@ -1618,9 +1827,15 @@ void playlist_hover(void* user, const vgui_drag_payload* payload, float x, float
 
 int playlist_drop(void* user, const vgui_drag_payload* payload, float x, float y)
 {
-	(void)payload;
 	auto* shell = static_cast<Shell*>(user);
-	return shell ? drag_drop_impl(*shell, 2, shell->playlist_tracks, x, y) : 0;
+	if (!shell)
+		return 0;
+	if (payload && payload->kind == VGUI_DRAG_FILES)
+	{
+		handle_os_file_drop(*shell, payload);
+		return 1;
+	}
+	return drag_drop_impl(*shell, 2, shell->playlist_tracks, x, y);
 }
 
 void refresh_player(Shell& shell)
@@ -4435,6 +4650,55 @@ struct FolderRemoveTarget
 	std::string path;
 };
 
+// ---- 睡眠定时 / 减少动画 的设置页回调 ----
+struct SleepMinutesTarget { Shell* shell; int minutes; };
+
+void on_sleep_minutes_click(vgui_widget* widget, const vgui_event* event, void* user)
+{
+	(void)widget;
+	if (!event || event->type != VGUI_EVENT_CLICK)
+		return;
+	auto* target = static_cast<SleepMinutesTarget*>(user);
+	if (!target || !target->shell)
+	{
+		delete target;
+		return;
+	}
+	Shell& shell = *target->shell;
+	const int minutes = target->minutes;
+	delete target;
+	arm_sleep_timer(shell, minutes);
+}
+
+void on_sleep_timer_value(vgui_widget* widget, float value, void* user)
+{
+	(void)widget;
+	auto* shell = static_cast<Shell*>(user);
+	if (!shell)
+		return;
+	if (value > 0.5f)
+	{
+		arm_sleep_timer(*shell, shell->sleep_minutes);
+	}
+	else
+	{
+		shell->sleep_timer_on = false;
+		show_notice(*shell, "睡眠定时已关闭", 2000);
+	}
+}
+
+void on_reduce_animations_value(vgui_widget* widget, float value, void* user)
+{
+	(void)widget;
+	auto* shell = static_cast<Shell*>(user);
+	if (!shell)
+		return;
+	shell->reduce_animations = value > 0.5f;
+	apply_animation_speed(*shell);
+	show_notice(*shell, shell->reduce_animations ? "已减少动画" : "动画已恢复",
+		2000);
+}
+
 void on_remove_folder_click(vgui_widget* widget, const vgui_event* event, void* user)
 {
 	(void)widget;
@@ -4696,7 +4960,8 @@ void build_settings(Shell& shell)
 
 	vgui_widget* appear = add_section_card(c, "外观");
 	add_switch_row(appear, "暗色主题", shell.dark, on_theme_toggle, &shell, false);
-	add_switch_row(appear, "减少动画", false);
+	add_switch_row(appear, "减少动画（悬停/勾选不再过渡）", shell.reduce_animations,
+		on_reduce_animations_value, &shell, false);
 
 	vgui_widget* playback = add_section_card(c, "播放");
 	add_switch_row(playback, "交叉淡化（自动切歌平滑过渡）",
@@ -4726,7 +4991,24 @@ void build_settings(Shell& shell)
 			format_crossfade_sec(shell.crossfade.seconds).c_str(), 12.0f, kMuted);
 		shell.shown_crossfade_sec.clear();
 	}
-	add_switch_row(playback, "睡眠定时", false);
+	// 睡眠定时：真开关 + 剩余时间行内标签 + 时长预设。到点前 10 秒淡出、
+	// 到点暂停；定时随会话有效，重启后默认关闭。
+	add_switch_row(playback, "睡眠定时（到点淡出并暂停）", shell.sleep_timer_on,
+		on_sleep_timer_value, &shell, false);
+	shell.sleep_time_label = add_label(playback, "", 12.0f, kMuted);
+	vgui_widget* sleeprow = vgui_widget_add(playback, VGUI_PANEL, nullptr);
+	vgui_widget_set_layout(sleeprow, VGUI_LAYOUT_ROW);
+	vgui_widget_set_align_items(sleeprow, VGUI_ALIGN_CENTER);
+	vgui_widget_set_size(sleeprow, 0.0f, 32.0f);
+	vgui_widget_set_gap(sleeprow, 8.0f);
+	make_flat(sleeprow);
+	add_label(sleeprow, "时长", 12.0f, kMuted);
+	for (const int minutes : {30, 60, 90, 120})
+	{
+		const std::string label = std::to_string(minutes) + " 分钟";
+		add_outlined_button(sleeprow, label.c_str(), on_sleep_minutes_click,
+			new SleepMinutesTarget{ &shell, minutes });
+	}
 
 	// 均衡器：启用开关 + 预设 + 前级 + 十段滑杆。滑杆拖动只改内存与
 	// 引擎系数，落盘走 5 秒节流。
@@ -5831,6 +6113,8 @@ void reset_ui_refs(Shell& shell)
 	shell.shown_queue_revision = static_cast<std::uint64_t>(-1);
 	shell.shown_current = music::playback::PlayQueue::npos;
 	shell.slider_duration_ms = -1.0;
+	shell.sleep_time_label = nullptr;
+	shell.shown_sleep_text.clear();
 }
 
 // 清空 vgui root 后按当前调色板重建整个界面，再恢复开关态。
@@ -5841,6 +6125,7 @@ void rebuild_ui(Shell& shell)
 	if (!ui)
 		return;
 	apply_theme(ui);
+	apply_animation_speed(shell);   // 主题重设样式后恢复「减少动画」偏好
 	reset_ui_refs(shell);
 	vgui_widget_clear(vgui_root(ui));
 	build_layout(ui, shell);
@@ -6041,6 +6326,23 @@ struct VguiHost::Impl {
 		{
 			const music::audio::Snapshot snap = audio.snapshot();
 			capture_session(shell, snap);
+			// 窗口状态记忆（M6）：位置/大小/最大化随会话一起写盘。最大化的
+			// 窗口 GetWindowPosition 返回的是还原后几何，恢复时先摆位再最大化。
+			if (window && window->window)
+			{
+				SDL_Window* sdl = window->window;
+				int wx = 0, wy = 0, ww = 0, wh = 0;
+				SDL_GetWindowPosition(sdl, &wx, &wy);
+				SDL_GetWindowSize(sdl, &ww, &wh);
+				music::playback::SessionState ses = shell.store.session();
+				ses.win_x = wx;
+				ses.win_y = wy;
+				ses.win_w = ww;
+				ses.win_h = wh;
+				ses.win_maximized =
+					(SDL_GetWindowFlags(sdl) & SDL_WINDOW_MAXIMIZED) != 0;
+				shell.store.set_session(ses);
+			}
 			shell.store.save();
 		}
 		audio.shutdown();
@@ -6157,6 +6459,15 @@ struct VguiHost::Impl {
 				rebuild_content(shell);
 		}
 		refresh_player(shell);
+		// 睡眠定时：到点前淡出、到点暂停；设置页可见时刷新剩余时间标签。
+		if (shell.sleep_timer_on)
+		{
+			const music::audio::Snapshot snap = audio.snapshot();
+			tick_sleep_timer(shell, snap);
+		}
+		if (shell.sleep_time_label)
+			set_text(shell.sleep_time_label, shell.shown_sleep_text,
+				sleep_remaining_text(shell));
 
 		commands->clear(canvas);
 		commands->reset_clip(canvas, 1);
@@ -6229,9 +6540,21 @@ bool VguiHost::create(const char* title, int width, int height)
 	self.shell.ui = self.ui;
 	apply_palette(self.shell.dark);
 	apply_theme(self.ui);
+	apply_animation_speed(self.shell);
 	vgui_context_set_size(self.ui, width, height);
 	self.shell.audio = &self.audio;
 	create_icons(self.shell, self.ui);
+	// 整窗接受资源管理器拖入的音频/文件夹（M6）。vgui 会拷贝 target 结构，
+	// 队列/歌单列表的行拖拽目标更深、只拦截内部拖拽，文件拖放会转发到
+	// handle_os_file_drop。
+	{
+		vgui_drop_target file_drop_target = {};
+		file_drop_target.can_accept = osfile_can_accept;
+		file_drop_target.hover = osfile_hover;
+		file_drop_target.drop = osfile_drop;
+		file_drop_target.user = &self.shell;
+		vgui_widget_set_drop_target(vgui_root(self.ui), &file_drop_target);
+	}
 	// 启动即从 JSON 恢复曲库与目录；文件不存在/损坏时保持空曲库，不阻塞启动。
 	const std::uint64_t t0 = SDL_GetTicks();
 	if (self.shell.library.load())
@@ -6250,6 +6573,23 @@ bool VguiHost::create(const char* title, int width, int height)
 			self.shell.store.playlists().size(),
 			self.shell.store.history(0).size(),
 			self.shell.store.session().queue.size());
+	}
+	// 恢复上次的窗口位置与大小（M6 窗口状态记忆）。窗口创建在 load 之前，
+	// 只能事后摆位——先位置后大小再最大化；目标点不在任何显示器上
+	// （拔掉显示器等）时保留默认位置，避免窗口丢到屏幕外。
+	{
+		const auto& ses = self.shell.store.session();
+		if (ses.win_w >= 400 && ses.win_h >= 240 && self.window &&
+			self.window->window)
+		{
+			SDL_Window* sdl = self.window->window;
+			if (ses.win_x != -32000 && ses.win_y != -32000 &&
+				window_point_on_display(ses.win_x, ses.win_y))
+				SDL_SetWindowPosition(sdl, ses.win_x, ses.win_y);
+			SDL_SetWindowSize(sdl, ses.win_w, ses.win_h);
+			if (ses.win_maximized)
+				SDL_MaximizeWindow(sdl);
+		}
 	}
 	const std::uint64_t t2 = SDL_GetTicks();
 	build_layout(self.ui, self.shell);

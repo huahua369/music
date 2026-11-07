@@ -949,6 +949,9 @@ int run_store_test()
 		std::fabs(rs.volume - 0.42f) < 0.001 &&
 		rs.shuffle && rs.repeat == mp::RepeatMode::One && rs.muted,
 		"session round-trip");
+	// 窗口状态记忆（M6）：st 里未设置的 win 字段保持哨兵，往返不产生假值。
+	check(rs.win_w == 0 && rs.win_x == -32000 && !rs.win_maximized,
+		"window state defaults round-trip");
 	// ---- 重新定位：歌单 / 历史 / 会话队列里的旧路径一起换掉 ----
 	{
 		const fs::path replace_storage = fs::absolute("out/store-test-replace.json");
@@ -1734,6 +1737,8 @@ std::string wide_to_utf8(const wchar_t* text)
 // 这样含中文/日文等字符的文件路径不会经过系统 ANSI 代码页。
 int wmain(int argc, wchar_t* argv[])
 {
+	// 测试/诊断输出不进缓冲：段错误等异常退出时已打印的内容不会丢。
+	std::setvbuf(stdout, nullptr, _IONBF, 0);
 	std::vector<std::string> args;
 	args.reserve(static_cast<std::size_t>(argc));
 	for (int i = 0; i < argc; ++i)

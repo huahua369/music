@@ -62,6 +62,14 @@ struct SessionState {
 	bool shuffle = false;
 	RepeatMode repeat = RepeatMode::Off;
 	bool muted = false;
+
+	// 窗口状态记忆：win_w/h 为 0 表示未记录（旧版本 JSON），不恢复；
+	// win_x/y 用 -32000（屏幕外的哨兵值）表示未记录。
+	std::int32_t win_x = -32000;
+	std::int32_t win_y = -32000;
+	std::int32_t win_w = 0;
+	std::int32_t win_h = 0;
+	bool win_maximized = false;
 };
 
 class PlaybackStore {
