@@ -964,13 +964,13 @@ struct Shell {
 	// 撤销（Ctrl+Z）：只记最近一次「移除」，可以原位放回。播放器里连续
 	// 误删的概率很低，维护完整撤销栈的收益不抵复杂度。
 	struct UndoAction {
-		enum class Kind { None, QueueTrack, PlaylistTrack, Playlist };
+		enum class Kind { None, QueueTrack, PlaylistTrack, Playlist, PlaylistClear };
 		Kind kind = Kind::None;
 		std::uint64_t playlist_id = 0;
 		std::size_t index = 0;
 		std::string path;
 		std::string title;
-		music::playback::Playlist playlist;   // Kind::Playlist 时的整份快照
+		music::playback::Playlist playlist;   // Kind::Playlist / PlaylistClear 的快照
 	};
 	UndoAction undo;
 
@@ -2592,6 +2592,14 @@ void remember_playlist_deleted(Shell& shell, const music::playback::Playlist& pl
 	shell.undo.playlist = pl;
 }
 
+void remember_playlist_cleared(Shell& shell, const music::playback::Playlist& pl)
+{
+	shell.undo = {};
+	shell.undo.kind = UndoKind::PlaylistClear;
+	shell.undo.playlist_id = pl.id;
+	shell.undo.playlist = pl;   // 快照里带清空前的完整曲目顺序
+}
+
 void undo_last(Shell& shell)
 {
 	if (shell.undo.kind == UndoKind::None)
@@ -2639,6 +2647,26 @@ void undo_last(Shell& shell)
 		show_notice(shell, "已恢复歌单「" + snap.name + "」", 2500);
 		shell.current_page = Page::Playlists;
 		shell.pending_ui_rebuild = true;
+		break;
+	}
+	case UndoKind::PlaylistClear:
+	{
+		const auto* pl = shell.store.find_playlist(action.playlist_id);
+		if (!pl)
+		{
+			show_notice(shell, "「" + action.playlist.name + "」已不存在，无法恢复曲目",
+				2500);
+			return;
+		}
+		if (!shell.store.restore_tracks(action.playlist_id, action.playlist.paths))
+		{
+			show_notice(shell, "恢复曲目失败", 2500);
+			return;
+		}
+		persist_now(shell);
+		show_notice(shell, "已恢复「" + action.playlist.name + "」的 " +
+			std::to_string(action.playlist.paths.size()) + " 首曲目", 2500);
+		shell.pending_content_rebuild = true;
 		break;
 	}
 	default:
@@ -3896,6 +3924,33 @@ void on_save_queue_click(vgui_widget* widget, const vgui_event* event, void* use
 	prompt_save_queue(*static_cast<Shell*>(user));
 }
 
+// 清空当前选中歌单的全部曲目（歌单本身保留）。与清空队列一致：不弹确认，
+// 靠 Ctrl+Z 整批恢复（快照带回清空前的完整顺序）。播放不受影响——队列
+// 与歌单是两份数据，正在播的歌不会被打断。
+void on_clear_playlist_click(vgui_widget* widget, const vgui_event* event, void* user)
+{
+	(void)widget;
+	if (!event || event->type != VGUI_EVENT_CLICK)
+		return;
+	auto* shell = static_cast<Shell*>(user);
+	const auto* pl = shell->store.find_playlist(shell->selected_playlist_id);
+	if (!pl)
+		return;
+	if (pl->paths.empty())
+	{
+		show_notice(*shell, "这个歌单已经是空的", 1800);
+		return;
+	}
+	const std::string name = pl->name;
+	const std::size_t count = pl->paths.size();
+	remember_playlist_cleared(*shell, *pl);
+	shell->store.clear_tracks(shell->selected_playlist_id);
+	persist_now(*shell);
+	fill_playlist_tracks(*shell);
+	show_notice(*shell, "已清空「" + name + "」（" + std::to_string(count) +
+		" 首），按 Ctrl+Z 可恢复", 3200);
+}
+
 // 只重填右侧曲目列表，不重建整页（选中歌单、增删歌曲后调用）。
 void fill_playlist_tracks(Shell& shell)
 {
@@ -4092,7 +4147,16 @@ void build_playlists(Shell& shell)
 	vgui_widget_set_padding(right, 12.0f, 12.0f, 12.0f, 12.0f);
 	vgui_widget_set_background(right, kCard);
 	vgui_widget_set_rounding(right, kRadiusCard);
-	shell.playlist_name = add_label(right, "歌单详情", 18.0f, kText);
+	// 详情头部：歌单名 + 清空按钮。清空作用于当前选中歌单。
+	vgui_widget* detail_head = vgui_widget_add(right, VGUI_PANEL, nullptr);
+	vgui_widget_set_layout(detail_head, VGUI_LAYOUT_ROW);
+	vgui_widget_set_align_items(detail_head, VGUI_ALIGN_CENTER);
+	vgui_widget_set_size(detail_head, 0.0f, 30.0f);
+	vgui_widget_set_gap(detail_head, 8.0f);
+	make_flat(detail_head);
+	shell.playlist_name = add_label(detail_head, "歌单详情", 18.0f, kText);
+	vgui_widget_set_grow(shell.playlist_name, 1.0f);
+	add_outlined_button(detail_head, "清空歌单", on_clear_playlist_click, &shell);
 	shell.playlist_tracks = vgui_widget_add(right, VGUI_LIST, nullptr);
 	vgui_widget_set_size(shell.playlist_tracks, 0.0f, 0.0f);
 	vgui_widget_set_grow(shell.playlist_tracks, 1.0f);
@@ -4107,7 +4171,7 @@ void build_playlists(Shell& shell)
 	playlist_target.drop = playlist_drop;
 	playlist_target.user = &shell;
 	vgui_widget_set_drop_target(shell.playlist_tracks, &playlist_target);
-	add_label(right, "双击播放整张歌单；右键可移除 / 加入其他歌单；拖动行可调整顺序；Ctrl+Z 撤销移除", 12.0f, kMuted);
+	add_label(right, "双击播放整张歌单；右键可移除 / 加入其他歌单；拖动行可调整顺序；「清空歌单」与移除都可用 Ctrl+Z 撤销", 12.0f, kMuted);
 	fill_playlist_tracks(shell);
 }
 

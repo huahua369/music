@@ -481,6 +481,31 @@ bool PlaybackStore::move_track(std::uint64_t id, std::size_t from, std::size_t t
 	return false;
 }
 
+bool PlaybackStore::clear_tracks(std::uint64_t id)
+{
+	for (auto& p : playlists_)
+	{
+		if (p.id != id)
+			continue;
+		p.paths.clear();
+		return true;
+	}
+	return false;
+}
+
+bool PlaybackStore::restore_tracks(std::uint64_t id,
+	const std::vector<std::string>& paths)
+{
+	for (auto& p : playlists_)
+	{
+		if (p.id != id)
+			continue;
+		p.paths = paths;
+		return true;
+	}
+	return false;
+}
+
 bool PlaybackStore::insert_track(std::uint64_t id, std::size_t index,
 	const std::string& path)
 {

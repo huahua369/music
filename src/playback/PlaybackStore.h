@@ -94,11 +94,15 @@ public:
 	int add_tracks(std::uint64_t id, const std::vector<std::string>& paths);
 	bool remove_track(std::uint64_t id, std::size_t index);
 	bool move_track(std::uint64_t id, std::size_t from, std::size_t to);
+	// 清空歌单全部曲目（歌单本身保留，内置收藏歌单也允许）；找不到返回 false。
+	bool clear_tracks(std::uint64_t id);
 	// 撤销用：把路径插回指定位置（index 越界则追加到末尾）。
 	// 路径已存在时返回 false，不产生重复项。
 	bool insert_track(std::uint64_t id, std::size_t index, const std::string& path);
 	// 撤销用：把删除掉的歌单（含原始 id 与曲目）整份放回。
 	bool restore_playlist(Playlist playlist);
+	// 撤销用：把清空前的整批路径原样放回（替换现有内容，恢复完整顺序）。
+	bool restore_tracks(std::uint64_t id, const std::vector<std::string>& paths);
 
 	bool toggle_favorite(const std::string& path);
 	bool is_favorite(const std::string& path) const;

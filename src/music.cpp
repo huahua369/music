@@ -816,6 +816,21 @@ int run_store_test()
 	check(s.remove_track(pl, s.find_playlist(pl)->paths.size() - 1),
 		"cleanup inserted tail");
 
+	// ---- 清空歌单 + 整批恢复（撤销清空）。独立快照验证后恢复原状态，
+	// 后面的 round-trip / 删除恢复断言依赖 [p1, p2] ----
+	{
+		const std::vector<std::string> before = s.find_playlist(pl)->paths;
+		const std::vector<std::string> snapshot = { p3, p2, p1 };
+		check(s.clear_tracks(pl) && s.find_playlist(pl)->paths.empty(),
+			"clear_tracks empties playlist");
+		check(!s.clear_tracks(9999), "clear missing playlist fails");
+		check(s.restore_tracks(pl, snapshot) &&
+			s.find_playlist(pl)->paths == snapshot,
+			"restore_tracks brings back order");
+		check(!s.restore_tracks(9999, snapshot), "restore missing playlist fails");
+		check(s.restore_tracks(pl, before), "leave playlist as found");
+	}
+
 	check(!s.is_favorite(p1), "favorite starts empty");
 	check(s.toggle_favorite(p1), "toggle favorite on");
 	check(s.is_favorite(p1) && s.find_playlist(fav)->paths.size() == 1,
