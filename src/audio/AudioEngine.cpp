@@ -219,6 +219,8 @@ void AudioEngine::Impl::cancel_fade()
 		fade_stream = nullptr;
 	}
 	next_decoder.close();
+	next_gain_db = 0.0f;
+	next_gain_factor = 1.0f;
 	next_rate = 0;
 	next_duration_ms = 0.0;
 	next_title.clear();
@@ -859,6 +861,106 @@ void AudioEngine::Impl::run()
 				fading = true;
 				continue;
 			}
+		}
+
+		// 真 gapless（M5 验收）：交叉淡化关闭时，本曲解码到头且残留缓冲
+		// 只剩 ~200ms 就拼接下一首——不清流、不暂停，新样本直接排在旧
+		// 尾巴后面（同一 FIFO 流，边界零间隙）。仅当前后采样率相同时
+		// 启用：流的输入格式是按当前曲目设置的，带缓冲改格式会错乱旧尾。
+		if (eof && !fading && !crossfade_enabled)
+		{
+			// 懒预载：本曲解码到头才打开下一首（不持锁，MP3 解析较慢）。
+			if (!next_decoder.is_open() && !next_path.empty())
+			{
+				const std::string gapless_target = next_path;
+				lock.unlock();
+				Decoder nd;
+				std::string nd_error;
+				bool nd_ok = false;
+				try
+				{
+					nd_ok = nd.open(path_from_utf8(gapless_target), &nd_error);
+				}
+				catch (const std::exception& e)
+				{
+					nd_error = std::string("无法解析文件路径: ") + e.what();
+					nd.close();
+				}
+				lock.lock();
+				if (quit)
+				{
+					nd.close();
+					break;
+				}
+				// 打开期间来了其它命令或目标已换：放弃本次预载。
+				const bool still_valid = !play_requested && !stop_requested &&
+					!restart_requested && !pause_requested &&
+					seek_request_ms < 0.0 && eof &&
+					gapless_target == next_path;
+				if (!still_valid)
+				{
+					nd.close();
+				}
+				else if (nd_ok && nd.sample_rate() > 0)
+				{
+					next_decoder = std::move(nd);
+					next_rate = next_decoder.sample_rate();
+					next_duration_ms = next_decoder.duration_ms();
+					next_title = display_name(gapless_target);
+					next_promote_path = gapless_target;
+					stereo_next.resize(static_cast<std::size_t>(kChunkFrames) * 2);
+					// RG 系数由 UI 经 set_next_gain 预载（next_gain_factor）。
+				}
+				else
+				{
+					next_path.clear();   // 打不开：走自然结束
+				}
+			}
+			if (next_decoder.is_open() && next_rate == sample_rate)
+			{
+				const std::uint64_t queued = queued_frames();
+				const std::uint64_t gapless_tail = sample_rate > 0
+					? static_cast<std::uint64_t>(sample_rate / 5) : 1;   // ~200ms
+				if (queued <= gapless_tail)
+				{
+					// 无缝转正：宿主流保持绑定与缓冲，新曲目样本 FIFO 排在
+					// 旧尾之后。时间轴以负 seek_base 补偿未播完的旧尾——
+					// update_position 钳到 0，恰在拼接边界归零回升。
+					decoder = std::move(next_decoder);
+					sample_rate = next_rate;
+					duration_ms = next_duration_ms;
+					title = next_title;
+					active_path = next_promote_path;
+					seek_base_ms = -static_cast<double>(queued) * 1000.0
+						/ static_cast<double>(sample_rate);
+					fed_frames = 0;
+					eq.reset();   // 新曲目滤波状态复位（无淡化路径）
+					track_gain_db = next_gain_db;
+					track_gain_factor = next_gain_factor;
+					next_gain_db = 0.0f;
+					next_gain_factor = 1.0f;
+					eof = false;
+					eof_last_queued = 0;
+					eof_stalls = 0;
+					spectrum.reset();
+					next_rate = 0;
+					next_duration_ms = 0.0;
+					next_title.clear();
+					next_promote_path.clear();
+					next_fed_frames = 0;
+					// 通知 UI 对齐队列/历史（与交叉淡化转正同一机制）。
+					++advance_seq;
+					// 消费掉拼接目标：否则下一首播到头会把同一文件再拼
+					// 一次，无限循环。UI 会在队列对齐后重新推送。
+					next_path.clear();
+					update_position();
+					continue;
+				}
+				update_position();
+				cv.wait_for(lock, std::chrono::milliseconds(10));
+				continue;
+			}
+			// 采样率不同或无下一首：落到下面的自然结束（UI 正常切歌）。
 		}
 
 		// 自然结束检测：交叉淡化不可用（未开/无下一首/打开失败/曲目太短）

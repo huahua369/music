@@ -276,7 +276,15 @@ bool Decoder::open(const std::filesystem::path& path, std::string* error)
 		file_ = mp3;
 		sample_rate_ = static_cast<int>(mp3->sampleRate);
 		channels_ = static_cast<int>(mp3->channels);
-		total_frames_ = drmp3_get_pcm_frame_count(mp3);
+		// LAME/Xing 标签的编码延迟与填充（真 gapless 裁剪）：无标签时
+		// 两者为 0。total_frames 扣除两段，引擎帧域即「真实音频」域。
+		start_trim_ = mp3->delayInPCMFrames;
+		end_trim_ = mp3->paddingInPCMFrames;
+		total_raw_ = drmp3_get_pcm_frame_count(mp3);
+		const std::uint64_t trims = start_trim_ + end_trim_;
+		total_frames_ = total_raw_ > trims ? total_raw_ - trims : total_raw_;
+		trim_skip_ = start_trim_;
+		raw_pos_ = 0;
 	}
 	else if (ext == ".flac")
 	{
@@ -574,6 +582,11 @@ void Decoder::close()
 	sample_rate_ = 0;
 	channels_ = 0;
 	total_frames_ = 0;
+	start_trim_ = 0;
+	end_trim_ = 0;
+	total_raw_ = 0;
+	raw_pos_ = 0;
+	trim_skip_ = 0;
 	scratch_.clear();
 }
 
@@ -713,6 +726,33 @@ std::uint64_t Decoder::read_stereo(float* out, std::uint64_t frames)
 		return 0;
 	}
 
+	// MP3 真 gapless 裁剪：开头丢编码延迟帧、结尾不外送编码填充。
+	// 只有 MP3 会置位 start/end_trim_，其它格式零开销跳过。
+	if (got > 0 && (start_trim_ || end_trim_))
+	{
+		raw_pos_ += got;
+		if (trim_skip_ > 0)
+		{
+			const std::uint64_t drop = std::min<std::uint64_t>(trim_skip_, got);
+			if (drop < got)
+			{
+				std::memmove(scratch_.data(),
+					scratch_.data() + static_cast<std::size_t>(drop) * channels_,
+					static_cast<std::size_t>((got - drop) * channels_ * sizeof(float)));
+			}
+			got -= drop;
+			trim_skip_ -= drop;
+		}
+		if (end_trim_ > 0 && total_raw_ > 0)
+		{
+			const std::uint64_t boundary = total_raw_ - end_trim_;
+			if (raw_pos_ > boundary)
+				got -= std::min<std::uint64_t>(raw_pos_ - boundary, got);
+		}
+		if (got == 0)
+			return 0;   // 本批全落在裁剪区（防御）
+	}
+
 	if (got == 0)
 		return 0;
 
@@ -753,7 +793,20 @@ bool Decoder::seek(std::uint64_t frame)
 	case Kind::Wav:
 		return drwav_seek_to_pcm_frame(static_cast<drwav*>(file_), frame) != 0;
 	case Kind::Mp3:
-		return drmp3_seek_to_pcm_frame(static_cast<drmp3*>(file_), frame) != 0;
+	{
+		// 引擎帧域是裁剪后的；dr_mp3 的帧域含编码延迟，定位时补回。
+		std::uint64_t raw = frame + start_trim_;
+		if (total_raw_ > 0)
+			raw = std::min<std::uint64_t>(raw, total_raw_);
+		const int ok = drmp3_seek_to_pcm_frame(static_cast<drmp3*>(file_),
+			static_cast<drmp3_uint64>(raw));
+		if (ok)
+		{
+			raw_pos_ = raw;
+			trim_skip_ = 0;   // 已显式定位，开头无需再裁
+		}
+		return ok != 0;
+	}
 	case Kind::Flac:
 		return drflac_seek_to_pcm_frame(static_cast<drflac*>(file_), frame) != 0;
 	case Kind::Ogg:

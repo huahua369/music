@@ -332,6 +332,114 @@ int run_crossfade_test()
 	return 0;
 }
 
+// 无头真 gapless 测试（M5 验收）：两首同采样率曲目在交叉淡化关闭时
+// 无缝拼接——拼接边界不允许出现 Ended 状态，advance_seq 推进且第二首
+// 自然结束。
+int run_gapless_test()
+{
+	namespace fs = std::filesystem;
+	const fs::path dir = fs::absolute("out");
+	std::error_code ec;
+	fs::create_directories(dir, ec);
+	const fs::path a = dir / "gapless-a.wav";   // 440 Hz @ 44.1 kHz
+	const fs::path b = dir / "gapless-b.wav";   // 880 Hz @ 44.1 kHz（同采样率）
+	if (!write_pcm16_wav(a, 440.0, 3.0, 44100) ||
+		!write_pcm16_wav(b, 880.0, 3.0, 44100))
+	{
+		std::fprintf(stderr, "[gapless-test] 无法生成测试音频\n");
+		return 1;
+	}
+	const std::string a_u8 = music::library::path_to_utf8(a);
+	const std::string b_u8 = music::library::path_to_utf8(b);
+
+	music::audio::AudioEngine engine;
+	if (!engine.initialize())
+	{
+		std::fprintf(stderr, "[gapless-test] 初始化失败: %s\n",
+			engine.last_error().c_str());
+		return 1;
+	}
+	engine.set_volume(0.3f);   // 交叉淡化保持默认关闭
+	engine.set_next_file(b_u8);
+	engine.play_file(a_u8);
+
+	auto wait_state = [&engine](music::audio::PlayerState want, int timeout_ms)
+	{
+		const auto deadline = std::chrono::steady_clock::now() +
+			std::chrono::milliseconds(timeout_ms);
+		music::audio::Snapshot snap = engine.snapshot();
+		while (std::chrono::steady_clock::now() < deadline)
+		{
+			snap = engine.snapshot();
+			if (snap.state == want || snap.state == music::audio::PlayerState::Error)
+				return snap;
+			std::this_thread::sleep_for(10ms);
+		}
+		return snap;
+	};
+
+	music::audio::Snapshot snap =
+		wait_state(music::audio::PlayerState::Playing, 5000);
+	if (snap.state != music::audio::PlayerState::Playing)
+	{
+		std::fprintf(stderr, "[gapless-test] 播放启动失败: %s (%s)\n",
+			music::audio::to_string(snap.state), snap.error.c_str());
+		return 1;
+	}
+
+	// 监控拼接边界：不允许出现 Ended（出现即回退到了自然结束路径），
+	// 以 advance_seq >= 1 判定无缝转正发生。
+	bool saw_ended = false;
+	bool advanced = false;
+	music::audio::Snapshot promoted;
+	const auto deadline = std::chrono::steady_clock::now() + 4500ms;
+	while (std::chrono::steady_clock::now() < deadline)
+	{
+		snap = engine.snapshot();
+		if (snap.state == music::audio::PlayerState::Ended)
+		{
+			saw_ended = true;
+			break;
+		}
+		if (snap.state == music::audio::PlayerState::Error)
+			break;
+		if (snap.advance_seq >= 1)
+		{
+			promoted = snap;
+			advanced = true;
+			break;
+		}
+		std::this_thread::sleep_for(10ms);
+	}
+	if (saw_ended)
+	{
+		std::fprintf(stderr, "[gapless-test] FAIL: 拼接边界出现 Ended（退回自然结束）\n");
+		return 1;
+	}
+	if (!advanced)
+	{
+		std::fprintf(stderr, "[gapless-test] FAIL: 4.5s 内未观察到无缝转正\n");
+		return 1;
+	}
+	if (promoted.state != music::audio::PlayerState::Playing)
+	{
+		std::fprintf(stderr, "[gapless-test] FAIL: 转正后未在播放: %s\n",
+			music::audio::to_string(promoted.state));
+		return 1;
+	}
+
+	// 第二首应继续正常播放直到自然结束（不带下一首 → Ended）。
+	promoted = wait_state(music::audio::PlayerState::Ended, 7000);
+	if (promoted.state != music::audio::PlayerState::Ended)
+	{
+		std::fprintf(stderr, "[gapless-test] FAIL: 第二首未自然结束: %s\n",
+			music::audio::to_string(promoted.state));
+		return 1;
+	}
+	std::printf("[gapless-test] ok\n");
+	return 0;
+}
+
 // 无头曲库自测：扫描 → 写 JSON → 模拟重启读回 → 二次增量扫描，全部不建窗口。
 int run_library_test(const std::string& dir)
 {
@@ -1642,6 +1750,7 @@ int run_player(const std::vector<std::string>& args)
 	bool store_test = false;
 	bool dsp_test = false;
 	bool crossfade_test = false;
+	bool gapless_test = false;
 	bool lyrics_test = false;
 	bool spectrum_test = false;
 	bool crash_test = false;
@@ -1660,6 +1769,8 @@ int run_player(const std::vector<std::string>& args)
 			dsp_test = true;
 		else if (arg == "--crossfade-test")
 			crossfade_test = true;
+		else if (arg == "--gapless-test")
+			gapless_test = true;
 		else if (arg == "--lyrics-test")
 			lyrics_test = true;
 		else if (arg == "--spectrum-test")
@@ -1689,6 +1800,8 @@ int run_player(const std::vector<std::string>& args)
 
 	if (crossfade_test)
 		return run_crossfade_test();
+	if (gapless_test)
+		return run_gapless_test();
 	if (lyrics_test)
 		return run_lyrics_test();
 	if (spectrum_test)

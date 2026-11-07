@@ -26,6 +26,10 @@ public:
 	int sample_rate() const { return sample_rate_; }
 	int channels() const { return channels_; }
 	std::uint64_t total_frames() const { return total_frames_; }
+	// 真 gapless：MP3 LAME 标签的编码延迟/填充（帧数，其它格式为 0）。
+	// total_frames() 已扣除这两段——引擎帧域即「真实音频」域。
+	std::uint64_t start_trim() const { return start_trim_; }
+	std::uint64_t end_trim() const { return end_trim_; }
 	double duration_ms() const;
 
 	// 读取并转换为双声道交错 float32。返回实际读取的帧数，0 表示结束或出错。
@@ -46,6 +50,13 @@ private:
 	int sample_rate_ = 0;
 	int channels_ = 0;
 	std::uint64_t total_frames_ = 0;
+	// MP3 裁剪状态：start=编码延迟（读时丢弃）、end=编码填充（读满即止）、
+	// raw/total_raw = 含两段的原始帧域（seek 换算用）。
+	std::uint64_t start_trim_ = 0;
+	std::uint64_t end_trim_ = 0;
+	std::uint64_t total_raw_ = 0;
+	std::uint64_t raw_pos_ = 0;
+	std::uint64_t trim_skip_ = 0;
 	std::vector<float> scratch_;
 };
 

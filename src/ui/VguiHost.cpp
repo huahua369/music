@@ -1352,7 +1352,9 @@ void push_next_to_engine(Shell& shell)
 	if (!shell.audio)
 		return;
 	std::string next;
-	if (shell.crossfade.enabled && !shell.queue.empty())
+	// 真 gapless（M5）：无论交叉淡化开关，都把下一首路径告诉引擎——
+	// 开淡化走淡入流；关淡化走无缝拼接（同采样率）或自然结束。
+	if (!shell.queue.empty())
 	{
 		const auto repeat = shell.repeat_mode;
 		const std::size_t cur = shell.queue.current_index();
