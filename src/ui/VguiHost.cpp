@@ -779,6 +779,8 @@ struct Shell {
 
 	vgui_widget* content = nullptr;
 	vgui_widget* search_edit = nullptr;
+	bool search_focused = false;          // 重建前搜索框是否持有焦点（ songs 页内重建保持输入）
+	bool focus_search_after_build = false; // Ctrl+F 从其它页跳转后聚焦
 	std::string search_query;
 	std::string search_raw;      // 用户原始输入（保留大小写，用于「搜索 X」提示）
 	// 搜索防抖：输入框每敲一个字符都重建整张曲目列表（几千行）太浪费，
@@ -3067,10 +3069,12 @@ void locate_current(Shell& shell)
 // Esc：优先清空搜索，否则取消列表选择。
 void clear_search_or_selection(Shell& shell)
 {
-	if (!shell.search_query.empty() || !shell.search_pending.empty())
+	if (!shell.search_query.empty() || !shell.search_pending.empty() ||
+		!shell.search_pending_raw.empty())
 	{
 		shell.search_query.clear();
 		shell.search_pending.clear();
+		shell.search_pending_raw.clear();
 		shell.search_pending_at = 0;
 		if (shell.search_edit)
 		{
@@ -3652,6 +3656,44 @@ void build_songs(Shell& shell)
 				: "正在扫描曲库…",
 			13.0f, kMuted);
 		return;
+	}
+
+	// 搜索行（原顶栏控件移入）：输入 + 清除。编辑框每次内容重建都会新建，
+	// 文本从 Shell 恢复（search_pending_raw 是最近一次键入的原文），焦点
+	// 同步恢复——否则 150ms 防抖一触发，用户打字就「掉进」新控件。
+	{
+		vgui_widget* row = vgui_widget_add(c, VGUI_PANEL, nullptr);
+		vgui_widget_set_layout(row, VGUI_LAYOUT_ROW);
+		vgui_widget_set_align_items(row, VGUI_ALIGN_CENTER);
+		vgui_widget_set_size(row, 0.0f, 38.0f);
+		vgui_widget_set_gap(row, 10.0f);
+		make_flat(row);
+		vgui_widget* search = vgui_widget_add(row, VGUI_EDIT, nullptr);
+		vgui_widget_set_grow(search, 1.0f);
+		vgui_widget_set_size(search, 0.0f, 34.0f);
+		vgui_widget_set_max_size(search, 480.0f, 0.0f);
+		vgui_widget_set_rounding(search, 8.0f);
+		vgui_widget_set_background(search, pick(0xFF10141C, 0xFFFFFFFF));
+		// 浅色主题下白底搜索框需要一条细边，否则和页面底色糊在一起。
+		vgui_widget_set_border(search, kBorder, 1.0f);
+		vgui_edit_set_placeholder(search, "搜索歌曲、专辑、艺术家…");
+		const std::string& restore = !shell.search_pending_raw.empty()
+			? shell.search_pending_raw
+			: shell.search_raw;
+		if (!restore.empty())
+			vgui_edit_set_text(search, restore.c_str());
+		vgui_widget_on_text(search, on_search_text, &shell);
+		shell.search_edit = search;
+		// 搜索框有输入时给一个显式的清除入口：Esc 在输入框里会被控件自己
+		// 吃掉，只靠快捷键容易让人觉得「清不掉」。
+		add_outlined_button(row, "清除", on_clear_search_click, &shell);
+
+		if (shell.search_focused || shell.focus_search_after_build)
+		{
+			shell.search_focused = false;
+			shell.focus_search_after_build = false;
+			vgui_set_focus(shell.ui, search);
+		}
 	}
 
 	// 先算出结果并给出提示，再建列表：列表 grow=1 会吃掉剩余高度，
@@ -5233,21 +5275,8 @@ void build_top_bar(vgui_context* ui, Shell& shell)
 	add_label(top, "music", 20.0f, kText);
 	add_label(top, "本地音乐库", 13.0f, kMuted);
 
-	vgui_widget* search = vgui_widget_add(top, VGUI_EDIT, nullptr);
-	vgui_widget_set_grow(search, 1.0f);
-	vgui_widget_set_size(search, 0.0f, 34.0f);
-	vgui_widget_set_max_size(search, 360.0f, 0.0f);
-	vgui_widget_set_rounding(search, 8.0f);
-	vgui_widget_set_background(search, pick(0xFF10141C, 0xFFFFFFFF));
-	// 浅色主题下白底搜索框需要一条细边，否则和白色顶栏糊在一起。
-	vgui_widget_set_border(search, kBorder, 1.0f);
-	vgui_edit_set_placeholder(search, "搜索歌曲、专辑、艺术家…");
-	vgui_widget_on_text(search, on_search_text, &shell);
-	shell.search_edit = search;
-
-	// 搜索框有输入时给一个显式的清除入口：Esc 在输入框里会被控件自己吃掉，
-	// 只靠快捷键容易让人觉得「清不掉」。
-	add_outlined_button(top, "清除", on_clear_search_click, &shell);
+	// 搜索框已移入歌曲页（build_songs）：搜索是歌曲页的功能，放在全局
+	// 顶栏反而让人以为在别的页也能搜。
 	add_outlined_button(top, "歌词", on_lyrics_entry_click, &shell);
 	add_primary_button(top, "打开音频", on_open_click, &shell);
 	add_outlined_button(top, "扫描曲库", on_scan_click, &shell);
@@ -6103,6 +6132,10 @@ void reset_ui_refs(Shell& shell)
 	shell.repeat_button = nullptr;
 	shell.repeat_badge = nullptr;
 	shell.content = nullptr;
+	// 重建前记住搜索框焦点（歌曲页内防抖重建不打断输入）。
+	shell.search_focused = shell.current_page == Page::Songs &&
+		shell.search_edit && shell.ui &&
+		vgui_get_focus(shell.ui) == shell.search_edit;
 	shell.search_edit = nullptr;
 	shell.player_cover = nullptr;
 	for (NavRow& r : shell.nav_rows)
@@ -6274,8 +6307,17 @@ struct VguiHost::Impl {
 		}
 		if ((mods & VGUI_MOD_CTRL) && (key == 'F' || key == 'f'))
 		{
-			if (self->ui && self->shell.search_edit)
-				vgui_set_focus(self->ui, self->shell.search_edit);
+			// 搜索框在歌曲页：别的页按 Ctrl+F 先跳过去，等页面建好再聚焦。
+			if (self->shell.current_page == Page::Songs)
+			{
+				if (self->ui && self->shell.search_edit)
+					vgui_set_focus(self->ui, self->shell.search_edit);
+			}
+			else
+			{
+				self->shell.focus_search_after_build = true;
+				switch_page(self->shell, Page::Songs);
+			}
 			return 1;
 		}
 		if ((mods & VGUI_MOD_CTRL) && (key == 'T' || key == 't'))
