@@ -135,6 +135,9 @@ public:
 	// 配色主题（kThemes 下标）。越界值由 UI 侧钳制；旧文件缺键时为 0（暗色）。
 	int theme_index() const { return theme_index_; }
 	void set_theme_index(int i) { theme_index_ = i; }
+	// 「减少动画」偏好；旧文件缺键时为 false。
+	bool reduce_animations() const { return reduce_animations_; }
+	void set_reduce_animations(bool on) { reduce_animations_ = on; }
 
 	// ---- 均衡器 ----
 	// 只更新内存；由帧循环的 5 秒节流写盘与退出强制写盘带走（滑杆拖动
@@ -160,6 +163,7 @@ private:
 	CrossfadeSettings crossfade_;
 	std::uint64_t next_id_ = 1;
 	int theme_index_ = 0;
+	bool reduce_animations_ = false;
 	bool loaded_ = false;
 };
 

@@ -4816,6 +4816,9 @@ void on_reduce_animations_value(vgui_widget* widget, float value, void* user)
 		return;
 	shell->reduce_animations = value > 0.5f;
 	apply_animation_speed(*shell);
+	// 外观偏好随 playback.json 持久化，重启后保持。
+	shell->store.set_reduce_animations(shell->reduce_animations);
+	shell->store.save();
 	show_notice(*shell, shell->reduce_animations ? "已减少动画" : "动画已恢复",
 		2000);
 }
@@ -6747,6 +6750,7 @@ bool VguiHost::create(const char* title, int width, int height)
 			0, kThemeCount - 1);
 		self.shell.dark = kThemes[self.shell.theme_index].dark;
 		apply_palette(self.shell.theme_index);
+		self.shell.reduce_animations = self.shell.store.reduce_animations();
 	}
 
 	// 窗口直接以保存的尺寸创建（M6 窗口状态记忆），避免「默认尺寸→
