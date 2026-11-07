@@ -6716,45 +6716,11 @@ bool VguiHost::create(const char* title, int width, int height)
 		return false;
 	}
 
-	self.window = self.app->create(title, width, height, ef_default, true);
-	if (!self.window)
-	{
-		std::fprintf(stderr, "vgui host: failed to create window\n");
-		self.destroy();
-		return false;
-	}
-
-	apply_app_icon(self.window);
-
-	self.width = width;
-	self.height = height;
-	self.ui = vgui_create(self.fonts, 15.0f);
-	if (!self.ui)
-	{
-		std::fprintf(stderr, "vgui host: failed to create vgui context\n");
-		self.destroy();
-		return false;
-	}
-
-	self.shell.ui = self.ui;
-	apply_palette(self.shell.dark);
-	apply_theme(self.ui);
-	apply_animation_speed(self.shell);
-	vgui_context_set_size(self.ui, width, height);
-	self.shell.audio = &self.audio;
-	create_icons(self.shell, self.ui);
-	// 整窗接受资源管理器拖入的音频/文件夹（M6）。vgui 会拷贝 target 结构，
-	// 队列/歌单列表的行拖拽目标更深、只拦截内部拖拽，文件拖放会转发到
-	// handle_os_file_drop。
-	{
-		vgui_drop_target file_drop_target = {};
-		file_drop_target.can_accept = osfile_can_accept;
-		file_drop_target.hover = osfile_hover;
-		file_drop_target.drop = osfile_drop;
-		file_drop_target.user = &self.shell;
-		vgui_widget_set_drop_target(vgui_root(self.ui), &file_drop_target);
-	}
-	// 启动即从 JSON 恢复曲库与目录；文件不存在/损坏时保持空曲库，不阻塞启动。
+	// ---- 数据加载先于窗口创建 ----
+	// 旧顺序是「先建窗、再加载」：大曲库加载的几百毫秒里窗口一片空白，
+	// 数据就绪后主题界面才突然出现，观感很差。现在先把曲库与播放数据
+	// 读进内存、恢复配色主题，再创建窗口——窗口出现时即是最终主题与
+	// 完整数据，首屏一帧到位。
 	const std::uint64_t t0 = SDL_GetTicks();
 	if (self.shell.library.load())
 	{
@@ -6773,28 +6739,77 @@ bool VguiHost::create(const char* title, int width, int height)
 			self.shell.store.history(0).size(),
 			self.shell.store.session().queue.size());
 	}
-	// 恢复持久化的配色主题（调色板在 load 前已按默认暗色设过一遍；控件
-	// 树此时尚未创建，这里改值即可，首个重建自然取到）。
+	// 恢复持久化的配色主题：调色板与 shell.dark/theme_index 在建窗与
+	// 首屏构建之前就位。注意 apply_palette 收的是主题下标，不能把
+	// shell.dark（bool）隐式传进去——true 会变成下标 1（亮色）。
 	{
 		self.shell.theme_index = std::clamp(self.shell.store.theme_index(),
 			0, kThemeCount - 1);
 		self.shell.dark = kThemes[self.shell.theme_index].dark;
 		apply_palette(self.shell.theme_index);
 	}
-	// 恢复上次的窗口位置与大小（M6 窗口状态记忆）。窗口创建在 load 之前，
-	// 只能事后摆位——先位置后大小再最大化；目标点不在任何显示器上
-	// （拔掉显示器等）时保留默认位置，避免窗口丢到屏幕外。
+
+	// 窗口直接以保存的尺寸创建（M6 窗口状态记忆），避免「默认尺寸→
+	// 建窗后再缩放」的闪动；位置仍需建窗后设置。
+	int win_w = width, win_h = height;
+	bool win_maximized = false;
 	{
 		const auto& ses = self.shell.store.session();
-		if (ses.win_w >= 400 && ses.win_h >= 240 && self.window &&
-			self.window->window)
+		if (ses.win_w >= 400 && ses.win_h >= 240)
+		{
+			win_w = ses.win_w;
+			win_h = ses.win_h;
+			win_maximized = ses.win_maximized;
+		}
+	}
+	self.window = self.app->create(title, win_w, win_h, ef_default, true);
+	if (!self.window)
+	{
+		std::fprintf(stderr, "vgui host: failed to create window\n");
+		self.destroy();
+		return false;
+	}
+
+	apply_app_icon(self.window);
+
+	self.width = win_w;
+	self.height = win_h;
+	self.ui = vgui_create(self.fonts, 15.0f);
+	if (!self.ui)
+	{
+		std::fprintf(stderr, "vgui host: failed to create vgui context\n");
+		self.destroy();
+		return false;
+	}
+
+	self.shell.ui = self.ui;
+	apply_theme(self.ui);
+	apply_animation_speed(self.shell);
+	vgui_context_set_size(self.ui, win_w, win_h);
+	self.shell.audio = &self.audio;
+	create_icons(self.shell, self.ui);
+	// 整窗接受资源管理器拖入的音频/文件夹（M6）。vgui 会拷贝 target 结构，
+	// 队列/歌单列表的行拖拽目标更深、只拦截内部拖拽，文件拖放会转发到
+	// handle_os_file_drop。
+	{
+		vgui_drop_target file_drop_target = {};
+		file_drop_target.can_accept = osfile_can_accept;
+		file_drop_target.hover = osfile_hover;
+		file_drop_target.drop = osfile_drop;
+		file_drop_target.user = &self.shell;
+		vgui_widget_set_drop_target(vgui_root(self.ui), &file_drop_target);
+	}
+	// 恢复窗口位置：目标点不在任何显示器上（拔掉显示器等）时保留默认
+	// 位置，避免窗口丢到屏幕外；尺寸已在建窗时采用，最后再最大化。
+	{
+		const auto& ses = self.shell.store.session();
+		if (self.window->window)
 		{
 			SDL_Window* sdl = self.window->window;
 			if (ses.win_x != -32000 && ses.win_y != -32000 &&
 				window_point_on_display(ses.win_x, ses.win_y))
 				SDL_SetWindowPosition(sdl, ses.win_x, ses.win_y);
-			SDL_SetWindowSize(sdl, ses.win_w, ses.win_h);
-			if (ses.win_maximized)
+			if (win_maximized)
 				SDL_MaximizeWindow(sdl);
 		}
 	}
