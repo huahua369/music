@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <memory>
 #include <string>
 
@@ -66,6 +67,11 @@ public:
 
 	Snapshot snapshot() const;
 	std::string last_error() const;
+
+	// 读取与「当前可听位置」对齐的频谱能量（0..1，共 n 个频段）。
+	// 引擎喂料比听感超前约 1.5 秒，内部按可听时间取帧，频谱不会抢拍。
+	// 非 Playing 状态输出全 0；UI 侧自行做平滑与峰值保持。
+	void read_spectrum(float* out, std::size_t n) const;
 
 private:
 	struct Impl;

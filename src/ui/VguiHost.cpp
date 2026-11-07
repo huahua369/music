@@ -6,6 +6,7 @@
 
 #include "audio/AudioEngine.h"
 #include "audio/Dsp.h"
+#include "audio/Spectrum.h"
 #include "library/LibraryService.h"
 #include "library/Lyrics.h"
 #include "playback/PlayQueue.h"
@@ -13,6 +14,7 @@
 #include "playback/PlaylistIO.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cctype>
 #include <ctime>
@@ -880,6 +882,11 @@ struct Shell {
 	std::string shown_lyrics_album;
 	std::string shown_lyrics_source;
 	std::string shown_lyrics_cover;
+
+	// ---- 歌词页频谱（真实 FFT，UI 侧只做平滑/峰值保持）----
+	vgui_widget* spectrum_widget = nullptr;
+	std::array<float, music::audio::kSpectrumBands> spectrum_display{};
+	std::array<float, music::audio::kSpectrumBands> spectrum_peaks{};
 
 	// ---- M4：歌单 / 播放历史 / 播放现场 ----
 	// 与 library.json 分开的 playback.json，跨页面与主题重建持久存在。
@@ -5116,6 +5123,128 @@ void update_lyrics(Shell& shell, const music::audio::Snapshot& snap)
 	shell.lyrics_scroll_programmatic = false;
 }
 
+// 歌词页底部频谱条：矢量绘制（VGUI_CUSTOM），无需每帧上传纹理。
+// 数据来自 AudioEngine 的真实 FFT，已按「可听位置」对齐；这里只做
+// 上升快/下降慢的平滑、峰值保持与配色。
+void draw_spectrum(vgui_widget*, ovg_ctx_cb* cb, rvg_t* vg,
+	float x, float y, float w, float h, float dt, void* user)
+{
+	if (!cb || !vg || w <= 1.0f || h <= 1.0f)
+		return;
+	Shell& shell = *static_cast<Shell*>(user);
+	if (!shell.audio)
+		return;
+
+	constexpr std::size_t kBands = music::audio::kSpectrumBands;
+	std::array<float, kBands> target{};
+	shell.audio->read_spectrum(target.data(), kBands);
+
+	const float step = std::clamp(dt, 0.001f, 0.100f);
+	for (std::size_t i = 0; i < kBands; ++i)
+	{
+		const float rate = target[i] > shell.spectrum_display[i] ? 26.0f : 9.0f;
+		const float k = 1.0f - std::exp(-step * rate);
+		shell.spectrum_display[i] +=
+			(target[i] - shell.spectrum_display[i]) * k;
+		shell.spectrum_peaks[i] = std::max(shell.spectrum_display[i],
+			shell.spectrum_peaks[i] - step * 0.55f);
+	}
+
+	// 低频取主题蓝 → 中频青 → 高频紫；主题切换后自动跟着变。
+	const float ar = static_cast<float>((kAccent >> 16) & 0xFFu) / 255.0f;
+	const float ag = static_cast<float>((kAccent >> 8) & 0xFFu) / 255.0f;
+	const float ab = static_cast<float>(kAccent & 0xFFu) / 255.0f;
+	struct Rgb { float r, g, b; };
+	const Rgb low = { ar, ag, ab };
+	const Rgb mid = { 0.24f, 0.85f, 0.78f };
+	const Rgb high = { 0.68f, 0.46f, 1.00f };
+	auto mix = [](Rgb a, Rgb b, float t) {
+		return Rgb{ a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t,
+			a.b + (b.b - a.b) * t };
+	};
+
+	const float pad_x = 28.0f;
+	const float usable = w - 2.0f * pad_x;
+	const std::size_t n = std::min<std::size_t>(kBands,
+		static_cast<std::size_t>(std::max(1.0f, usable / 9.0f)));
+	const float gap = 3.0f;
+	const float bar_w = (usable - gap * static_cast<float>(n - 1)) /
+		static_cast<float>(n);
+	const float baseline = y + h - 20.0f;
+	const float max_h = std::max(8.0f, h - 34.0f);
+	const float radius = std::min(bar_w * 0.45f, 3.5f);
+
+	// 基线
+	cb->new_path(vg);
+	cb->rectangle(vg, x + pad_x, baseline, usable, 1.0f);
+	cb->set_source_rgba(vg, 0.60f, 0.66f, 0.78f,
+		g_dark_theme ? 0.18f : 0.24f);
+	cb->fill(vg);
+
+	for (std::size_t i = 0; i < n; ++i)
+	{
+		// 频段到柱：用 kBands 个频段里等距取样，保证窗口变窄时不丢两端。
+		const std::size_t src = n == kBands ? i : (n > 1
+			? (i * (kBands - 1) + (n - 1) / 2) / (n - 1) : 0);
+		const float t = n > 1 ? static_cast<float>(i) /
+			static_cast<float>(n - 1) : 0.0f;
+		const Rgb col = t < 0.5f ? mix(low, mid, t * 2.0f)
+			: mix(mid, high, (t - 0.5f) * 2.0f);
+
+		// 轻微 gamma 让中低能量的层次更明显，纯音乐/静音仍归零。
+		const float v = std::pow(std::clamp(
+			shell.spectrum_display[src], 0.0f, 1.0f), 0.78f);
+		const float bar_h = std::max(3.0f, v * max_h);
+		const float bx = x + pad_x + static_cast<float>(i) * (bar_w + gap);
+		const float by = baseline - bar_h;
+
+		// 主体（无声音时是一排很淡的待机小点，明确这里是频谱区）
+		cb->new_path(vg);
+		cb->rounded_rectangle(vg, bx, by, bar_w, bar_h, radius);
+		cb->set_source_rgba(vg, col.r, col.g, col.b,
+			v > 0.02f ? 0.92f : 0.20f);
+		cb->fill(vg);
+
+		if (v > 0.02f)
+		{
+			// 柱顶高光只在柱子有一定高度时才画，避免矮柱连成一条白线。
+			if (v > 0.18f)
+			{
+				const float tip_h = std::min(3.5f, bar_h);
+				cb->new_path(vg);
+				cb->rounded_rectangle(vg, bx, by, bar_w, tip_h,
+					std::min(radius, tip_h * 0.5f));
+				cb->set_source_rgba(vg,
+					col.r + (1.0f - col.r) * 0.28f,
+					col.g + (1.0f - col.g) * 0.28f,
+					col.b + (1.0f - col.b) * 0.28f, 0.95f);
+				cb->fill(vg);
+			}
+
+			// 峰值帽：只在明显高于当前柱时画，才看得出「保持」。
+			const float held = shell.spectrum_peaks[src] -
+				shell.spectrum_display[src];
+			if (held > 0.06f)
+			{
+				const float pv = std::pow(std::clamp(
+					shell.spectrum_peaks[src], 0.0f, 1.0f), 0.78f);
+				const float py = baseline - std::max(2.0f, pv * max_h) - 5.0f;
+				cb->new_path(vg);
+				cb->rounded_rectangle(vg, bx, py, bar_w, 2.5f, 1.0f);
+				cb->set_source_rgba(vg, col.r, col.g, col.b, 0.55f);
+				cb->fill(vg);
+			}
+
+			// 底部倒影
+			const float mirror_h = std::min(bar_h * 0.26f, 14.0f);
+			cb->new_path(vg);
+			cb->rectangle(vg, bx, baseline + 4.0f, bar_w, mirror_h);
+			cb->set_source_rgba(vg, col.r, col.g, col.b, 0.10f);
+			cb->fill(vg);
+		}
+	}
+}
+
 void build_lyrics_layout(vgui_context* ui, Shell& shell)
 {
 	vgui_widget* root = vgui_root(ui);
@@ -5231,6 +5360,16 @@ void build_lyrics_layout(vgui_context* ui, Shell& shell)
 	vgui_widget_set_text_align(h3, 0.5f, 0.5f);
 	vgui_widget_set_visible(shell.lyrics_hint, 0);
 
+	// 底部全宽频谱条（真实 FFT）。放在 stage 与播放栏之间，不占歌词
+	// 滚动区，也不拦截鼠标事件。
+	shell.spectrum_widget = vgui_widget_add(root, VGUI_CUSTOM, nullptr);
+	vgui_widget_set_size(shell.spectrum_widget, 0.0f, 96.0f);
+	vgui_widget_set_background(shell.spectrum_widget, kTransparent);
+	vgui_widget_set_border(shell.spectrum_widget, kTransparent, 0.0f);
+	vgui_widget_set_input_enabled(shell.spectrum_widget, 0);
+	vgui_custom_set_draw(shell.spectrum_widget, draw_spectrum, &shell);
+	vgui_custom_set_clip_content(shell.spectrum_widget, 1);
+
 	// 播放控制始终保留，refresh_player 的所有控件引用因此依旧有效。
 	build_player_bar(ui, shell);
 	shell.lyrics_view_h = 0.0f;
@@ -5332,6 +5471,7 @@ void reset_ui_refs(Shell& shell)
 	shell.lyrics_bottom_pad = nullptr;
 	shell.lyrics_hint = nullptr;
 	shell.lyrics_cover = nullptr;
+	shell.spectrum_widget = nullptr;
 	shell.lyrics_title = nullptr;
 	shell.lyrics_artist = nullptr;
 	shell.lyrics_album = nullptr;

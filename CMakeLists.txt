@@ -98,6 +98,8 @@ add_executable(music
     "src/audio/Decoder.h"
     "src/audio/Dsp.cpp"
     "src/audio/Dsp.h"
+    "src/audio/Spectrum.cpp"
+    "src/audio/Spectrum.h"
     "src/playback/PlayQueue.cpp"
     "src/playback/PlayQueue.h"
     "src/playback/PlaybackStore.cpp"

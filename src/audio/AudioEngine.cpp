@@ -3,6 +3,7 @@
 
 #include "Decoder.h"
 #include "Dsp.h"
+#include "Spectrum.h"
 
 #include <SDL3/SDL.h>
 
@@ -112,6 +113,9 @@ struct AudioEngine::Impl {
 	std::uint64_t eof_last_queued = 0;
 	int eof_stalls = 0;
 	std::vector<float> stereo;
+	// 频谱分析：worker 在 EQ 之后喂 PCM（带曲目内时间戳），UI 按可听
+	// 位置读取，避免 1.5 秒喂料缓冲让频谱抢在鼓点前面。
+	SpectrumAnalyzer spectrum;
 
 	// ---- 交叉淡化（worker 线程内部状态）----
 	// 喂料流：当前曲目写入的流。绝大多数时候就是设备宿主流 stream；
@@ -195,6 +199,7 @@ void AudioEngine::Impl::clear_track()
 	active_path.clear();
 	error.clear();
 	state = PlayerState::Stopped;
+	spectrum.reset();
 }
 
 // 放弃进行中的淡化：销毁淡入流与下一首解码器，恢复当前流增益。
@@ -243,6 +248,8 @@ void AudioEngine::Impl::apply_seek(double target_ms)
 
 	// 淡化进行中 seek：视为用户对当前曲的干预，放弃这次淡化。
 	cancel_fade();
+	// 时间轴变了，旧帧与 pending 样本都不能留。
+	spectrum.reset();
 
 	if (target_ms < 0.0)
 		target_ms = 0.0;
@@ -307,6 +314,11 @@ void AudioEngine::Impl::fade_step(std::unique_lock<std::mutex>& lock)
 				eq_dirty = false;
 			}
 			eq.process(stereo.data(), got);
+			// 淡化期间以旧曲为主分析：淡入流的时间轴与旧曲不共线，
+			// 混进去会让频谱在切歌瞬间跳变。
+			spectrum.push(stereo.data(), got,
+				seek_base_ms + static_cast<double>(fed_frames) * 1000.0 /
+					static_cast<double>(sample_rate), sample_rate);
 			SDL_PutAudioStreamData(active, stereo.data(),
 				static_cast<int>(got * kBytesPerStereoFrame));
 			fed_frames += got;
@@ -417,6 +429,8 @@ void AudioEngine::Impl::promote_fade()
 	// 刚转正的这首再淡入一遍。
 	next_path.clear();
 	++advance_seq;
+	// 新曲从自己的 0 时刻重新计时，旧曲的频谱帧必须全部作废。
+	spectrum.reset();
 	update_position();
 }
 
@@ -496,6 +510,7 @@ void AudioEngine::Impl::run()
 			eq.configure(sample_rate, eq_next);
 			eq.reset();
 			eq_dirty = false;
+			spectrum.reset();
 
 			SDL_AudioSpec spec = {};
 			spec.format = SDL_AUDIO_F32;
@@ -557,6 +572,7 @@ void AudioEngine::Impl::run()
 				eof_last_queued = 0;
 				eof_stalls = 0;
 				eq.reset();
+				spectrum.reset();
 				state = PlayerState::Playing;
 				SDL_ResumeAudioStreamDevice(stream);
 				update_position();
@@ -767,6 +783,11 @@ void AudioEngine::Impl::run()
 			eq_dirty = false;
 		}
 		eq.process(stereo.data(), got);
+		// 频谱取 EQ 之后的 PCM（与听感一致），时间戳用喂料位置；
+		// UI 读的时候按可听位置回溯，抵消缓冲超前。
+		spectrum.push(stereo.data(), got,
+			seek_base_ms + static_cast<double>(fed_frames) * 1000.0 /
+				static_cast<double>(sample_rate), sample_rate);
 		SDL_PutAudioStreamData(active, stereo.data(),
 			static_cast<int>(got * kBytesPerStereoFrame));
 		fed_frames += got;
@@ -1029,6 +1050,26 @@ std::string AudioEngine::last_error() const
 	const Impl& self = *impl_;
 	std::lock_guard lock(self.mutex);
 	return self.error;
+}
+
+void AudioEngine::read_spectrum(float* out, std::size_t n) const
+{
+	if (!out || n == 0)
+		return;
+	const Impl& self = *impl_;
+	double audible_ms = 0.0;
+	bool playing = false;
+	{
+		std::lock_guard lock(self.mutex);
+		playing = self.state == PlayerState::Playing;
+		audible_ms = self.position_ms;
+	}
+	if (!playing)
+	{
+		std::fill(out, out + n, 0.0f);
+		return;
+	}
+	self.spectrum.sample(audible_ms, out, n);
 }
 
 } // namespace music::audio

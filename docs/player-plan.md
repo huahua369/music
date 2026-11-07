@@ -732,7 +732,14 @@ vulkan-memory-allocator、icu、harfbuzz[icu]、fontconfig、entt、clipper2
 > - **交互**：点任意歌词行 `seek` 到该句；无歌词显示「暂无歌词 / 纯音乐，请欣赏」+ 放置说明；切歌（含交叉淡化转正）用 `snapshot.advance_path` 而非 UI 队列作 key，歌词跟得上引擎实际在播的文件。左侧大封面无封面时把 52px 占位音符缩到 100px `FIT_CONTAIN`（直接拉到 260px 会糊且偏心），有封面才 260px `FIT_COVER`。
 > - **坑**：滚动面板只设 background 透明仍会画默认边框（要 `make_flat`）；`vgui_widget_clear` 必须先于释放行回调载荷 `lyrics_targets`，否则 clear 过程里可能摸到悬垂指针；标题不用 LRC `[ti:]` 兜底会在起播瞬间从「夜航」跳成文件名。
 > - **测试**：新增 `--lyrics-test`（多时间标签 / offset / 乱序 / 逐字标签 / 三种编码 / 中文路径同目录查找 / `line_at` 边界），自测媒体自动删除以免污染 `--library-test out`。UI 便携实测：歌词页渲染、返回箭头 / `Esc` / `L` 三种返回、起播 0:10 蓝色高亮自动滚动、点歌词行 0:03→0:12、切歌换到 `lyric-b.lrc`、删掉 `.lrc` 后显示「暂无歌词」且无旧歌词残留、返回主界面后播放不中断。回归全绿（lyrics/store/dsp/crossfade/library/五格式 audio/smoke），Debug + Release 双配置 0 错误 0 警告。
-> 仍待做：睡眠定时、gapless、频谱、桌面歌词。
+> **M4 第十三刀（2026-11-07 上午）**：歌词页实时频谱可视化（真实 FFT）。
+> - **分析模块**：新增 `src/audio/Spectrum.{h,cpp}`（无第三方依赖）。单声道 PCM → 2048 点周期 Hann 窗 → 原地 Radix-2 FFT（预计算窗与 bit-reversal 表、twiddle 递推）→ 64 个对数频段（30 Hz–min(18 kHz, Nyquist)）→ 频段内 RMS 幅度转 dB（-80..0 dB → 0..1）。Hann 相干增益是 N/4，归一化常数用 `4/N`。
+> - **时间轴对齐（关键）**：引擎喂料比听感超前约 1.5 秒（SDL 流缓冲）。`SpectrumAnalyzer::push` 用 worker 独占的 pending 单声道缓冲凑窗，按 hop=1024 产出带「曲目内时间」标签的帧写入 160 槽环形历史（mutex 保护）；`sample(audible_ms)` 从最新往回找 `time_ms <= 可听位置` 的帧。若直接显示最新喂到的帧，柱子会提前约 1.5 秒抢拍。同一时间戳的帧取逐频段 max（为两路淡化预留）。
+> - **引擎接线**：EQ 之后、入 SDL 流之前 `push(stereo, got, seek_base_ms + fed_frames/rate, rate)`，正常解码循环与 `fade_step` 各一处；淡化只分析旧曲（淡入流时间轴不共线）。`clear_track / apply_seek / play / restart / promote_fade` 五处 `spectrum.reset()`，避免换曲或 seek 后旧帧被误取。`AudioEngine::read_spectrum()` 在非 Playing 状态直接输出 0，UI 侧自然衰减。
+> - **绘制**：`VGUI_CUSTOM` 矢量回调——`vgui/backend/vgui_sdl3.h` 已带出 `ovg_ctx_cb*` / `rvg_t*`，无需新依赖或每帧纹理上传。每帧 `cb->new_path` + `rounded_rectangle` + `set_source_rgba(0..1)` + `fill`；64 根柱，蓝(`kAccent`)→青→紫渐变、柱顶高光（v>0.18 才画，否则矮柱连成白线）、峰值保持帽（仅 `peak-display>0.06` 才画）、底部淡倒影与基线；UI 侧 `1-exp(-dt*26/9)` 做上升快下降慢的平滑 + gamma 0.78；无声时是一排淡色待机点。`spectrum_widget` 在 `reset_ui_refs` 里置空。
+> - **坑**：`music.cpp` 的 `windows.h` 会定义 `max` 宏顶掉 `std::max`（C2589），必须在任何间接包含 windows.h 的头之前 `#define NOMINMAX`；`vgui_custom` 的 `new_path` 实为 `clear_path`，每根柱前调用才不会把路径串起来；`set_source_rgba` 收 0..1 float，内部打包成 `0xAABBGGRR`，别自己按 RGBA 字节序拼。
+> - **测试**：新增 `--spectrum-test`：100 Hz / 440 Hz / 4 kHz 峰值 band 13/27/49 有序、440 Hz 能量隔离、静音全 0、白噪声 64/64 全亮、含 NaN/±3.0 输入仍钳在 0..1、按可听时间取帧与 reset。UI 便携实测（4 组和弦交替的 WAV）：0:06 是中频几个峰、0:11 是低频整片高柱，形状截然不同；暂停 3.7 秒后频谱归零；切到第二首继续跟随；返回主界面无残留、重进歌词页（整树重建）频谱仍工作。全量回归（spectrum/lyrics/store/dsp/crossfade/library/五格式 audio/smoke）全绿，Debug + Release 双配置 0 错误 0 警告。
+> 仍待做：睡眠定时、gapless、桌面歌词、封面环形频谱。
 
 > **M4 第九刀（2026-11-06 晚）**：大曲库（10 万首）压测与优化。
 > - **基线**：Debug `/Od` 加载 10 万首 JSON（约 40 MB）要 38 秒 —— 打点定位：解析 14.7s、字段 5.7s、排序 5.2s。Release 实际只要 1.5 秒，大头是 Debug 优化缺失 + MTd 调试堆。

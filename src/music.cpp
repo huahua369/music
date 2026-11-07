@@ -1,8 +1,17 @@
 ﻿// music.cpp: 定义应用程序的入口点。
 //
 
+// windows.h 的 min/max 宏会把 std::max 顶掉（C2589），必须在任何
+// 间接包含 windows.h 的头之前关掉。
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#endif
+
 #include "audio/AudioEngine.h"
 #include "audio/Dsp.h"
+#include "audio/Spectrum.h"
 #include "library/CoverArt.h"
 #include "library/LibraryService.h"
 #include "library/Lyrics.h"
@@ -28,6 +37,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1260,6 +1270,125 @@ int run_lyrics_test()
 	return ok ? 0 : 1;
 }
 
+// 无头频谱测试：FFT 频段定位、静音、噪声、越界输入与时间轴对齐。
+int run_spectrum_test()
+{
+	namespace ma = music::audio;
+	bool ok = true;
+	auto check = [&](bool cond, const char* what)
+	{
+		if (!cond)
+		{
+			std::printf("[spectrum-test] FAIL: %s\n", what);
+			ok = false;
+		}
+	};
+	constexpr std::size_t kN = ma::kSpectrumFftSize;
+	constexpr int kRate = 44100;
+	constexpr std::size_t kBands = ma::kSpectrumBands;
+
+	auto sine = [](float freq, int rate, std::size_t n, float amp)
+	{
+		std::vector<float> v(n);
+		for (std::size_t i = 0; i < n; ++i)
+			v[i] = amp * static_cast<float>(std::sin(
+				2.0 * 3.14159265358979323846 * freq * i / rate));
+		return v;
+	};
+	auto analyze = [&](const std::vector<float>& mono)
+	{
+		std::vector<float> bands(kBands);
+		ma::analyze_window(mono.data(), mono.size(), kRate,
+			bands.data(), kBands);
+		return bands;
+	};
+	auto peak_index = [](const std::vector<float>& v)
+	{
+		return static_cast<std::size_t>(std::max_element(v.begin(), v.end()) - v.begin());
+	};
+
+	const std::vector<float> silence(kN, 0.0f);
+	const auto s = analyze(silence);
+	float silence_max = 0.0f;
+	for (float v : s) silence_max = std::max(silence_max, v);
+	check(silence_max < 0.01f, "silence produces no energy");
+
+	const auto a440 = analyze(sine(440.0f, kRate, kN, 1.0f));
+	const std::size_t p440 = peak_index(a440);
+	check(a440[p440] > 0.5f, "440 Hz sine has a strong peak");
+	float rest_sum = 0.0f;
+	for (std::size_t i = 0; i < kBands; ++i)
+		if (i != p440) rest_sum += a440[i];
+	check(rest_sum / static_cast<float>(kBands - 1) < 0.15f,
+		"440 Hz energy is isolated to one band");
+
+	const std::size_t p100 = peak_index(analyze(sine(100.0f, kRate, kN, 1.0f)));
+	const std::size_t p4k = peak_index(analyze(sine(4000.0f, kRate, kN, 1.0f)));
+	check(p100 < p440 && p440 < p4k,
+		"logarithmic bands are ordered low -> high");
+	std::printf("[spectrum-test] peak bands: 100Hz=%zu 440Hz=%zu 4kHz=%zu\n",
+		p100, p440, p4k);
+
+	std::vector<float> noise(kN);
+	std::uint32_t seed = 0x12345678u;
+	for (float& v : noise)
+	{
+		seed = seed * 1664525u + 1013904223u;
+		v = static_cast<float>(static_cast<int>(seed >> 16) - 32768) / 32768.0f;
+	}
+	const auto nb = analyze(noise);
+	int active = 0;
+	for (float v : nb) if (v > 0.2f) ++active;
+	check(active > static_cast<int>(kBands) * 3 / 4,
+		"white noise lights up most bands");
+	std::printf("[spectrum-test] noise active bands=%d/%zu\n", active, kBands);
+
+	std::vector<float> clipped = sine(440.0f, kRate, kN, 3.0f);
+	for (std::size_t i = 0; i < clipped.size(); i += 7)
+		clipped[i] = std::numeric_limits<float>::quiet_NaN();
+	const auto cb = analyze(clipped);
+	bool finite = true;
+	for (float v : cb)
+		if (!std::isfinite(v) || v < 0.0f || v > 1.0f) finite = false;
+	check(finite, "clipped / non-finite input stays in 0..1");
+
+	// 时间轴对齐：sample() 必须取不晚于可听时间的最后一帧，
+	// worker 喂料超前时频谱才不会抢拍。
+	ma::SpectrumAnalyzer analyzer;
+	std::vector<float> stereo(2 * kN * 2);
+	const std::vector<float> tone = sine(440.0f, kRate, kN * 2, 1.0f);
+	for (std::size_t i = 0; i < tone.size(); ++i)
+	{
+		stereo[2 * i] = tone[i];
+		stereo[2 * i + 1] = tone[i];
+	}
+	analyzer.push(stereo.data(), tone.size(), 0.0, kRate);
+	std::vector<float> out(kBands);
+	analyzer.sample(-1.0, out.data(), kBands);
+	float early_max = 0.0f;
+	for (float v : out) early_max = std::max(early_max, v);
+	check(early_max < 0.01f, "no frame before the first timestamp");
+	analyzer.sample(10.0, out.data(), kBands);
+	float at10_max = 0.0f;
+	for (float v : out) at10_max = std::max(at10_max, v);
+	check(at10_max > 0.4f, "sample picks the frame at t=0");
+
+	std::fill(stereo.begin(), stereo.end(), 0.0f);
+	analyzer.push(stereo.data(), tone.size(), 93.0, kRate);
+	analyzer.sample(300.0, out.data(), kBands);
+	float late_max = 0.0f;
+	for (float v : out) late_max = std::max(late_max, v);
+	check(late_max < 0.05f, "later silent frames replace older loud ones");
+	analyzer.reset();
+	analyzer.sample(300.0, out.data(), kBands);
+	float reset_max = 0.0f;
+	for (float v : out) reset_max = std::max(reset_max, v);
+	check(reset_max < 0.01f, "reset clears the frame history");
+
+	std::printf("[spectrum-test] %s\n", ok ? "ok" : "FAILED");
+	return ok ? 0 : 1;
+}
+
 int run_player(const std::vector<std::string>& args)
 {
 	bool smoke_test = false;
@@ -1267,6 +1396,7 @@ int run_player(const std::vector<std::string>& args)
 	bool dsp_test = false;
 	bool crossfade_test = false;
 	bool lyrics_test = false;
+	bool spectrum_test = false;
 	int smoke_frames = 120;
 	const char* audio_test_file = nullptr;
 	const char* open_file = nullptr;
@@ -1284,6 +1414,8 @@ int run_player(const std::vector<std::string>& args)
 			crossfade_test = true;
 		else if (arg == "--lyrics-test")
 			lyrics_test = true;
+		else if (arg == "--spectrum-test")
+			spectrum_test = true;
 		else if (arg == "--frames" && i + 1 < args.size())
 			smoke_frames = std::atoi(args[++i].c_str());
 		else if (arg == "--audio-test" && i + 1 < args.size())
@@ -1300,6 +1432,8 @@ int run_player(const std::vector<std::string>& args)
 		return run_crossfade_test();
 	if (lyrics_test)
 		return run_lyrics_test();
+	if (spectrum_test)
+		return run_spectrum_test();
 	if (store_test)
 		return run_store_test();
 	if (dsp_test)

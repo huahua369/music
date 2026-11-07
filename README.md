@@ -89,6 +89,10 @@ cmake --build --preset x64-release
 
 歌词文件按音频**同目录同名**查找 `.lrc`（兼容 `.LRC` 及 `Lyrics/`、`lyrics/` 子目录），支持 UTF-8 / UTF-8 BOM / GBK(CP936) / UTF-16LE、BE BOM、`[mm:ss.xx]` 与 `[mm:ss:xx]`、一行多个时间标签（含翻译双行）、`<mm:ss.xx>` 逐字增强标签降级为整行、以及 `[offset:±ms]` 整体时间校正；非法标签与乱序行会被忽略 / 稳定排序。`--lyrics-test` 覆盖以上解析与中文路径下的同目录查找。
 
+**频谱可视化**：歌词页底部（播放栏上方）是一条全宽实时频谱条，用的是**真实音频 FFT** 而不是随进度摆动的动画。引擎在 EQ 处理之后、送入 SDL 流之前取交错立体声 PCM，按 2048 点 Hann 窗 + Radix-2 FFT、1024 帧 hop（50% 重叠）算出 64 个对数频段（30 Hz–18 kHz）的 dB 能量。喂料比听感超前约 1.5 秒，因此每帧频谱都带「这段 PCM 在曲目里的时间」标签，UI 读取时按当前可听位置取不晚于它的最新一帧——鼓点与柱子严格同步，不会抢拍。
+
+绘制走 `VGUI_CUSTOM` 矢量回调（无需每帧上传纹理）：低频主题蓝 → 中频青 → 高频紫渐变，圆角柱 + 柱顶高光 + 峰值保持帽 + 底部淡倒影；数值上升快、下降慢地平滑，暂停 / 停止 / 播完自动衰减归零，无声音时显示一排淡色待机点。换曲、seek、单曲循环重播与交叉淡化转正都会清空频谱帧历史，避免旧曲混入。`--spectrum-test` 覆盖频段定位（100 Hz / 440 Hz / 4 kHz 峰值有序）、静音、白噪声、非有限输入钳制与按可听时间取帧的时间轴对齐。
+
 ## 曲库数据与持久化
 
 曲库不依赖数据库服务，全部保存在一个 JSON 文件中（使用 vcpkg 的 `nlohmann-json`，header-only）：
@@ -184,6 +188,12 @@ $env:SDL_AUDIODRIVER = 'dummy'
 
 ```powershell
 .\out\bin\x64d\music.exe --lyrics-test
+```
+
+无头频谱自测（FFT 频段定位、静音、白噪声、削波/NaN 输入钳制、带时间戳帧的可听位置对齐与 reset）：
+
+```powershell
+.\out\bin\x64d\music.exe --spectrum-test
 ```
 
 自测会在 `out/lyrics-test-media/` 造一对中文名假音频 + 歌词并**自动删除**，不会污染 `--library-test out` 的全量扫描。
