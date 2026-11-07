@@ -3,6 +3,7 @@
 #include "VguiHost.h"
 
 #include "AppIcon.h"
+#include "Smtc.h"
 
 #include "audio/AudioEngine.h"
 #include "audio/Dsp.h"
@@ -893,6 +894,13 @@ struct Shell {
 
 	// 外观：减少动画（vgui 悬停/勾选过渡近似直通）。会话内生效。
 	bool reduce_animations = false;
+
+	// ---- SMTC 系统媒体面板（M6）：懒初始化（无头测试不注册）----
+	SmtcBridge smtc;
+	bool smtc_ready = false;
+	std::string smtc_track_sig;    // 标题/状态签名，变化才推面板
+	bool smtc_playing = false;
+	Uint64 smtc_pos_at = 0;        // 进度节流（每秒一次）
 
 	// ---- 歌词页（全屏沉浸式，参考酷我音乐）----
 	// 数据只按曲目路径缓存一份；切歌（含交叉淡化转正）时重新读 .lrc。
@@ -2018,6 +2026,51 @@ void refresh_player(Shell& shell)
 	save_session(shell, snap, false);
 	// 歌词页：按引擎实际在播的文件刷新歌词、高亮与滚动（交叉淡化转正后同步）。
 	update_lyrics(shell, snap);
+
+	// ---- SMTC 系统媒体面板（M6）----
+	if (shell.smtc_ready)
+	{
+		const bool playing = snap.state == music::audio::PlayerState::Playing;
+		// 面板展示「引擎实际在播」的曲目：自然播放 = UI 当前项；交叉淡化
+		// 转正后 advance_path 是淡入的那首。
+		const std::string& smtc_path = !snap.advance_path.empty()
+			? snap.advance_path
+			: (shell.queue.current_index() < shell.queue.tracks().size()
+				? shell.queue.tracks()[shell.queue.current_index()].path
+				: std::string{});
+		const music::library::Track* t =
+			smtc_path.empty() ? nullptr : shell.library.find_by_path(smtc_path);
+		const std::string track_sig = smtc_path + "|" + snap.title + "|" +
+			std::to_string(playing);
+		if (track_sig != shell.smtc_track_sig)
+		{
+			shell.smtc_track_sig = track_sig;
+			std::string cover_path;
+			if (t && !t->cover.empty())
+				cover_path = music::library::path_to_utf8(
+					shell.library.covers().path_of(t->cover));
+			shell.smtc.set_track(
+				t && !t->title.empty() ? t->title : snap.title,
+				t ? t->artist : std::string{},
+				t ? t->album : std::string{}, cover_path);
+			shell.smtc.set_status(playing);
+			shell.smtc_playing = playing;
+			shell.smtc_pos_at = 0;   // 换曲立即推一次进度
+		}
+		else if (playing != shell.smtc_playing)
+		{
+			shell.smtc.set_status(playing);
+			shell.smtc_playing = playing;
+		}
+		// 进度每秒推一次（SMTC 面板不会自己走秒）。
+		const Uint64 now = SDL_GetTicks();
+		if (playing && now - shell.smtc_pos_at >= 1000)
+		{
+			shell.smtc_pos_at = now;
+			shell.smtc.set_timeline(snap.position_ms / 1000.0,
+				snap.duration_ms / 1000.0);
+		}
+	}
 }
 
 void pick_audio_file(Shell& shell)
@@ -6459,6 +6512,43 @@ struct VguiHost::Impl {
 				rebuild_content(shell);
 		}
 		refresh_player(shell);
+		// SMTC：首次真实运行时注册到系统媒体面板（无头测试 persist 关闭不注册）。
+		if (!shell.smtc_ready && shell.persist_enabled && window && window->window)
+		{
+			void* hwnd = SDL_GetPointerProperty(
+				SDL_GetWindowProperties(window->window),
+				SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr);
+			shell.smtc_ready = shell.smtc.init(hwnd);
+		}
+		// 面板按钮（含键盘媒体键）命令：线程池线程投递，这里逐条执行。
+		{
+			vgui_event ev{};
+			ev.type = VGUI_EVENT_CLICK;
+			for (;;)
+			{
+				const int cmd = shell.smtc.pop_command();
+				if (cmd == 0)
+					break;
+				switch (cmd)
+				{
+				case 1:   // 播放
+				{
+					const auto st = audio.snapshot();
+					if (st.state == music::audio::PlayerState::Paused)
+						audio.resume();
+					else if (st.state != music::audio::PlayerState::Playing &&
+						!shell.queue.empty())
+						play_queue_index(shell, shell.queue.current_index());
+					break;
+				}
+				case 2: audio.pause(); break;
+				case 3: audio.stop(); break;
+				case 4: on_next_click(nullptr, &ev, &shell); break;
+				case 5: on_prev_click(nullptr, &ev, &shell); break;
+				default: break;
+				}
+			}
+		}
 		// 睡眠定时：到点前淡出、到点暂停；设置页可见时刷新剩余时间标签。
 		if (shell.sleep_timer_on)
 		{

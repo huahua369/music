@@ -117,7 +117,9 @@ add_executable(music
     "src/ui/VguiHost.cpp"
     "src/ui/VguiHost.h"
     "src/ui/CrashDump.cpp"
-    "src/ui/CrashDump.h")
+    "src/ui/CrashDump.h"
+    "src/ui/Smtc.cpp"
+    "src/ui/Smtc.h")
 
 target_compile_features(music PRIVATE cxx_std_23)
 target_include_directories(music PRIVATE "${MUSIC_SOURCE_DIR}/src" ${DRLIBS_INCLUDE_DIR})

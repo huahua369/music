@@ -248,6 +248,13 @@ cmake --build out/build/x64-debug --target music_icon_tool
 - vgui 的 samples、editor kit、chart 和 install 在子目录集成时关闭，以缩短构建时间。
 - 构建时会把 vcpkg 的 fontconfig 配置复制到 `out/bin/x64d/fonts/`，程序启动时通过 `FONTCONFIG_FILE` 指向它。
 
+## Windows 系统集成（M6）
+
+- **SMTC 系统媒体面板**：Windows 媒体浮层与锁屏显示曲名/艺术家/专辑/封面/进度，面板按钮与键盘媒体键（播放/暂停/上一首/下一首）可直接控制播放；封面取曲库缓存 PNG，换曲与交叉淡化转正都会同步面板。
+- **资源管理器拖拽**：把音频文件/文件夹拖进窗口——音频入队并从第一个开始播放，文件夹加入扫描目录并自动补扫。
+- **窗口状态记忆**：退出时把窗口位置/大小/最大化状态存进 `playback.json`，下次启动恢复（显示器不在了则保留默认位置）。
+- **睡眠定时**：设置页可选 30/60/90/120 分钟，到点前 10 秒淡出并暂停。
+
 ## 打包（M7）
 
 Release 构建后用 CPack 出便携 ZIP（music.exe + fontconfig 配置 + 文档与许可证）：
