@@ -15,9 +15,7 @@
 
 #include <chrono>
 #include <cstdint>
-#include <filesystem>
 #include <deque>
-#include <fstream>
 #include <mutex>
 
 #pragma comment(lib, "windowsapp.lib")
@@ -35,6 +33,7 @@ struct SmtcBridge::Impl
 	SystemMediaTransportControls::ButtonPressed_revoker pressed{};
 	std::mutex lock;
 	std::deque<int> commands;
+	bool com_owned = false;   // 本类调用过 CoInitializeEx，析构时配对释放
 };
 
 SmtcBridge::~SmtcBridge()
@@ -53,7 +52,10 @@ SmtcBridge::~SmtcBridge()
 		{
 		}
 	}
+	const bool com_owned = impl_->com_owned;
 	delete impl_;
+	if (com_owned)
+		CoUninitialize();
 }
 
 bool SmtcBridge::init(void* hwnd)
@@ -61,17 +63,23 @@ bool SmtcBridge::init(void* hwnd)
 	if (!hwnd || impl_)
 		return false;
 
-	// 主线程尚未初始化 COM：MTA 适合线程池回调 + 阻塞等待。失败（已初始
-	// 化为 STA 等）也继续，让激活工厂自行决定。
-	try
+	// 主线程几乎必然已被 vgui 初始化为 STA（OLE 拖放 RegisterDragDrop 的
+	// 硬要求）。不要用 winrt::init_apartment(MTA)——STA 线程上它会抛
+	// RPC_E_CHANGED_MODE，调试器每次启动都停在 first-chance。改用
+	// CoInitializeEx 按 STA 探测：已初始化 → S_FALSE，没有 → S_OK（两种都
+	// 需要配对 CoUninitialize）；模式冲突（MTA）时不拥有也不报错。SMTC 是
+	// agile 对象，STA 主线程调用它的同步 API 没有问题；按钮回调本来就在
+	// 线程池线程触发。
+	auto* impl = new Impl();
+	const HRESULT com_hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+	if (SUCCEEDED(com_hr))
+		impl->com_owned = true;
+	else if (com_hr != RPC_E_CHANGED_MODE)
 	{
-		winrt::init_apartment(winrt::apartment_type::multi_threaded);
-	}
-	catch (...)
-	{
+		delete impl;
+		return false;
 	}
 
-	auto* impl = new Impl();
 	bool ok = false;
 	try
 	{
@@ -151,28 +159,16 @@ void SmtcBridge::set_track(const std::string& title, const std::string& artist,
 
 		if (!cover_path.empty())
 		{
-			// 封面是本地 PNG 缓存文件：读进内存再包成随机访问流，避开
-			// StorageFile 异步打开在主线程的 .get() 约束。
-			std::ifstream f(std::filesystem::path(
-				reinterpret_cast<const char8_t*>(cover_path.c_str())),
-				std::ios::binary);
-			if (f)
-			{
-				std::vector<std::uint8_t> bytes(
-					(std::istreambuf_iterator<char>(f)),
-					std::istreambuf_iterator<char>());
-				if (!bytes.empty())
-				{
-					InMemoryRandomAccessStream stream;
-					DataWriter writer(stream);
-					writer.WriteBytes(winrt::array_view<const std::uint8_t>(
-						bytes.data(), bytes.data() + bytes.size()));
-					writer.StoreAsync().get();
-					writer.FlushAsync().get();
-					stream.Seek(0);
-					updater.Thumbnail(RandomAccessStreamReference::CreateFromStream(stream));
-				}
-			}
+			// 封面引用用全同步的 CreateFromUri：SMTC 渲染时自行读取文件。
+			// 千万不要走 DataWriter/StoreAsync().get()——主线程是 STA（vgui
+			// 的 OLE 拖放要求），STA 上阻塞等待异步会直接抛 hresult_error。
+			// 封面缓存路径是 %APPDATA% 下的纯 ASCII 哈希名，URI 无需转义。
+			std::wstring p = winrt::to_hstring(cover_path).c_str();
+			for (auto& c : p)
+				if (c == L'\\')
+					c = L'/';
+			updater.Thumbnail(RandomAccessStreamReference::CreateFromUri(
+				Uri(L"file:///" + p)));
 		}
 		updater.Update();
 	}
