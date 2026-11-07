@@ -292,8 +292,11 @@ bool Decoder::open(const std::filesystem::path& path, std::string* error)
 		channels_ = static_cast<int>(flac->channels);
 		total_frames_ = flac->totalPCMFrameCount;
 	}
-	else if (ext == ".m4a")
+	else if (ext == ".m4a" || ext == ".wma")
 	{
+		// WMA 同样走 Media Foundation：系统自带媒体源与解码器，与 M4A
+		// 共用一条 SourceReader 路径。AIFF 没有内置 MF 媒体源（实测
+		// SourceResolver 直接失败），未收录。
 		if (!open_mf(path, error))
 			return false;
 	}
@@ -431,7 +434,7 @@ bool Decoder::open_mf(const std::filesystem::path& path, std::string* error)
 
 	IMFSourceReader* reader = nullptr;
 	if (FAILED(MFCreateSourceReaderFromURL(path.c_str(), nullptr, &reader)))
-		return fail("无法打开 M4A/AAC 文件", h);
+		return fail("无法打开音频文件", h);
 	h->reader = reader;
 
 	reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS), FALSE);

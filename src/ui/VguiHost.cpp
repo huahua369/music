@@ -1,5 +1,10 @@
 // VguiHost.cpp: vgui 窗口宿主实现（设计图 M2 主界面）。
 //
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#endif
 #include "VguiHost.h"
 
 #include "AppIcon.h"
@@ -736,6 +741,33 @@ std::string track_detail_suffix(const music::library::Track& t, std::string deta
 	return detail;
 }
 
+// 音频参数摘要（「歌曲信息」展示用）：P2 输出信息展示。参数缺失的段跳过。
+std::string audio_info_text(const music::library::Track& t)
+{
+	std::string out;
+	if (t.sample_rate > 0)
+	{
+		char buf[32];
+		std::snprintf(buf, sizeof(buf), "%.1f kHz", t.sample_rate / 1000.0);
+		out += buf;
+	}
+	if (t.channels > 0)
+	{
+		if (!out.empty())
+			out += " · ";
+		out += t.channels == 1 ? "单声道"
+			: t.channels == 2 ? "立体声"
+			: std::to_string(t.channels) + " 声道";
+	}
+	if (t.bitrate > 0)
+	{
+		if (!out.empty())
+			out += " · ";
+		out += std::to_string(t.bitrate) + " kbps";
+	}
+	return out;
+}
+
 std::string greeting_now()
 {
 	std::time_t t = std::time(nullptr);
@@ -909,6 +941,10 @@ struct Shell {
 
 	// 外观：减少动画（vgui 悬停/勾选过渡近似直通）。会话内生效。
 	bool reduce_animations = false;
+
+	// ---- 系统集成（M6）----
+	bool sleep_guard_active = false;   // 播放中阻止系统休眠（状态变化才调 API）
+	std::vector<std::string> external_files;   // 二次实例转交的文件路径
 
 	// ---- SMTC 系统媒体面板（M6）：懒初始化（无头测试不注册）----
 	SmtcBridge smtc;
@@ -2037,6 +2073,22 @@ void refresh_player(Shell& shell)
 	// 交叉淡化：放在最后——前面的 Ended 处理与引擎转正对齐都可能刚改过
 	// 队列/当前曲目，这里推给引擎的必须是最终状态（无变化时零开销）。
 	push_next_to_engine(shell);
+	// 防休眠（M6）：播放期间阻止系统进入睡眠；暂停/停止立即释放。
+	// 只在状态翻转时调 API（SetThreadExecutionState 是进程级开关）。
+	{
+		const bool playing =
+			snap.state == music::audio::PlayerState::Playing;
+		if (playing != shell.sleep_guard_active)
+		{
+			shell.sleep_guard_active = playing;
+#ifdef _WIN32
+			SetThreadExecutionState(playing
+				? ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+				: ES_CONTINUOUS);
+#endif
+		}
+	}
+
 	// 播放现场每 5 秒节流写盘；结构性变更由 persist_now() 立即落盘。
 	save_session(shell, snap, false);
 	// 歌词页：按引擎实际在播的文件刷新歌词、高亮与滚动（交叉淡化转正后同步）。
@@ -2795,6 +2847,13 @@ void on_track_menu_activate(vgui_widget* menu, vgui_item_id item, void* user)
 			info += " · " + t.path;
 		else
 			info += " · 示例数据（M3 接入后可用）";
+		// 输出信息（P2）：采样率 / 声道 / 比特率。
+		if (const auto* track = shell->library.find_by_path(t.path))
+		{
+			if (const std::string params = audio_info_text(*track);
+				!params.empty())
+				info += " · " + params;
+		}
 		show_notice(*shell, info, 5000);
 		break;
 	}
@@ -6795,6 +6854,50 @@ bool VguiHost::create(const char* title, int width, int height)
 	vgui_context_set_size(self.ui, win_w, win_h);
 	self.shell.audio = &self.audio;
 	create_icons(self.shell, self.ui);
+#ifdef _WIN32
+	// 单实例转交（M6）：二次启动经 WM_COPYDATA 送来文件路径（换行分隔）。
+	// 钩子在窗口线程同步触发，直接入队并从第一个开始播放。
+	SDL_SetWindowsMessageHook([](void* ud, MSG* msg) -> bool
+	{
+		auto* self = static_cast<Impl*>(ud);
+		if (!self || msg->message != WM_COPYDATA)
+			return true;
+		const auto* cds = reinterpret_cast<const COPYDATASTRUCT*>(msg->lParam);
+		if (!cds || cds->dwData != 0x4D555331 /* 'MUS1' */ || !cds->lpData)
+			return true;
+		const std::string paths(static_cast<const char*>(cds->lpData),
+			cds->cbData);
+		auto& shell = self->shell;
+		const char path_sep = static_cast<char>(0x0A);
+		std::size_t first = music::playback::PlayQueue::npos;
+		std::size_t added = 0;
+		std::size_t begin = 0;
+		for (;;)
+		{
+			const std::size_t end = paths.find(path_sep, begin);
+			const std::string line = paths.substr(begin,
+				end == std::string::npos ? std::string::npos : end - begin);
+			if (!line.empty())
+			{
+				shell.queue.add(line);
+				if (first == music::playback::PlayQueue::npos)
+					first = shell.queue.size() - 1;
+				++added;
+			}
+			if (end == std::string::npos)
+				break;
+			begin = end + 1;
+		}
+		if (added > 0)
+		{
+			play_queue_index(shell, first);
+			show_notice(shell, "已加入 " + std::to_string(added) +
+				" 首并开始播放", 2500);
+		}
+		return true;
+	}, this);
+#endif
+
 	// 整窗接受资源管理器拖入的音频/文件夹（M6）。vgui 会拷贝 target 结构，
 	// 队列/歌单列表的行拖拽目标更深、只拦截内部拖拽，文件拖放会转发到
 	// handle_os_file_drop。

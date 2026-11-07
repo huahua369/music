@@ -1711,6 +1711,37 @@ int run_player(const std::vector<std::string>& args)
 	if (audio_test_file)
 		return run_audio_test(audio_test_file);
 
+	// ---- 单实例（M6）----
+	// 已有实例在跑：把要打开的文件经 WM_COPYDATA 转交给它、把它的窗口
+	// 拉到前台，然后退出。互斥量故意持有到进程结束（不释放）。
+	const wchar_t* kSingleInstanceMutex = L"Local\music-player-instance";
+	HANDLE single_instance = CreateMutexW(nullptr, TRUE, kSingleInstanceMutex);
+	if (single_instance && GetLastError() == ERROR_ALREADY_EXISTS)
+	{
+		const HWND existing = ::FindWindowW(nullptr,
+			L"music —" " 本地音乐播放器");
+		if (existing)
+		{
+			ShowWindow(existing, SW_RESTORE);
+			SetForegroundWindow(existing);
+			if (open_file)
+			{
+				// open_file 已是 UTF-8（wmain 里统一转换过）。
+				const std::string payload(open_file);
+				COPYDATASTRUCT cds{};
+				cds.dwData = 0x4D555331;   /* 'MUS1'，与接收端一致 */
+				cds.cbData = static_cast<DWORD>(payload.size());
+				cds.lpData = const_cast<char*>(payload.c_str());
+				SendMessageW(existing, WM_COPYDATA,
+					reinterpret_cast<WPARAM>(nullptr),
+					reinterpret_cast<LPARAM>(&cds));
+			}
+		}
+		if (single_instance)
+			CloseHandle(single_instance);
+		return 0;
+	}
+
 	music::ui::VguiHost host;
 	if (!host.create("music — 本地音乐播放器", 1120, 760))
 	{
