@@ -23,6 +23,7 @@ Desktop.ini
 *.exp
 *.obj
 /.workbuddy/
+/.zcode/
 
 # 发布产物：许可证包由 tools/collect-licenses.sh 生成，不进版本库
 dist/

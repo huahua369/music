@@ -179,7 +179,7 @@ static void apply_app_icon(os_window* win)
 // ---- 程序化字形（导航 + 播放控制，单色 + alpha，运行时由 tint 染色）----
 struct Shell;  // 前置声明：下方生成函数仅按引用使用 Shell
 enum class IconKind {
-	Home, Songs, Albums, Artists, List, Queue, Settings, Plus,
+	Home, Songs, Albums, Artists, List, Queue, Settings, Plus, Scan,
 	Shuffle, Prev, Play, Pause, Next, Repeat, Speaker, Back
 };
 
@@ -320,6 +320,16 @@ static vgui_texture* make_glyph_icon(vgui_context* ui, IconKind kind)
 				const float v = sd_box(fx, fy, 12.0f, 12.0f, 1.6f, 7.0f);
 				const float h = sd_box(fx, fy, 12.0f, 12.0f, 7.0f, 1.6f);
 				d = std::min(v, h);
+				break;
+			}
+			case IconKind::Scan: {
+				// 放大镜：环 + 45° 右下柄，代表「扫描曲库」。
+				if (sd_circle(fx, fy, 10.0f, 10.0f, 4.4f) < 0.0f)
+					d = 1e9f;  // 内孔
+				else
+					d = sd_circle(fx, fy, 10.0f, 10.0f, 6.6f);  // 镜片环
+				const float handle = sd_seg(fx, fy, 14.8f, 14.8f, 19.4f, 19.4f, 1.7f);
+				d = std::min(d, handle);
 				break;
 			}
 			case IconKind::Shuffle: {
@@ -478,14 +488,15 @@ const DemoTrack kDemoTracks[] = {
 };
 // Lyrics 是全屏沉浸式页面：不进侧边栏导航（kNavPages），由顶栏「歌词」、
 // 播放栏封面点击或 L 键进入，左上角 ← 箭头返回进入前的页面。
-enum class Page { Home, Songs, Albums, Artists, Playlists, Queue, Settings, Lyrics };
-constexpr int kNavCount = 7;
+// ScanResults 是普通导航页：展示最近一次扫描的概要与分类明细。
+enum class Page { Home, Songs, Albums, Artists, Playlists, Queue, Settings, ScanResults, Lyrics };
+constexpr int kNavCount = 8;
 const Page kNavPages[kNavCount] = {
 	Page::Home, Page::Songs, Page::Albums, Page::Artists,
-	Page::Playlists, Page::Queue, Page::Settings
+	Page::Playlists, Page::Queue, Page::Settings, Page::ScanResults
 };
 const char* kNavLabels[kNavCount] = {
-	"首页", "歌曲", "专辑", "艺术家", "歌单", "队列", "设置"
+	"首页", "歌曲", "专辑", "艺术家", "歌单", "队列", "设置", "扫描结果"
 };
 
 // ---- 前向声明（匿名命名空间内，解决定义顺序）----
@@ -689,6 +700,29 @@ std::string to_lower(std::string s)
 	for (char& c : s)
 		c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
 	return s;
+}
+
+// 格式展示名：".flac" → "FLAC"；空串原样返回（旧数据缺 format 时不悬空）。
+std::string format_label(const std::string& format)
+{
+	std::string out = format;
+	if (!out.empty() && out.front() == '.')
+		out.erase(0, 1);
+	for (char& c : out)
+		c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+	return out;
+}
+
+// 行副标题尾部统一追加：格式（有则加，如 " · FLAC"）与文件缺失标记。
+// 队列/歌单详情（display_detail）与歌曲/专辑/搜索（add_song_row）共用，
+// 保证同一首曲目在所有页面后缀口径一致。
+std::string track_detail_suffix(const music::library::Track& t, std::string detail)
+{
+	if (const std::string fmt = format_label(t.format); !fmt.empty())
+		detail += " · " + fmt;
+	if (t.missing)
+		detail += " · 文件缺失";
+	return detail;
 }
 
 std::string greeting_now()
@@ -1055,6 +1089,7 @@ static void create_icons(Shell& shell, vgui_context* ui)
 	shell.nav_icons[4] = make_glyph_icon(ui, IconKind::List);
 	shell.nav_icons[5] = make_glyph_icon(ui, IconKind::Queue);
 	shell.nav_icons[6] = make_glyph_icon(ui, IconKind::Settings);
+	shell.nav_icons[7] = make_glyph_icon(ui, IconKind::Scan);
 	shell.playlist_icon = make_glyph_icon(ui, IconKind::List);
 	shell.new_icon = make_glyph_icon(ui, IconKind::Plus);
 
@@ -1120,9 +1155,7 @@ std::string display_detail(Shell& shell, const std::string& path)
 			format_time(t->duration_ms);
 		// 目录被移动/移动硬盘未连接时记录会保留并标 missing，这里直接写在
 		// 行里，免得用户点了没反应还以为播放器坏了。
-		if (t->missing)
-			detail += " · 文件缺失";
-		return detail;
+		return track_detail_suffix(*t, std::move(detail));
 	}
 	return path;
 }
@@ -3166,6 +3199,8 @@ void on_library_song_context(vgui_widget* widget, const vgui_event* event, void*
 	MenuTarget m;
 	m.title = t->title;
 	m.detail = t->artist + " · " + t->album;
+	if (const std::string fmt = format_label(t->format); !fmt.empty())
+		m.detail += " · " + fmt;
 	m.path = t->path;
 	open_track_menu(*shell, widget, event->x, event->y, std::move(m));
 }
@@ -3176,9 +3211,8 @@ vgui_item_id add_song_row(vgui_widget* list, const music::library::Track& t)
 {
 	const vgui_item_id item = vgui_list_add_item(
 		list, t.title.c_str(), reinterpret_cast<void*>(t.id));
-	const std::string detail =
-		t.artist + " · " + t.album + " · " + format_time(t.duration_ms) +
-		(t.missing ? " · 文件缺失" : "");
+	const std::string detail = track_detail_suffix(t,
+		t.artist + " · " + t.album + " · " + format_time(t.duration_ms));
 	vgui_list_set_item_detail(list, item, detail.c_str());
 	mark_missing_row(list, item, &t);
 	return item;
@@ -4306,6 +4340,127 @@ void on_crossfade_seconds(vgui_widget* widget, float value, void* user)
 		format_crossfade_sec(value));
 }
 
+// 扫描结果页：最近一次扫描的概要统计 + 按「新增 / 更新 / 移除 / 缺失」
+// 分组的曲目明细。报告来自 LibraryService::last_scan_report()，会话内有效，
+// 不持久化——刚启动时显示引导文案。明细行都带格式与完整路径。
+// 设置页「扫描包含子文件夹」开关：切换后立即重扫，扫描结果页会直接展示
+// 两种模式的差异（仅顶层时子目录曲目按「移除」处理，重新开启即恢复）。
+void on_scan_recursive_value(vgui_widget* widget, float value, void* user)
+{
+	(void)widget;
+	auto* shell = static_cast<Shell*>(user);
+	if (!shell)
+		return;
+	const bool on = value > 0.5f;
+	shell->library.set_scan_recursive(on);
+	// 空闲时立即落盘；扫描进行中则由本轮/补扫的 save 按快照写回，
+	// 避免与后台落盘写到同一个 .tmp 文件。
+	if (!shell->library.scan_in_progress())
+		shell->library.save();
+	show_notice(*shell, on ? "已开启递归扫描，正在重新扫描…"
+		: "已改为仅扫描顶层目录，正在重新扫描…", 3000);
+	shell->library.scan_async();
+}
+
+void build_scan_results(Shell& shell)
+{
+	vgui_widget* c = shell.content;
+	add_label(c, "扫描结果", 24.0f, kText);
+	add_label(c, "每次扫描完成后自动跳转到本页；数据保存在曲库 JSON，明细不持久化",
+		13.0f, kMuted);
+
+	const music::library::ScanReport& report = shell.library.last_scan_report();
+	const music::library::ScanStats& stats = report.stats;
+	if (stats.elapsed_ms <= 0.0 && report.empty())
+	{
+		add_label(c, "本会话还没有扫描记录。点顶栏「扫描曲库」选择音乐文件夹，"
+			"支持一次选中多个文件夹。", 14.0f, kMuted);
+		return;
+	}
+
+	// ---- 概要卡片 ----
+	vgui_widget* card = add_section_card(c, "本次扫描");
+	const std::string summary = "新增 " + std::to_string(stats.added) +
+		" · 更新 " + std::to_string(stats.updated) +
+		" · 移除 " + std::to_string(stats.removed) +
+		" · 未变化 " + std::to_string(stats.unchanged);
+	add_label(card, summary.c_str(), 14.0f, kText);
+	const std::string elapsed = stats.elapsed_ms < 1000.0
+		? std::to_string(static_cast<int>(stats.elapsed_ms)) + " ms"
+		: std::to_string(stats.elapsed_ms / 1000.0).substr(0, 4) + " 秒";
+	add_label(card, ("耗时 " + elapsed + " · 已监视 " +
+		std::to_string(shell.library.folders().size()) + " 个目录").c_str(),
+		12.0f, kMuted);
+
+	// 曲库格式分布：按 Track.format（".mp3" 之类）聚合计数。
+	std::vector<std::pair<std::string, std::size_t>> fmt_counts;
+	for (const auto& t : shell.library.tracks())
+	{
+		std::string fmt = format_label(t.format);
+		if (fmt.empty())
+			fmt = "未知";
+		bool found = false;
+		for (auto& kv : fmt_counts)
+			if (kv.first == fmt) { ++kv.second; found = true; break; }
+		if (!found)
+			fmt_counts.emplace_back(std::move(fmt), 1);
+	}
+	if (!fmt_counts.empty())
+	{
+		std::string dist = "曲库格式：";
+		bool first_kind = true;
+		for (const auto& kv : fmt_counts)
+		{
+			if (!first_kind)
+				dist += " · ";
+			first_kind = false;
+			dist += kv.first + " " + std::to_string(kv.second);
+		}
+		add_label(card, dist.c_str(), 12.0f, kMuted);
+	}
+
+	// ---- 分类明细列表（分组行不可选，明细行 tooltip 挂完整路径）----
+	vgui_widget* list = vgui_widget_add(c, VGUI_LIST, nullptr);
+	vgui_widget_set_size(list, 0.0f, 0.0f);
+	vgui_widget_set_grow(list, 1.0f);
+	vgui_list_set_empty_text(list, "本次扫描没有变化，所有曲目已复用");
+
+	auto add_report_group = [&](const char* title,
+		const std::vector<music::library::Track>& rows, std::size_t truncated,
+		bool alert)
+	{
+		if (rows.empty() && truncated == 0)
+			return;
+		add_song_group(list, title, rows.size() + truncated);
+		for (const auto& t : rows)
+		{
+			std::string main_text = std::string(title) + "　" + t.title;
+			const vgui_item_id item = vgui_list_add_item(
+				list, main_text.c_str(), nullptr);
+			std::string detail = format_label(t.format);
+			if (!detail.empty())
+				detail += " · ";
+			detail += t.path;
+			vgui_list_set_item_detail(list, item, detail.c_str());
+			if (alert)
+				vgui_list_set_item_text_color(list, item, kMissing);
+			vgui_list_set_item_tooltip(list, item, t.path.c_str());
+		}
+		if (truncated > 0)
+		{
+			const std::string more =
+				"… 还有 " + std::to_string(truncated) + " 首未列出";
+			const vgui_item_id item = vgui_list_add_item(list, more.c_str(), nullptr);
+			vgui_list_set_item_detail(list, item, "");
+			vgui_list_set_item_text_color(list, item, kMuted);
+		}
+	};
+	add_report_group("新增", report.added, report.added_truncated, false);
+	add_report_group("更新", report.updated, report.updated_truncated, false);
+	add_report_group("移除", report.removed, report.removed_truncated, true);
+	add_report_group("缺失", report.missing, report.missing_truncated, true);
+}
+
 void build_settings(Shell& shell)
 {
 	// 设置页本身不画封面，先结算一次缓存再显示数字，页面上的张数才和实际一致
@@ -4339,6 +4494,11 @@ void build_settings(Shell& shell)
 	vgui_widget* path_label = add_label(lib, path.c_str(), 12.0f, kMuted);
 	vgui_widget_set_max_size(path_label, 620.0f, 0.0f);
 	add_label(lib, "扫描后自动写入，重启自动恢复；另有 .bak 备份", 12.0f, kMuted);
+	// 扫描深度：递归（默认）或仅顶层。切换即重扫，结果页看差异。
+	add_switch_row(lib, "扫描包含子文件夹", shell.library.scan_recursive(),
+		on_scan_recursive_value, &shell, false);
+	add_label(lib, "关闭后仅扫描各目录顶层，子目录曲目将从曲库移除（重新开启即恢复）",
+		12.0f, kMuted);
 	// 封面纹理缓存：常驻显存的是「最近用过的封面」，切页后旧卡片的会被回收。
 	const std::string cache = "封面纹理缓存 " +
 		std::to_string(shell.cover_live) + " 张 · 上限 " +
@@ -4550,6 +4710,7 @@ void rebuild_content(Shell& shell)
 	case Page::Playlists: build_playlists(shell); break;
 	case Page::Queue:     build_queue(shell);  break;
 	case Page::Settings:  build_settings(shell); break;
+	case Page::ScanResults: build_scan_results(shell); break;
 	case Page::Lyrics:    break;   // 全屏骨架由 build_lyrics_layout 负责
 	}
 	if (profile)
@@ -5810,6 +5971,11 @@ struct VguiHost::Impl {
 				msg += "（全部未变化，已复用）";
 			}
 			show_notice(shell, msg, 3500);
+			// 扫描完成后自动跳到「扫描结果」页看概要与明细；全屏歌词页不打断，
+			// 已在本页则原地刷新。
+			if (shell.current_page != Page::Lyrics &&
+				shell.current_page != Page::ScanResults)
+				switch_page(shell, Page::ScanResults);
 			shell.pending_ui_rebuild = true;
 		}
 		// 需要重建 UI 的操作（如切换主题）推迟到这里执行：此时已脱离事件
@@ -6023,8 +6189,9 @@ int VguiHost::run(int max_frames)
 		if (ui_stress && frames % 3 == 0)
 		{
 			static const Page cycle[] =
-				{ Page::Albums, Page::Songs, Page::Playlists, Page::Settings };
-			switch_page(impl_->shell, cycle[(stress_step++) % 4]);
+				{ Page::Albums, Page::Songs, Page::Playlists, Page::Settings,
+				  Page::ScanResults };
+			switch_page(impl_->shell, cycle[(stress_step++) % 5]);
 		}
 
 		if (max_frames > 0 && ++frames >= max_frames)

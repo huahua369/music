@@ -24,6 +24,28 @@ struct ScanStats {
 	double elapsed_ms = 0.0;
 };
 
+// 一次扫描的分类明细，供「扫描结果」页展示。每类最多保留 kMaxRows
+// 条快照（十万首首扫时全量列表没有意义），超出部分只计数量。
+struct ScanReport {
+	static constexpr std::size_t kMaxRows = 500;
+
+	ScanStats stats;
+	std::vector<Track> added;
+	std::vector<Track> updated;
+	std::vector<Track> removed;   // 已从磁盘消失而删除的记录
+	std::vector<Track> missing;   // 目录不可达而保留的记录
+	std::size_t added_truncated = 0;
+	std::size_t updated_truncated = 0;
+	std::size_t removed_truncated = 0;
+	std::size_t missing_truncated = 0;
+
+	bool empty() const
+	{
+		return added.empty() && updated.empty() && removed.empty() &&
+			missing.empty();
+	}
+};
+
 // 曲库服务：管理音乐文件夹、后台增量扫描、聚合查询与 JSON 持久化。
 //
 // 持久化采用单个 JSON 文件（schema_version + folders + tracks），不依赖
@@ -57,6 +79,12 @@ public:
 	void remove_folder(const std::string& path);
 	const std::vector<std::string>& folders() const { return folders_; }
 
+	// 扫描深度：true=递归包含所有子目录（默认）；false=仅顶层目录。
+	// 切换后下次扫描生效（「仅顶层」时子目录曲目会按移除处理）；随
+	// library.json 持久化。scan_async 的补扫轮每轮都会重新取快照。
+	void set_scan_recursive(bool on);
+	bool scan_recursive() const;
+
 	// ---- 扫描 ----
 	// 后台增量扫描所有已添加目录；完成后置 dirty 供 UI 刷新。
 	void scan_async();
@@ -67,6 +95,8 @@ public:
 	// 主线程每帧调用：把后台结果应用到 UI 可见数据，返回是否需要刷新。
 	bool consume_dirty();
 	ScanStats last_scan_stats() const;
+	// 最近一次扫描的分类明细（会话内有效，不持久化）。「扫描结果」页用。
+	const ScanReport& last_scan_report() const { return last_report_; }
 
 	// ---- 查询（均在主线程调用）----
 	const std::vector<Track>& tracks() const { return tracks_; }
@@ -86,10 +116,10 @@ public:
 		const std::string& new_utf8_path, std::string* error = nullptr);
 
 private:
-	void run_scan(const std::vector<std::string>& folders);
+	void run_scan(const std::vector<std::string>& folders, bool recursive);
 	bool save_to(const std::filesystem::path& path,
 		const std::vector<std::string>& folders,
-		const std::vector<Track>& tracks) const;
+		const std::vector<Track>& tracks, bool scan_recursive) const;
 	// 把 pending_ 换入 tracks_（主线程）。返回是否有新数据。
 	bool apply_pending();
 	// 封面缓存目录 = library.json 同级 covers/（只在主线程入口调用，
@@ -101,6 +131,7 @@ private:
 	std::filesystem::path storage_path_;
 	CoverCache covers_;                   // 扫描线程写，UI 只读 load()/has()
 	std::vector<std::string> folders_;
+	bool scan_recursive_ = true;          // 受 mutex_ 保护（worker 每轮取快照）
 	std::vector<Track> tracks_;              // 仅主线程读写
 	std::vector<std::uint64_t> id_to_index_;
 	// albums() / artists() 的聚合结果缓存。10 万首时每次调用都要完整扫一遍
@@ -116,11 +147,13 @@ private:
 		artists_dirty_ = true;
 	}
 	std::vector<Track> pending_;             // 后台写、主线程取
-	ScanStats pending_stats_;
+	ScanReport pending_report_;
 	ScanStats last_stats_;
+	ScanReport last_report_;                 // 仅主线程读写（consume_dirty 换入）
 	mutable std::mutex mutex_;               // 保护 pending_ / load 快照
 	std::thread worker_;
 	std::atomic<bool> scan_in_progress_{false};
+	std::atomic<bool> rescan_pending_{false}; // 扫描中又点了扫描：结束后补一轮
 	std::atomic<bool> dirty_{false};
 };
 

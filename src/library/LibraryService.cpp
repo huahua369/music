@@ -28,6 +28,15 @@ namespace {
 
 constexpr int kSchemaVersion = 1;
 
+// 明细快照：拷贝进报告（上限内），collected 里的本体随后照常搬移。
+void report_push(std::vector<Track>& rows, std::size_t& truncated, const Track& t)
+{
+	if (rows.size() < ScanReport::kMaxRows)
+		rows.push_back(t);
+	else
+		++truncated;
+}
+
 // 一个文件的耗时部分：读标签（TagLib）+ 生成封面缩略图（stb）。
 // 串行/并行两条路径共用，保证两条路径产出的记录完全一致。
 // 线程安全：read_metadata 只碰传入路径，CoverCache 的 key 由
@@ -134,6 +143,11 @@ Track track_from_json(const json& o)
 	t.channels = get_or<int>(o, "channels", 0);
 	t.bitrate = get_or<int>(o, "bitrate", 0);
 	t.format = get_or<std::string>(o, "format", {});
+	// 旧版 JSON 没有 format 字段：从路径扩展名回填（带点小写，与
+	// read_metadata 的口径一致），下次保存时随 JSON 写回。
+	if (t.format.empty())
+		t.format = lower(path_to_utf8(
+			path_from_utf8(t.path).extension()));
 	t.file_size = get_or<std::uint64_t>(o, "file_size", 0);
 	t.mtime = get_or<std::uint64_t>(o, "mtime", 0);
 	t.added_at = get_or<std::uint64_t>(o, "added_at", 0);
@@ -316,6 +330,7 @@ bool LibraryService::load()
 
 		std::lock_guard<std::mutex> lk(mutex_);
 		folders_ = std::move(folders);
+		scan_recursive_ = get_or<bool>(j, "scan_recursive", true);
 		tracks_ = std::move(tracks);
 		id_to_index_ = std::move(index);
 		invalidate_aggregates();
@@ -329,7 +344,7 @@ bool LibraryService::load()
 
 bool LibraryService::save_to(const fs::path& path,
 	const std::vector<std::string>& folders,
-	const std::vector<Track>& tracks) const
+	const std::vector<Track>& tracks, bool scan_recursive) const
 {
 	try
 	{
@@ -337,6 +352,7 @@ bool LibraryService::save_to(const fs::path& path,
 		j["schema_version"] = kSchemaVersion;
 		j["saved_at"] = static_cast<std::uint64_t>(std::time(nullptr));
 		j["folders"] = folders;
+		j["scan_recursive"] = scan_recursive;
 		j["tracks"] = json::array();
 		for (const auto& t : tracks)
 			j["tracks"].push_back(track_to_json(t));
@@ -406,19 +422,23 @@ bool LibraryService::save()
 {
 	std::vector<Track> snap;
 	std::vector<std::string> folders;
+	bool recursive = true;
 	{
 		std::lock_guard<std::mutex> lk(mutex_);
 		snap = tracks_;
 		folders = folders_;
+		recursive = scan_recursive_;
 	}
 	sync_cover_root();
-	return save_to(storage_path_, folders, snap);
+	return save_to(storage_path_, folders, snap, recursive);
 }
 
 void LibraryService::add_folder(std::string path)
 {
 	const fs::path p = fs::weakly_canonical(path_from_utf8(path));
 	const std::string s = path_to_utf8(p);
+	// 补扫的 worker 线程会在锁内拷贝 folders_ 快照，增删必须持锁。
+	std::lock_guard<std::mutex> lk(mutex_);
 	for (const auto& f : folders_)
 		if (f == s)
 			return;
@@ -427,32 +447,73 @@ void LibraryService::add_folder(std::string path)
 
 void LibraryService::remove_folder(const std::string& path)
 {
+	std::lock_guard<std::mutex> lk(mutex_);
 	std::erase_if(folders_, [&](const std::string& f) { return f == path; });
+}
+
+void LibraryService::set_scan_recursive(bool on)
+{
+	std::lock_guard<std::mutex> lk(mutex_);
+	scan_recursive_ = on;
+}
+
+bool LibraryService::scan_recursive() const
+{
+	std::lock_guard<std::mutex> lk(mutex_);
+	return scan_recursive_;
 }
 
 void LibraryService::scan_async()
 {
 	if (scan_in_progress_.exchange(true))
-		return; // 已在扫描
+	{
+		// 已在扫描：标记结束后补一轮，保证本次选的文件夹也被扫到，
+		// 而不是把请求静默吞掉。
+		rescan_pending_.store(true);
+		return;
+	}
 	sync_cover_root();
-	// 工作线程只拿文件夹快照；结果通过 pending_ 交接给主线程。
-	const std::vector<std::string> folders = folders_;
-	worker_ = std::thread([this, folders]() {
-		run_scan(folders);
+	// 上一轮扫描线程函数已返回但从未 join（join 只在析构）——直接对
+	// joinable 的 std::thread 赋值会 std::terminate，第二次扫描必崩。
+	// 此时线程逻辑已结束，join 立即返回，只是收尸。
+	if (worker_.joinable())
+		worker_.join();
+	worker_ = std::thread([this]() {
+		for (;;)
+		{
+			// 每轮开始都在锁内取最新快照：补扫时包含后选的目录与
+			// 中途切换的扫描深度。
+			std::vector<std::string> folders;
+			bool recursive = true;
+			{
+				std::lock_guard<std::mutex> lk(mutex_);
+				folders = folders_;
+				recursive = scan_recursive_;
+			}
+			run_scan(folders, recursive);
+			dirty_.store(true);
+			if (!rescan_pending_.exchange(false))
+				break;
+		}
 		scan_in_progress_.store(false);
-		dirty_.store(true);
 	});
 }
 
 void LibraryService::scan_blocking()
 {
 	sync_cover_root();
-	const std::vector<std::string> folders = folders_;
-	run_scan(folders);
+	std::vector<std::string> folders;
+	bool recursive = true;
+	{
+		std::lock_guard<std::mutex> lk(mutex_);
+		folders = folders_;
+		recursive = scan_recursive_;
+	}
+	run_scan(folders, recursive);
 	apply_pending();
 }
 
-void LibraryService::run_scan(const std::vector<std::string>& folders)
+void LibraryService::run_scan(const std::vector<std::string>& folders, bool recursive)
 {
 	const auto started = std::chrono::steady_clock::now();
 
@@ -488,6 +549,67 @@ void LibraryService::run_scan(const std::vector<std::string>& folders)
 	std::vector<std::string> scanned_roots;       // 可访问且已遍历的目录
 	const auto extensions = supported_extensions();
 
+	// 单个目录项的处理体：递归 / 仅顶层两条枚举路径共用，保证口径一致。
+	auto process_entry = [&](const fs::directory_entry& entry)
+	{
+		std::error_code entry_ec;
+		if (!entry.is_regular_file(entry_ec))
+			return;
+		const std::string ext = lower(path_to_utf8(entry.path().extension()));
+		if (std::find(extensions.begin(), extensions.end(), ext) == extensions.end())
+			return;
+
+		std::uint64_t size = 0;
+		std::uint64_t mtime = 0;
+		{
+			std::error_code size_ec;
+			size = static_cast<std::uint64_t>(entry.file_size(size_ec));
+			if (size_ec)
+				size = 0;
+		}
+		{
+			std::error_code time_ec;
+			const auto ft = fs::last_write_time(entry.path(), time_ec);
+			if (!time_ec)
+			{
+				const auto sys =
+					std::chrono::clock_cast<std::chrono::system_clock>(ft);
+				mtime = static_cast<std::uint64_t>(
+					std::chrono::system_clock::to_time_t(sys));
+			}
+		}
+
+		const std::string utf8_path = path_to_utf8(entry.path());
+		// 两个根目录嵌套覆盖时（如同时加了 E:\Music 与 E:\Music\子目录），
+		// 同一文件只生成一个任务，否则会重复入库。
+		if (!seen_paths.insert(utf8_path).second)
+			return;
+
+		ScanJob job;
+		job.path = entry.path();
+		job.utf8 = utf8_path;
+		job.size = size;
+		job.mtime = mtime;
+
+		auto found = old_by_path.find(utf8_path);
+		if (found != old_by_path.end())
+		{
+			// 增量判断：路径 + 文件大小 + mtime 都没变就复用旧记录，
+			// 完全跳过解码与标签读取，二次扫描会快很多很多。
+			const Track& prev = old[found->second];
+			job.prev = found->second;
+			if (size == prev.file_size && mtime == prev.mtime &&
+				prev.mtime != 0 && !prev.path.empty())
+			{
+				job.reuse = true;
+				job.result = prev;
+				job.result.missing = false;
+				job.ok = true;
+			}
+		}
+		jobs.push_back(std::move(job));
+	};
+
 	for (const auto& root : folders)
 	{
 		const fs::path root_path = path_from_utf8(root);
@@ -500,67 +622,35 @@ void LibraryService::run_scan(const std::vector<std::string>& folders)
 		scanned_roots.push_back(root);
 
 		std::error_code ec;
-		for (auto it = fs::recursive_directory_iterator(
-				root_path, fs::directory_options::skip_permission_denied, ec);
-			it != fs::recursive_directory_iterator(); it.increment(ec))
+		if (recursive)
 		{
-			if (ec)
+			for (auto it = fs::recursive_directory_iterator(
+					root_path, fs::directory_options::skip_permission_denied, ec);
+				it != fs::recursive_directory_iterator(); it.increment(ec))
 			{
-				ec.clear();
-				continue;
-			}
-			if (!it->is_regular_file(ec))
-				continue;
-			const std::string ext = lower(path_to_utf8(it->path().extension()));
-			if (std::find(extensions.begin(), extensions.end(), ext) == extensions.end())
-				continue;
-
-			std::uint64_t size = 0;
-			std::uint64_t mtime = 0;
-			{
-				std::error_code size_ec;
-				size = static_cast<std::uint64_t>(it->file_size(size_ec));
-				if (size_ec)
-					size = 0;
-			}
-			{
-				std::error_code time_ec;
-				const auto ft = fs::last_write_time(it->path(), time_ec);
-				if (!time_ec)
+				if (ec)
 				{
-					const auto sys =
-						std::chrono::clock_cast<std::chrono::system_clock>(ft);
-					mtime = static_cast<std::uint64_t>(
-						std::chrono::system_clock::to_time_t(sys));
+					ec.clear();
+					continue;
 				}
+				process_entry(*it);
 			}
-
-			const std::string utf8_path = path_to_utf8(it->path());
-			seen_paths.insert(utf8_path);
-
-			ScanJob job;
-			job.path = it->path();
-			job.utf8 = utf8_path;
-			job.size = size;
-			job.mtime = mtime;
-
-			auto found = old_by_path.find(utf8_path);
-			if (found != old_by_path.end())
+		}
+		else
+		{
+			// 仅顶层目录：子目录整体不进入曲库范围；之前递归扫进来的
+			// 子目录曲目会在归并阶段按「已移除」处理。
+			for (auto it = fs::directory_iterator(
+					root_path, fs::directory_options::skip_permission_denied, ec);
+				it != fs::directory_iterator(); it.increment(ec))
 			{
-				// 增量判断：路径 + 文件大小 + mtime 都没变就复用旧记录，
-				// 完全跳过解码与标签读取，二次扫描会快很多很多。
-				const Track& prev = old[found->second];
-				job.prev = found->second;
-				if (size == prev.file_size && mtime == prev.mtime &&
-					prev.mtime != 0 && !prev.path.empty())
+				if (ec)
 				{
-					job.reuse = true;
-					job.result = prev;
-					job.result.missing = false;
-					job.ok = true;
+					ec.clear();
+					continue;
 				}
+				process_entry(*it);
 			}
-			jobs.push_back(std::move(job));
 		}
 	}
 
@@ -607,6 +697,7 @@ void LibraryService::run_scan(const std::vector<std::string>& folders)
 	// ---- 归并阶段：按任务顺序汇总，统计口径与串行版完全一致 ----
 	std::vector<Track> collected;
 	collected.reserve(jobs.size() + old.size());
+	ScanReport report;
 	for (auto& job : jobs)
 	{
 		if (!job.ok || job.result.path.empty())
@@ -619,7 +710,10 @@ void LibraryService::run_scan(const std::vector<std::string>& folders)
 			continue;
 		}
 		if (job.prev == static_cast<std::size_t>(-1))
+		{
 			++stats.added;
+			report_push(report.added, report.added_truncated, t);
+		}
 		else
 		{
 			// 保留用户数据（添加时间/播放次数），只刷新文件相关字段。
@@ -628,6 +722,7 @@ void LibraryService::run_scan(const std::vector<std::string>& folders)
 			t.play_count = prev.play_count;
 			t.last_played_at = prev.last_played_at;
 			++stats.updated;
+			report_push(report.updated, report.updated_truncated, t);
 		}
 		collected.push_back(std::move(t));
 	}
@@ -654,11 +749,13 @@ void LibraryService::run_scan(const std::vector<std::string>& folders)
 		if (under_scanned_root(prev.path))
 		{
 			++stats.removed;
+			report_push(report.removed, report.removed_truncated, prev);
 		}
 		else
 		{
 			Track kept = prev;
 			kept.missing = true;
+			report_push(report.missing, report.missing_truncated, kept);
 			collected.push_back(std::move(kept));
 		}
 	}
@@ -672,31 +769,35 @@ void LibraryService::run_scan(const std::vector<std::string>& folders)
 
 	// 落盘在后台线程完成，且用局部 collected + 本次扫描的 folders 快照，
 	// 不占用 mutex_：主线程不会因序列化大曲库而卡在锁上。
-	save_to(storage_path_, folders, collected);
+	// 落盘带上本次扫描用的深度快照：扫描中途切换开关也不会把旧值写回 JSON。
+	save_to(storage_path_, folders, collected, recursive);
 
+	report.stats = stats;
 	{
 		std::lock_guard<std::mutex> lk(mutex_);
 		pending_ = std::move(collected);
-		pending_stats_ = stats;
+		pending_report_ = std::move(report);
 	}
 }
 
 bool LibraryService::apply_pending()
 {
 	std::vector<Track> fresh;
-	ScanStats stats;
+	ScanReport report;
 	{
 		std::lock_guard<std::mutex> lk(mutex_);
 		fresh = std::move(pending_);
 		pending_.clear();
-		stats = pending_stats_;
+		report = std::move(pending_report_);
+		pending_report_ = ScanReport{};
 	}
 	std::vector<std::uint64_t> index;
 	sort_and_index(fresh, index);
 	tracks_ = std::move(fresh);
 	id_to_index_ = std::move(index);
 	invalidate_aggregates();
-	last_stats_ = stats;
+	last_stats_ = report.stats;
+	last_report_ = std::move(report);
 	return true;
 }
 

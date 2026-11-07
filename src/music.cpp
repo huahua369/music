@@ -568,6 +568,167 @@ int run_library_test(const std::string& dir)
 		std::filesystem::remove(std::filesystem::path(
 			mlib::path_to_utf8(rel_json) + ".bak"), ec);
 	}
+
+	// 异步 / 嵌套测试共用的样本文件（借曲库里的真实文件，空壳读不出元数据）。
+	std::vector<std::filesystem::path> seeds_cache;
+	for (const auto& t : lib.tracks())
+	{
+		if (!t.missing && !t.path.empty())
+			seeds_cache.push_back(mlib::path_from_utf8(t.path));
+		if (seeds_cache.size() >= 2)
+			break;
+	}
+
+	// ---- 异步扫描二连发回归：修复前第二次 scan_async 对「已结束但未
+	// join」的 worker 线程赋值，直接 std::terminate（多文件夹扫第二次
+	// 必崩的根因）。两次连发同时覆盖补扫分支（进行中再次触发）。----
+	bool async_ok = false;
+	{
+		const auto async_dir = std::filesystem::absolute("out/library-async-test");
+		const auto async_json = std::filesystem::absolute("out/library-async.json");
+		std::filesystem::remove_all(async_dir, ec);
+		std::filesystem::remove(async_json, ec);
+		std::filesystem::create_directories(async_dir, ec);
+		if (!seeds_cache.empty())
+		{
+			std::filesystem::copy_file(seeds_cache[0],
+				async_dir / seeds_cache[0].filename(),
+				std::filesystem::copy_options::overwrite_existing, ec);
+		}
+		mlib::LibraryService al;
+		al.set_storage_path(async_json);
+		al.add_folder(mlib::path_to_utf8(async_dir));
+		auto wait_dirty = [&al]()
+		{
+			for (int waited = 0; waited < 20000; waited += 10)
+			{
+				if (al.consume_dirty())
+					return true;
+				std::this_thread::sleep_for(std::chrono::milliseconds(10));
+			}
+			return false;
+		};
+		al.scan_async();
+		al.scan_async();   // 第二次：进行中被补扫接住，或走 join 后新起
+		const bool dirty1 = wait_dirty();
+		// 等线程函数退出——此刻 joinable 仍为 true，正是会 terminate 的窗口。
+		while (al.scan_in_progress())
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		al.scan_async();   // 修复前：这里 std::terminate
+		const bool dirty2 = wait_dirty();
+		const std::size_t expect_async = seeds_cache.empty() ? 0 : 1;
+		// 末轮报告可能是增量扫描（added=0），但曲目不能丢、也不能误删。
+		async_ok = dirty1 && dirty2 && al.tracks().size() == expect_async &&
+			al.last_scan_report().stats.removed == 0;
+		std::printf("[library-test] async-rescan: dirty=%d/%d tracks=%zu "
+			"report_added=%zu\n",
+			dirty1 ? 1 : 0, dirty2 ? 1 : 0, al.tracks().size(),
+			al.last_scan_report().stats.added);
+		std::filesystem::remove_all(async_dir, ec);
+		std::filesystem::remove(async_json, ec);
+		std::filesystem::remove(std::filesystem::path(
+			mlib::path_to_utf8(async_json) + ".bak"), ec);
+	}
+
+	// ---- 嵌套根目录去重：外层与内层同时扫描，同一文件不能入库两次 ----
+	bool nested_ok = false;
+	{
+		const auto outer = std::filesystem::absolute("out/library-nested");
+		const auto inner = outer / "inner";
+		const auto nested_json = std::filesystem::absolute("out/library-nested.json");
+		std::filesystem::remove_all(outer, ec);
+		std::filesystem::remove(nested_json, ec);
+		std::filesystem::create_directories(inner, ec);
+		if (!seeds_cache.empty())
+		{
+			std::filesystem::copy_file(seeds_cache[0], outer / seeds_cache[0].filename(),
+				std::filesystem::copy_options::overwrite_existing, ec);
+			std::filesystem::copy_file(seeds_cache[0], inner / seeds_cache[0].filename(),
+				std::filesystem::copy_options::overwrite_existing, ec);
+		}
+		mlib::LibraryService nl;
+		nl.set_storage_path(nested_json);
+		nl.add_folder(mlib::path_to_utf8(outer));
+		nl.add_folder(mlib::path_to_utf8(inner));
+		nl.scan_blocking();
+		const std::size_t expect_nested = seeds_cache.empty() ? 0 : 2;
+		nested_ok = nl.tracks().size() == expect_nested;
+		std::printf("[library-test] nested-roots: tracks=%zu (expect %zu)\n",
+			nl.tracks().size(), expect_nested);
+		std::filesystem::remove_all(outer, ec);
+		std::filesystem::remove(nested_json, ec);
+		std::filesystem::remove(std::filesystem::path(
+			mlib::path_to_utf8(nested_json) + ".bak"), ec);
+	}
+	// ---- 扫描深度开关：仅顶层时不递归、子目录曲目按移除处理；切回
+	// 递归后重新入库；开关状态随 JSON 持久化 ----
+	bool depth_ok = false;
+	{
+		const auto depth_dir = std::filesystem::absolute("out/library-depth-test");
+		// 非 ASCII 目录名必须走 path_from_utf8：fs::path 的窄字符构造走
+		// ACP（GBK），UTF-8 字节序列转换会直接抛 system_error。
+		const auto depth_sub = depth_dir / mlib::path_from_utf8("子目录");
+		const auto depth_json = std::filesystem::absolute("out/library-depth.json");
+		std::filesystem::remove_all(depth_dir, ec);
+		std::filesystem::remove(depth_json, ec);
+		std::filesystem::create_directories(depth_sub, ec);
+		if (!seeds_cache.empty())
+		{
+			std::filesystem::copy_file(seeds_cache[0],
+				depth_dir / seeds_cache[0].filename(),
+				std::filesystem::copy_options::overwrite_existing, ec);
+			std::filesystem::copy_file(seeds_cache[0],
+				depth_sub / seeds_cache[0].filename(),
+				std::filesystem::copy_options::overwrite_existing, ec);
+		}
+		mlib::LibraryService dl;
+		dl.set_storage_path(depth_json);
+		dl.add_folder(mlib::path_to_utf8(depth_dir));
+		dl.scan_blocking();   // 默认递归：顶层 + 子目录共 2 首
+		const bool recursive_full = dl.scan_recursive() &&
+			dl.tracks().size() == 2;
+		dl.set_scan_recursive(false);
+		dl.scan_blocking();   // 仅顶层：子目录曲目移除
+		const auto& dr = dl.last_scan_report();
+		const bool top_only = dl.tracks().size() == 1 && dr.stats.removed == 1;
+		dl.set_scan_recursive(true);
+		dl.scan_blocking();   // 切回递归：重新入库
+		const bool restored = dl.tracks().size() == 2;
+		// 持久化：关掉开关并扫描（落盘）后，新实例读回应是 false。
+		mlib::LibraryService dp;
+		dp.set_storage_path(depth_json);
+		dp.load();
+		dp.set_scan_recursive(false);
+		dp.scan_blocking();
+		mlib::LibraryService dp2;
+		dp2.set_storage_path(depth_json);
+		dp2.load();
+		const bool persisted = !dp2.scan_recursive() &&
+			dp2.tracks().size() == 1;
+		depth_ok = recursive_full && top_only && restored && persisted;
+		std::printf("[library-test] scan-depth: recursive=%d top=%d "
+			"restored=%d persisted=%zu → %s\n",
+			recursive_full ? 2 : 0, top_only ? 1 : 0,
+			restored ? 2 : 0, dp2.tracks().size(),
+			depth_ok ? "ok" : "FAIL");
+		std::filesystem::remove_all(depth_dir, ec);
+		std::filesystem::remove(depth_json, ec);
+		std::filesystem::remove(std::filesystem::path(
+			mlib::path_to_utf8(depth_json) + ".bak"), ec);
+	}
+
+	// 每首曲目都必须有可用时长与音频参数（TagLib 优先，Decoder 兜底）。
+	const bool metadata_ok = with_duration == count1 && with_audio == count1;
+
+	// 扫描报告：首次扫描的分类明细必须与统计一致，且全部落在「新增」类。
+	const auto& report1 = lib.last_scan_report();
+	const std::size_t expect_report_rows =
+		std::min<std::size_t>(s1.added, mlib::ScanReport::kMaxRows);
+	const bool report_ok = report1.stats.added == s1.added &&
+		report1.added.size() == expect_report_rows &&
+		report1.updated.empty() && report1.removed.empty() &&
+		report1.missing.empty();
+
 	// UTF-8 路径统计（不依赖控制台代码页，只看非 ASCII 字节）。
 	int utf8_paths = 0;
 	for (const auto& t : lib.tracks())
@@ -577,14 +738,13 @@ int run_library_test(const std::string& dir)
 			if (c >= 0x80) { ++utf8_paths; break; }
 		}
 	}
-	std::printf("[library-test] utf8_paths=%d  recently_added=%zu\n",
-		utf8_paths, lib.recently_added(3).size());
+	std::printf("[library-test] utf8_paths=%d  recently_added=%zu  report=%s\n",
+		utf8_paths, lib.recently_added(3).size(), report_ok ? "ok" : "FAIL");
 
-	// 每首曲目都必须有可用时长与音频参数（TagLib 优先，Decoder 兜底）。
-	const bool metadata_ok = with_duration == count1 && with_audio == count1;
 	const bool ok = json_size > 0 && loaded && count2 == count1 &&
 		s2.added == 0 && lib2.tracks().size() == count1 && kept &&
-		metadata_ok && cover_ok && sidecar_ok && relocate_ok;
+		metadata_ok && cover_ok && sidecar_ok && relocate_ok &&
+		async_ok && nested_ok && depth_ok && report_ok;
 	std::printf("[library-test] %s\n", ok ? "ok" : "FAILED");
 	return ok ? 0 : 1;
 }
