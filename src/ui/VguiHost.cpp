@@ -6891,7 +6891,6 @@ int VguiHost::run(int max_frames)
 				  Page::ScanResults };
 			switch_page(impl_->shell, cycle[(stress_step++) % 5]);
 		}
-
 		if (max_frames > 0 && ++frames >= max_frames)
 			break;
 	}
