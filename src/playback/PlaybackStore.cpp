@@ -248,6 +248,7 @@ bool PlaybackStore::load()
 			// 配色主题：顶层 "theme"（旧文件缺键 → 0 暗色）。
 	theme_index_ = get_or<int>(j, "theme", 0);
 	reduce_animations_ = get_or<int>(j, "reduce_animations", 0) != 0;
+	rg_enabled_ = get_or<int>(j, "rg_enabled", 0) != 0;
 	// 均衡器：顶层 "eq"。旧文件没有该键时保持默认（关闭、平直）。
 			if (const auto it = j.find("eq");
 				it != j.end() && it->is_object())
@@ -325,6 +326,7 @@ bool PlaybackStore::save() const
 		s["win_maximized"] = session_.win_maximized ? 1 : 0;
 		j["theme"] = theme_index_;
 	j["reduce_animations"] = reduce_animations_ ? 1 : 0;
+	j["rg_enabled"] = rg_enabled_ ? 1 : 0;
 	j["session"] = std::move(s);
 		json e;
 		e["enabled"] = eq_.enabled ? 1 : 0;

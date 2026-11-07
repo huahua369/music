@@ -163,6 +163,26 @@ bool read_tags(const fs::path& path, Track& t)
 		t.channels = audio->channels();
 		t.bitrate = audio->bitrate(); // kbps
 	}
+
+	// ReplayGain（P1）：RG 值走通用 PropertyMap（FLAC/OGG 的 Vorbis
+	// comment、MP3 的 TXXX、MP4 freeform 都映射到这里），值形如
+	// "+2.31 dB"。complexProperties 对这些文本键不生效，勿改回。
+	// rg_checked 无条件置真——「扫过但标签缺失」与「还没扫」要能区分，
+	// 增量扫描的复用判据依赖它。
+	t.rg_checked = true;
+	{
+		const std::string rg = property_text(props, "REPLAYGAIN_TRACK_GAIN");
+		if (!rg.empty())
+		{
+			try
+			{
+				t.rg_track_gain = std::stof(rg);
+			}
+			catch (...)
+			{
+			}
+		}
+	}
 	return true;
 }
 

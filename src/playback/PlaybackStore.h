@@ -138,6 +138,9 @@ public:
 	// 「减少动画」偏好；旧文件缺键时为 false。
 	bool reduce_animations() const { return reduce_animations_; }
 	void set_reduce_animations(bool on) { reduce_animations_ = on; }
+	// ReplayGain 开关；旧文件缺键时为 false。
+	bool rg_enabled() const { return rg_enabled_; }
+	void set_rg_enabled(bool on) { rg_enabled_ = on; }
 
 	// ---- 均衡器 ----
 	// 只更新内存；由帧循环的 5 秒节流写盘与退出强制写盘带走（滑杆拖动
@@ -164,6 +167,7 @@ private:
 	std::uint64_t next_id_ = 1;
 	int theme_index_ = 0;
 	bool reduce_animations_ = false;
+	bool rg_enabled_ = false;
 	bool loaded_ = false;
 };
 

@@ -56,6 +56,11 @@ public:
 	// 设备热插拔（M6）：输出设备被移除后重建设备与流，尽量保持当前
 	// 曲目与位置。线程安全（内部经 worker 线程执行重建）。
 	void recover_device();
+	// ReplayGain（P1）：当前曲目的增益（dB，来自 RG 标签）；worker 在
+	// EQ 之后按系数缩放。交叉淡化的淡入流经 set_next_gain 单独设置，
+	// 转正时无缝接管。
+	void set_track_gain(float gain_db);
+	void set_next_gain(float gain_db);
 	// 当前输出设备 id（热插拔比对用；0 = 未打开）。
 	unsigned int output_device() const;
 	// 均衡器设置（十段 peaking + 前级增益）。线程安全；应用到的是其后

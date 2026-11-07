@@ -46,6 +46,11 @@ struct Track {
 	int sample_rate = 0;
 	int channels = 0;
 	int bitrate = 0;
+	// ReplayGain 曲目增益（dB，来自 RG 标签，缺失为 0）；rg_checked 标记
+	// 「已解析过 RG」，增量扫描据此决定是否复用旧记录（老曲库升级时
+	// 需要重读一次标签才能拿到 RG 值）。
+	float rg_track_gain = 0.0f;
+	bool rg_checked = false;
 	std::string format;            // "mp3" / "flac" / "wav" …
 	std::uint64_t file_size = 0;
 	std::uint64_t mtime = 0;       // 文件修改时间（Unix 秒）

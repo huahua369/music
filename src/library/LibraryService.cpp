@@ -113,6 +113,8 @@ json track_to_json(const Track& t)
 	o["sample_rate"] = t.sample_rate;
 	o["channels"] = t.channels;
 	o["bitrate"] = t.bitrate;
+	o["rg_gain"] = t.rg_track_gain;
+	o["rg_checked"] = t.rg_checked ? 1 : 0;
 	o["format"] = t.format;
 	o["file_size"] = t.file_size;
 	o["mtime"] = t.mtime;
@@ -142,6 +144,8 @@ Track track_from_json(const json& o)
 	t.sample_rate = get_or<int>(o, "sample_rate", 0);
 	t.channels = get_or<int>(o, "channels", 0);
 	t.bitrate = get_or<int>(o, "bitrate", 0);
+	t.rg_track_gain = get_or<float>(o, "rg_gain", 0.0f);
+	t.rg_checked = get_or<int>(o, "rg_checked", 0) != 0;
 	t.format = get_or<std::string>(o, "format", {});
 	// 旧版 JSON 没有 format 字段：从路径扩展名回填（带点小写，与
 	// read_metadata 的口径一致），下次保存时随 JSON 写回。
@@ -615,10 +619,12 @@ void LibraryService::run_scan(const std::vector<std::string>& folders, bool recu
 		{
 			// 增量判断：路径 + 文件大小 + mtime 都没变就复用旧记录，
 			// 完全跳过解码与标签读取，二次扫描会快很多很多。
+			// rg_checked：老曲库升级拿 RG 值需要重读一次标签——未标记的
+			// 旧记录不复用（一次性全量重扫，之后恢复增量）。
 			const Track& prev = old[found->second];
 			job.prev = found->second;
 			if (size == prev.file_size && mtime == prev.mtime &&
-				prev.mtime != 0 && !prev.path.empty())
+				prev.mtime != 0 && !prev.path.empty() && prev.rg_checked)
 			{
 				job.reuse = true;
 				job.result = prev;

@@ -944,6 +944,9 @@ struct Shell {
 	// 外观：减少动画（vgui 悬停/勾选过渡近似直通）。会话内生效。
 	bool reduce_animations = false;
 
+	// ReplayGain（P1）：响度归一开关（随 playback.json 持久化）。
+	bool rg_enabled = false;
+
 	// ---- 系统集成（M6）----
 	bool sleep_guard_active = false;   // 播放中阻止系统休眠（状态变化才调 API）
 
@@ -1375,6 +1378,14 @@ void push_next_to_engine(Shell& shell)
 	{
 		shell.engine_next_path = next;
 		shell.audio->set_next_file(next);
+		// 淡入流的 ReplayGain 系数同步预载（转正时无缝接管）。
+		float next_gain = 0.0f;
+		if (shell.rg_enabled)
+		{
+			if (const auto* t = shell.library.find_by_path(next))
+				next_gain = t->rg_track_gain;
+		}
+		shell.audio->set_next_gain(next_gain);
 	}
 }
 
@@ -2124,6 +2135,9 @@ void refresh_player(Shell& shell)
 			shell.smtc.set_status(playing);
 			shell.smtc_playing = playing;
 			shell.smtc_pos_at = 0;   // 换曲立即推一次进度
+			// ReplayGain：换曲（含交叉淡化转正）应用新曲目的增益。
+			shell.audio->set_track_gain(
+				shell.rg_enabled && t ? t->rg_track_gain : 0.0f);
 		}
 		else if (playing != shell.smtc_playing)
 		{
@@ -4807,6 +4821,35 @@ void on_crossfade_seconds(vgui_widget* widget, float value, void* user)
 // 扫描结果页：最近一次扫描的概要统计 + 按「新增 / 更新 / 移除 / 缺失」
 // 分组的曲目明细。报告来自 LibraryService::last_scan_report()，会话内有效，
 // 不持久化——刚启动时显示引导文案。明细行都带格式与完整路径。
+// 设置页「ReplayGain」开关：切换即对当前曲目生效并持久化。
+void on_rg_enabled_value(vgui_widget* widget, float value, void* user)
+{
+	(void)widget;
+	auto* shell = static_cast<Shell*>(user);
+	if (!shell)
+		return;
+	shell->rg_enabled = value > 0.5f;
+	shell->store.set_rg_enabled(shell->rg_enabled);
+	shell->store.save();
+	// 立即应用：当前引擎在播曲目（交叉淡化转正后 advance_path 优先）。
+	float gain = 0.0f;
+	if (shell->rg_enabled && shell->audio)
+	{
+		const auto snap = shell->audio->snapshot();
+		const std::string& path = !snap.advance_path.empty()
+			? snap.advance_path
+			: (shell->queue.current_index() < shell->queue.tracks().size()
+				? shell->queue.tracks()[shell->queue.current_index()].path
+				: std::string{});
+		if (const auto* t = shell->library.find_by_path(path))
+			gain = t->rg_track_gain;
+	}
+	if (shell->audio)
+		shell->audio->set_track_gain(gain);
+	show_notice(*shell, shell->rg_enabled ? "ReplayGain 已开启"
+		: "ReplayGain 已关闭", 2000);
+}
+
 // 设置页「扫描包含子文件夹」开关：切换后立即重扫，扫描结果页会直接展示
 // 两种模式的差异（仅顶层时子目录曲目按「移除」处理，重新开启即恢复）。
 void on_scan_recursive_value(vgui_widget* widget, float value, void* user)
@@ -5205,6 +5248,9 @@ void build_settings(Shell& shell)
 	}
 	// 睡眠定时：真开关 + 剩余时间行内标签 + 时长预设。到点前 10 秒淡出、
 	// 到点暂停；定时随会话有效，重启后默认关闭。
+	// ReplayGain（P1）：按 RG 标签归一响度。切换立即作用于当前曲目。
+	add_switch_row(playback, "ReplayGain（按曲目响度归一）", shell.rg_enabled,
+		on_rg_enabled_value, &shell, false);
 	add_switch_row(playback, "睡眠定时（到点淡出并暂停）", shell.sleep_timer_on,
 		on_sleep_timer_value, &shell, false);
 	shell.sleep_time_label = add_label(playback, "", 12.0f, kMuted);
@@ -6847,6 +6893,7 @@ bool VguiHost::create(const char* title, int width, int height)
 		self.shell.dark = kThemes[self.shell.theme_index].dark;
 		apply_palette(self.shell.theme_index);
 		self.shell.reduce_animations = self.shell.store.reduce_animations();
+		self.shell.rg_enabled = self.shell.store.rg_enabled();
 	}
 
 	// 窗口直接以保存的尺寸创建（M6 窗口状态记忆），避免「默认尺寸→

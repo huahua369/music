@@ -79,6 +79,11 @@ struct AudioEngine::Impl {
 	bool restart_requested = false;
 	bool device_recover_requested = false;   // 设备热插拔恢复（worker 执行）
 	double seek_request_ms = -1.0;
+	// ReplayGain：当前曲目增益系数（EQ 后缩放）与淡入流系数（转正接管）。
+	float track_gain_db = 0.0f;
+	float track_gain_factor = 1.0f;
+	float next_gain_db = 0.0f;
+	float next_gain_factor = 1.0f;
 	float volume = 0.8f;
 	EqSettings eq_next;              // 新的均衡器设置，worker 应用后清脏标记
 	bool eq_dirty = false;
@@ -401,6 +406,12 @@ void AudioEngine::Impl::fade_step(std::unique_lock<std::mutex>& lock)
 				eq_dirty = false;
 			}
 			eq.process(stereo.data(), got);
+		if (track_gain_factor != 1.0f)
+		{
+			const std::size_t n = static_cast<std::size_t>(got) * 2;
+			for (std::size_t i = 0; i < n; ++i)
+				stereo[i] *= track_gain_factor;
+		}
 			// 淡化期间以旧曲为主分析：淡入流的时间轴与旧曲不共线，
 			// 混进去会让频谱在切歌瞬间跳变。
 			spectrum.push(stereo.data(), got,
@@ -428,6 +439,12 @@ void AudioEngine::Impl::fade_step(std::unique_lock<std::mutex>& lock)
 			if (got > 0)
 			{
 				eq_fade.process(stereo_next.data(), got);
+				if (next_gain_factor != 1.0f)
+				{
+					const std::size_t n = static_cast<std::size_t>(got) * 2;
+					for (std::size_t i = 0; i < n; ++i)
+						stereo_next[i] *= next_gain_factor;
+				}
 				SDL_PutAudioStreamData(fade_stream, stereo_next.data(),
 					static_cast<int>(got * kBytesPerStereoFrame));
 				next_fed_frames += got;
@@ -505,6 +522,11 @@ void AudioEngine::Impl::promote_fade()
 	// 淡入声道的滤波状态无缝接管（两路各自滤波，互不污染）。
 	eq = std::move(eq_fade);
 	eq_fade = Equalizer{};
+	// ReplayGain 系数同理接管。
+	track_gain_db = next_gain_db;
+	track_gain_factor = next_gain_factor;
+	next_gain_db = 0.0f;
+	next_gain_factor = 1.0f;
 	next_rate = 0;
 	next_duration_ms = 0.0;
 	next_title.clear();
@@ -1103,6 +1125,24 @@ unsigned int AudioEngine::output_device() const
 	Impl& self = *impl_;
 	std::lock_guard lock(self.mutex);
 	return static_cast<unsigned int>(self.device);
+}
+
+void AudioEngine::set_track_gain(float gain_db)
+{
+	Impl& self = *impl_;
+	std::lock_guard lock(self.mutex);
+	self.track_gain_db = gain_db;
+	self.track_gain_factor = std::pow(10.0f, gain_db / 20.0f);
+	self.cv.notify_all();
+}
+
+void AudioEngine::set_next_gain(float gain_db)
+{
+	Impl& self = *impl_;
+	std::lock_guard lock(self.mutex);
+	self.next_gain_db = gain_db;
+	self.next_gain_factor = std::pow(10.0f, gain_db / 20.0f);
+	self.cv.notify_all();
 }
 
 void AudioEngine::stop()
