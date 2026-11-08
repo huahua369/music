@@ -1878,7 +1878,12 @@ int run_player(const std::vector<std::string>& args)
 		smoke_frames = 1;
 
 	// 自测/诊断模式：确保有控制台可看输出（发布版无控制台启动时分配）。
-	ensure_console(true);
+	// GUI 正常启动只尝试 attach/管道，绝不 AllocConsole——否则每次双击
+	// 都会弹出一个控制台窗口。
+	const bool console_test_mode =
+		smoke_test || store_test || dsp_test || crossfade_test ||
+		gapless_test || lyrics_test || spectrum_test || crash_test;
+	ensure_console(console_test_mode);
 
 	if (crash_test)
 	{
