@@ -435,38 +435,74 @@ static vgui_texture* make_glyph_icon(vgui_context* ui, IconKind kind)
 	return vgui_texture_create(ui, &desc);
 }
 
-// 播放栏「无封面」占位：52×52 白色音符（alpha 覆盖度），运行时由 tint 染色。
-// 真实封面与占位共用同一个 VGUI_IMAGE，只切换纹理，避免 hidden 控件的布局歧义。
+// 「无封面」占位：字体渲染的 ♪（GDI 光栅化 Segoe UI Symbol 的矢量字形）。
+// 旧的 52×52 程序化位图在歌词页 260px / 专辑详情会被双线性放大成墨点；
+// 字体字形任意尺寸都锐利。纹理为白色字形 + 亮度作 alpha，运行时由
+// tint 染成主题色；真实封面与占位共用同一个 VGUI_IMAGE，只切换纹理。
 static vgui_texture* make_note_placeholder(vgui_context* ui)
 {
-	constexpr int N = 52;
+	constexpr int N = 256;
 	std::vector<std::uint8_t> px(static_cast<std::size_t>(N) * N * 4, 0);
-	for (int y = 0; y < N; ++y)
+
+	HDC screen = GetDC(nullptr);
+	HDC mem = screen ? CreateCompatibleDC(screen) : nullptr;
+	if (screen)
+		ReleaseDC(nullptr, screen);
+	if (!mem)
+		return vgui_texture_create(ui, nullptr);
+
+	BITMAPV5HEADER bmi{};
+	bmi.bV5Size = sizeof(bmi);
+	bmi.bV5Width = N;
+	bmi.bV5Height = -N;   // 负高 = 自上而下
+	bmi.bV5Planes = 1;
+	bmi.bV5BitCount = 32;
+	bmi.bV5Compression = BI_BITFIELDS;
+	bmi.bV5RedMask = 0x00FF0000u;
+	bmi.bV5GreenMask = 0x0000FF00u;
+	bmi.bV5BlueMask = 0x000000FFu;
+	bmi.bV5AlphaMask = 0xFF000000u;
+	void* bits = nullptr;
+	HBITMAP dib = CreateDIBSection(mem, reinterpret_cast<const BITMAPINFO*>(&bmi),
+		DIB_RGB_COLORS, &bits, nullptr, 0);
+	HFONT font = CreateFontW(-180, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+		DEFAULT_CHARSET, OUT_TT_ONLY_PRECIS, CLIP_DEFAULT_PRECIS,
+		ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI Symbol");
+	if (dib && font)
 	{
-		for (int x = 0; x < N; ++x)
+		auto* old_bmp = static_cast<HBITMAP>(SelectObject(mem, dib));
+		auto* old_font = static_cast<HFONT>(SelectObject(mem, font));
+		SetBkMode(mem, TRANSPARENT);
+		SetTextColor(mem, RGB(255, 255, 255));
+		RECT rc{ 0, 0, N, N };
+		DrawTextW(mem, L"♪", 1, &rc,
+			DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+		GdiFlush();
+
+		// GDI 写的是预乘感观的 BGRA、alpha 通道恒 0：取亮度作覆盖度，
+		// 颜色统一为白（tint 染色）。
+		auto* src = static_cast<const std::uint8_t*>(bits);
+		for (int i = 0; i < N * N; ++i)
 		{
-			const float fx = x + 0.5f, fy = y + 0.5f;
-			// 符头（略倾斜的椭圆）
-			const float dx = fx - 20.0f, dy = fy - 35.0f;
-			const float rx = dx * 0.866f + dy * 0.5f;
-			const float ry = -dx * 0.5f + dy * 0.866f;
-			const float head = 1.0f - (rx * rx / 56.25f + ry * ry / 30.25f);
-			// 符干
-			const float stem = (fx >= 25.5f && fx <= 28.5f &&
-				fy >= 11.0f && fy <= 35.0f) ? 1.0f : 0.0f;
-			// 符旗（斜带）
-			float flag = 0.0f;
-			if (fx >= 27.0f && fx <= 42.0f && fy >= 9.0f && fy <= 25.0f)
-			{
-				const float d = std::fabs((fy - 11.0f) - (fx - 28.0f) * 0.72f);
-				flag = std::clamp(2.5f - d, 0.0f, 1.0f);
-			}
-			const float cov = std::clamp(std::max({ head, stem, flag }), 0.0f, 1.0f);
-			auto* p = &px[(static_cast<std::size_t>(y) * N + x) * 4];
-			p[0] = p[1] = p[2] = 255;
-			p[3] = static_cast<std::uint8_t>(cov * 255.0f);
+			const std::uint8_t b = src[i * 4 + 0];
+			const std::uint8_t g = src[i * 4 + 1];
+			const std::uint8_t r = src[i * 4 + 2];
+			const std::uint8_t lum = static_cast<std::uint8_t>(
+				std::max({ r, g, b }));
+			px[i * 4 + 0] = 255;
+			px[i * 4 + 1] = 255;
+			px[i * 4 + 2] = 255;
+			px[i * 4 + 3] = lum;
 		}
+		SelectObject(mem, old_bmp);
+		SelectObject(mem, old_font);
 	}
+	if (dib)
+		DeleteObject(dib);
+	if (font)
+		DeleteObject(font);
+	DeleteDC(mem);
+
 	vgui_texture_desc desc = {};
 	desc.width = N;
 	desc.height = N;
