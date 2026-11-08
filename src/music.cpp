@@ -26,6 +26,8 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+#include <io.h>
+#include <fcntl.h>
 #endif
 
 #include <algorithm>
@@ -1744,6 +1746,73 @@ int run_spectrum_test()
 	return ok ? 0 : 1;
 }
 
+// 发布版为 WINDOWS 子系统（无控制台）：从终端启动时 attach 父控制台，
+// 自测参数在场但没有可用的父控制台时分配新控制台——两条路径的测试
+// 输出都可见。返回是否有可用控制台（stdout/stderr 已重开）。
+static bool g_console_ready = false;
+
+static void reopen_console_streams()
+{
+	freopen("CONOUT$", "w", stdout);
+	freopen("CONOUT$", "w", stderr);
+	std::setvbuf(stdout, nullptr, _IONBF, 0);
+	std::setvbuf(stderr, nullptr, _IONBF, 0);
+	g_console_ready = true;
+}
+
+// 父进程（终端）通过重定向传来了有效的管道/文件句柄时，把它接回
+// CRT 的 stdout/stderr——WINDOWS 子系统的 CRT 不初始化控制台流，
+// 但句柄继承仍然有效，这一步让「从终端重定向运行自测」的输出照常
+// 进入管道（bash/CI 场景）。
+static bool reopen_stdout_to_pipe()
+{
+	HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+	HANDLE err = GetStdHandle(STD_ERROR_HANDLE);
+	if (!out || out == INVALID_HANDLE_VALUE)
+		return false;
+	const int fd_out = _open_osfhandle(reinterpret_cast<intptr_t>(out), 0);
+	if (fd_out < 0)
+		return false;
+	_dup2(fd_out, 1);
+	_close(fd_out);
+	if (err && err != INVALID_HANDLE_VALUE)
+	{
+		const int fd_err = _open_osfhandle(reinterpret_cast<intptr_t>(err), 0);
+		if (fd_err >= 0)
+		{
+			_dup2(fd_err, 2);
+			_close(fd_err);
+		}
+	}
+	g_console_ready = true;
+	return true;
+}
+
+static bool ensure_console(bool test_mode)
+{
+	if (g_console_ready)
+		return true;
+	// 1) 终端重定向的句柄（管道/文件）——bash/CI 场景。
+	if (reopen_stdout_to_pipe())
+		return true;
+	// 2) 直接挂到父控制台（Windows Terminal / cmd 下运行）。
+	if (AttachConsole(ATTACH_PARENT_PROCESS))
+	{
+		reopen_console_streams();
+		return true;
+	}
+	if (test_mode)
+	{
+		// 双击运行自测（无父控制台）：分配一个新控制台窗口看输出。
+		if (AllocConsole())
+		{
+			reopen_console_streams();
+			return true;
+		}
+	}
+	return false;
+}
+
 int run_player(const std::vector<std::string>& args)
 {
 	bool smoke_test = false;
@@ -1788,6 +1857,9 @@ int run_player(const std::vector<std::string>& args)
 	}
 	if (smoke_frames < 1)
 		smoke_frames = 1;
+
+	// 自测/诊断模式：确保有控制台可看输出（发布版无控制台启动时分配）。
+	ensure_console(true);
 
 	if (crash_test)
 	{
@@ -1894,8 +1966,9 @@ std::string wide_to_utf8(const wchar_t* text)
 // 这样含中文/日文等字符的文件路径不会经过系统 ANSI 代码页。
 int wmain(int argc, wchar_t* argv[])
 {
-	// 测试/诊断输出不进缓冲：段错误等异常退出时已打印的内容不会丢。
-	std::setvbuf(stdout, nullptr, _IONBF, 0);
+	// 发布版为 WINDOWS 子系统：不无条件 attach 父控制台——父进程若把
+	// stdout 重定向成了管道（bash/CI），控制台写入反而绕开管道。统一
+	// 由 ensure_console 按优先级处理（管道句柄 → 父控制台 → 分配）。
 	// 未处理异常 / std::terminate 时写 minidump（M7 崩溃转储）。
 	music::diag::install_crash_dump();
 	std::vector<std::string> args;

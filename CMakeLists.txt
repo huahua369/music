@@ -152,6 +152,15 @@ endif()
 if(MSVC)
     target_compile_options(music PRIVATE /W4 /permissive-)
 
+    # 发布版隐藏控制台（GUI 子系统）；wmain 入口需显式指定 CRT 启动函数。
+    # 自测输出经 AttachConsole/AllocConsole 自动恢复（见 wmain）。
+    # 用 WIN32_EXECUTABLE 属性而不是 /SUBSYSTEM 链接选项——CMake 会追加
+    # 自己的 /subsystem:console，两者并存时后者生效。
+    set_target_properties(music PROPERTIES
+        WIN32_EXECUTABLE "$<CONFIG:Release>")
+    target_link_options(music PRIVATE
+        "$<$<CONFIG:Release>:/ENTRY:wmainCRTStartup>")
+
     # 曲库加载（几十 MB JSON 解析 + 10 万首排序）是纯 CPU 的数据搬运，Debug
     # 的 /Od 会让它慢一个量级（10 万首 17s vs Release 1s），开发时每次启动都
     # 要等。单独给这个翻译单元开优化，并关掉与 /O2 冲突的 /RTC1。
