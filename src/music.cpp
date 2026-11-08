@@ -1790,6 +1790,10 @@ static bool reopen_stdout_to_pipe()
 
 static bool ensure_console(bool test_mode)
 {
+#ifndef DEBUG
+	return true;
+#endif // DEBUG
+
 	if (g_console_ready)
 		return true;
 	// 1) 终端重定向的句柄（管道/文件）——bash/CI 场景。
