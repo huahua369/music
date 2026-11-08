@@ -1779,28 +1779,32 @@ static bool reopen_stdout_to_pipe()
 {
 	HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
 	HANDLE err = GetStdHandle(STD_ERROR_HANDLE);
-	if (!handle_valid(out))
+	if (!handle_valid(out) || !handle_valid(err))
 		return false;
-	const int fd_out = _open_osfhandle(reinterpret_cast<intptr_t>(out), 0);
-	if (fd_out < 0)
-		return false;
-	if (_dup2(fd_out, 1) != 0)
+
+	// 接回 CRT 流。注意：调试器下 _close 对失效句柄会抛 0xC0000008，
+	// 而 GetHandleInformation 也拦不住所有 UCRT 内部状态——所以这里
+	// ①只 dup 不 close（一次性句柄交接，泄漏两个句柄无副作用），
+	// ②整段套 __try/__except 兜底，任何异常都静默放弃控制台接回，
+	// 保证启动绝不被这一步打断。
+	bool ok = false;
+	__try
 	{
-		_close(fd_out);
-		return false;
-	}
-	_close(fd_out);
-	if (handle_valid(err))
-	{
-		const int fd_err = _open_osfhandle(reinterpret_cast<intptr_t>(err), 0);
-		if (fd_err >= 0)
+		const int fd_out = _open_osfhandle(reinterpret_cast<intptr_t>(out), 0);
+		if (fd_out >= 0 && _dup2(fd_out, 1) == 0)
 		{
-			_dup2(fd_err, 2);
-			_close(fd_err);
+			const int fd_err = _open_osfhandle(reinterpret_cast<intptr_t>(err), 0);
+			if (fd_err >= 0 && _dup2(fd_err, 2) == 0)
+				ok = true;
 		}
 	}
-	g_console_ready = true;
-	return true;
+	__except (EXCEPTION_EXECUTE_HANDLER)
+	{
+		ok = false;
+	}
+	if (ok)
+		g_console_ready = true;
+	return ok;
 }
 
 static bool ensure_console(bool test_mode)
