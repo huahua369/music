@@ -2793,7 +2793,11 @@ void on_track_menu_activate(vgui_widget* menu, vgui_item_id item, void* user)
 		{
 			show_notice(*shell, "「" + name + "」里已经有这首了", 2200);
 		}
-		shell->pending_content_rebuild = true;
+		// 加入歌单只影响那个歌单本身：当前页面的列表没有任何变化，
+		// 整页重建会让右键所在列表跳回顶部。仅当正看着歌单页（左侧
+		// 列表的曲目计数需要刷新）才重建。
+		if (shell->current_page == Page::Playlists)
+			shell->pending_content_rebuild = true;
 		return;
 	}
 
@@ -2889,7 +2893,10 @@ void on_track_menu_activate(vgui_widget* menu, vgui_item_id item, void* user)
 			persist_now(*shell);
 			show_notice(*shell, added ? "已加入「我喜欢的音乐」" : "已取消收藏",
 				2000);
-			shell->pending_content_rebuild = true;
+			// 同加入歌单：列表内容不变，仅在歌单页（计数可见）时重建，
+			// 其它页面保持滚动位置不动。
+			if (shell->current_page == Page::Playlists)
+				shell->pending_content_rebuild = true;
 		}
 		break;
 
