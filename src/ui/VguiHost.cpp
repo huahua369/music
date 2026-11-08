@@ -435,6 +435,210 @@ static vgui_texture* make_glyph_icon(vgui_context* ui, IconKind kind)
 	return vgui_texture_create(ui, &desc);
 }
 
+// ---- 矢量字形绘制（离屏烘焙用）----
+// 与 make_glyph_icon 的 SDF 形状一一对应：circle/box/seg/triangle 直接
+// 映射为 ovg 图元（圆环 = 中径描边、镂空 = EVEN_ODD 双矩形、圆弧 =
+// arc+close）。坐标按 s = size/24 缩放，白色填充，运行时由 tint 染色。
+static void draw_glyph_vector(ovg_ctx_cb* cb, rvg_t* vg, IconKind kind, float s)
+{
+	auto circle = [&](float cx, float cy, float r)
+	{
+		cb->circle(vg, cx * s, cy * s, r * s);
+		cb->fill(vg);
+	};
+	auto ring = [&](float cx, float cy, float r_mid, float w)
+	{
+		cb->circle(vg, cx * s, cy * s, r_mid * s);
+		cb->set_line_width(vg, w * s);
+		cb->stroke(vg);
+	};
+	auto box = [&](float cx, float cy, float hw, float hh)
+	{
+		cb->rectangle(vg, (cx - hw) * s, (cy - hh) * s,
+			hw * 2 * s, hh * 2 * s);
+		cb->fill(vg);
+	};
+	auto seg = [&](float x1, float y1, float x2, float y2, float hw)
+	{
+		cb->move_to(vg, x1 * s, y1 * s);
+		cb->line_to(vg, x2 * s, y2 * s);
+		cb->set_line_width(vg, hw * 2 * s);
+		cb->stroke(vg);
+	};
+	auto tri = [&](float x1, float y1, float x2, float y2, float x3, float y3)
+	{
+		cb->move_to(vg, x1 * s, y1 * s);
+		cb->line_to(vg, x2 * s, y2 * s);
+		cb->line_to(vg, x3 * s, y3 * s);
+		cb->close_path(vg);
+		cb->fill(vg);
+	};
+	auto box_rot = [&](float cx, float cy, float hw, float hh, float ang)
+	{
+		const float cs = std::cos(ang) * s, si = std::sin(ang) * s;
+		const float px = cx * s, py = cy * s;
+		const float a = hw * s, b = hh * s;
+		cb->move_to(vg, px - cs * a - si * b, py - si * a + cs * b);
+		cb->line_to(vg, px + cs * a - si * b, py + si * a + cs * b);
+		cb->line_to(vg, px + cs * a + si * b, py + si * a - cs * b);
+		cb->line_to(vg, px - cs * a + si * b, py - si * a - cs * b);
+		cb->close_path(vg);
+		cb->fill(vg);
+	};
+
+	cb->set_source_rgba(vg, 1, 1, 1, 1);
+	cb->set_line_cap(vg, VG_LINE_CAP_ROUND);
+	cb->set_line_join(vg, VG_LINE_JOIN_ROUND);
+
+	switch (kind)
+	{
+	case IconKind::Home:
+		tri(3.0f, 11.0f, 12.0f, 3.0f, 21.0f, 11.0f);
+		// 主体 + 门：EVEN_ODD 双矩形抠出门洞
+		cb->set_fill_rule(vg, VG_FILL_RULE_EVEN_ODD);
+		cb->rectangle(vg, 5.0f * s, 10.0f * s, 14.0f * s, 13.0f * s);
+		cb->rectangle(vg, 9.8f * s, 15.5f * s, 4.4f * s, 7.0f * s);
+		cb->fill(vg);
+		cb->set_fill_rule(vg, VG_FILL_RULE_NON_ZERO);
+		break;
+	case IconKind::Songs:
+		circle(8.0f, 17.5f, 3.2f);
+		seg(10.6f, 17.0f, 10.6f, 5.0f, 1.2f);
+		tri(10.6f, 5.0f, 15.5f, 7.6f, 10.6f, 9.6f);
+		break;
+	case IconKind::Albums:
+		ring(12.0f, 12.0f, 7.7f, 2.6f);
+		circle(12.0f, 12.0f, 1.5f);
+		break;
+	case IconKind::Artists:
+		circle(12.0f, 8.5f, 3.4f);
+		// 肩膀：圆的上半（y<16），用弧 + 弦闭合
+		cb->circle(vg, 12.0f * s, 21.0f * s, 6.6f * s);
+		cb->set_line_width(vg, 0.0f);
+		cb->arc(vg, 12.0f * s, 21.0f * s, 6.6f * s,
+			-2.28f, -0.86f);
+		cb->close_path(vg);
+		cb->fill(vg);
+		break;
+	case IconKind::List:
+		box(12.0f, 7.0f, 9.0f, 1.4f);
+		box(12.0f, 12.0f, 9.0f, 1.4f);
+		box(12.0f, 17.0f, 9.0f, 1.4f);
+		break;
+	case IconKind::Queue:
+		box(14.0f, 7.0f, 7.0f, 1.4f);
+		box(14.0f, 12.0f, 7.0f, 1.4f);
+		box(14.0f, 17.0f, 7.0f, 1.4f);
+		tri(4.0f, 5.0f, 4.0f, 19.0f, 11.0f, 12.0f);
+		break;
+	case IconKind::Settings:
+		ring(12.0f, 12.0f, 6.5f, 3.0f);
+		for (int i = 0; i < 8; ++i)
+		{
+			const float ang = i * 3.14159265f / 4.0f;
+			box_rot(12.0f + 9.4f * std::cos(ang),
+				12.0f + 9.4f * std::sin(ang), 2.2f, 1.4f, ang);
+		}
+		break;
+	case IconKind::Plus:
+		box(12.0f, 12.0f, 1.6f, 7.0f);
+		box(12.0f, 12.0f, 7.0f, 1.6f);
+		break;
+	case IconKind::Scan:
+		ring(10.0f, 10.0f, 5.5f, 2.2f);
+		seg(14.8f, 14.8f, 19.4f, 19.4f, 1.7f);
+		break;
+	case IconKind::Shuffle:
+		seg(3.0f, 7.0f, 8.0f, 7.0f, 1.3f);
+		seg(8.0f, 7.0f, 15.0f, 17.0f, 1.3f);
+		seg(15.0f, 17.0f, 18.0f, 17.0f, 1.3f);
+		seg(3.0f, 17.0f, 8.0f, 17.0f, 1.3f);
+		seg(8.0f, 17.0f, 15.0f, 7.0f, 1.3f);
+		seg(15.0f, 7.0f, 18.0f, 7.0f, 1.3f);
+		tri(16.5f, 3.5f, 21.5f, 7.0f, 16.5f, 10.5f);
+		tri(16.5f, 13.5f, 21.5f, 17.0f, 16.5f, 20.5f);
+		break;
+	case IconKind::Prev:
+		box(5.0f, 12.0f, 1.7f, 7.0f);
+		tri(19.0f, 4.5f, 19.0f, 19.5f, 8.0f, 12.0f);
+		break;
+	case IconKind::Next:
+		box(19.0f, 12.0f, 1.7f, 7.0f);
+		tri(5.0f, 4.5f, 5.0f, 19.5f, 16.0f, 12.0f);
+		break;
+	case IconKind::Play:
+		tri(7.0f, 4.0f, 7.0f, 20.0f, 19.5f, 12.0f);
+		break;
+	case IconKind::Pause:
+		box(8.5f, 12.0f, 2.3f, 7.5f);
+		box(15.5f, 12.0f, 2.3f, 7.5f);
+		break;
+	case IconKind::Repeat:
+		seg(6.0f, 8.5f, 17.0f, 8.5f, 1.3f);
+		tri(15.5f, 4.5f, 21.0f, 8.5f, 15.5f, 12.5f);
+		seg(5.0f, 8.5f, 5.0f, 15.5f, 1.3f);
+		seg(18.0f, 15.5f, 7.0f, 15.5f, 1.3f);
+		tri(8.5f, 11.5f, 3.0f, 15.5f, 8.5f, 19.5f);
+		seg(19.0f, 15.5f, 19.0f, 8.5f, 1.3f);
+		break;
+	case IconKind::Speaker:
+		box(4.8f, 12.0f, 2.0f, 2.6f);
+		seg(6.8f, 9.4f, 10.5f, 6.6f, 1.1f);
+		seg(6.8f, 14.6f, 10.5f, 17.4f, 1.1f);
+		seg(10.5f, 6.6f, 10.5f, 17.4f, 1.1f);
+		// 两道音波弧（x>11 可见段的圆弧）
+		cb->circle(vg, 10.5f * s, 12.0f * s, 8.0f * s);
+		cb->set_line_width(vg, 1.8f * s);
+		cb->arc(vg, 10.5f * s, 12.0f * s, 8.0f * s, -1.51f, 1.51f);
+		cb->stroke(vg);
+		cb->circle(vg, 10.5f * s, 12.0f * s, 11.5f * s);
+		cb->set_line_width(vg, 1.8f * s);
+		cb->arc(vg, 10.5f * s, 12.0f * s, 11.5f * s, -1.35f, 1.35f);
+		cb->stroke(vg);
+		break;
+	case IconKind::Back:
+		seg(9.0f, 12.0f, 20.0f, 12.0f, 1.5f);
+		tri(10.5f, 5.0f, 3.0f, 12.0f, 10.5f, 19.0f);
+		break;
+	}
+}
+
+// 离屏烘焙一枚矢量字形：矢量命令 → 离屏渲染 → vgui_texture。48×48
+// （2× 逻辑尺寸）覆盖 200% DPI。烘焙失败回退 CPU 光栅化路径。
+// 目标对象随进程生命周期存活（与字形纹理同寿命，不逐帧重建）。
+static vgui_texture* bake_glyph_icon(vgui_context* ui, ovg_ctx_cb* cb,
+	vgpu_ctx_t* vgctx, IconKind kind,
+	std::vector<vgui_render_target*>& keep)
+{
+	constexpr int N = 48;
+	vgui_render_target_desc desc{};
+	vgui_render_target_desc_default(&desc);
+	desc.width = N;
+	desc.height = N;
+	vgui_render_target* rt = vgui_render_target_create(ui, vgctx, cb, &desc);
+	if (!rt)
+		return make_glyph_icon(ui, kind);
+
+	struct BakeCtx { IconKind kind; };
+	BakeCtx ctx{ kind };
+	// submit = record + 独立 vgpu_render_frame：静态烘焙专用（create 阶段
+	// 没有其它 pass 在飞）。回调在 submit 内同步执行，栈上 ctx 安全。
+	if (vgui_render_target_submit(rt, [](void* ud, ovg_ctx_cb* cb2,
+		rvg_t* vg, int w, int h)
+	{
+		auto* bc = static_cast<BakeCtx*>(ud);
+		draw_glyph_vector(cb2, vg, bc->kind,
+			static_cast<float>(w) / 24.0f);
+		(void)h;
+	}, &ctx) != 0)
+	{
+		vgui_render_target_destroy(rt);
+		return make_glyph_icon(ui, kind);
+	}
+	keep.push_back(rt);
+	return vgui_render_target_texture(rt);
+}
+
 // 「无封面」占位：字体渲染的 ♪（GDI 光栅化 Segoe UI Symbol 的矢量字形）。
 // 旧的 52×52 程序化位图在歌词页 260px / 专辑详情会被双线性放大成墨点；
 // 字体字形任意尺寸都锐利。纹理为白色字形 + 亮度作 alpha，运行时由
@@ -1192,27 +1396,39 @@ static void trim_cover_textures(Shell& shell)
 
 // 创建一次全部字形纹理（白字 + alpha，运行时由 image tint 染色）。
 // 纹理随进程生命周期存活，跨页面切换复用，不随控件销毁。
-static void create_icons(Shell& shell, vgui_context* ui)
+static void create_icons(Shell& shell, vgui_context* ui, ovg_ctx_cb* cb,
+	vgpu_ctx_t* vgctx)
 {
-	shell.nav_icons[0] = make_glyph_icon(ui, IconKind::Home);
-	shell.nav_icons[1] = make_glyph_icon(ui, IconKind::Songs);
-	shell.nav_icons[2] = make_glyph_icon(ui, IconKind::Albums);
-	shell.nav_icons[3] = make_glyph_icon(ui, IconKind::Artists);
-	shell.nav_icons[4] = make_glyph_icon(ui, IconKind::List);
-	shell.nav_icons[5] = make_glyph_icon(ui, IconKind::Queue);
-	shell.nav_icons[6] = make_glyph_icon(ui, IconKind::Settings);
-	shell.nav_icons[7] = make_glyph_icon(ui, IconKind::Scan);
-	shell.playlist_icon = make_glyph_icon(ui, IconKind::List);
-	shell.new_icon = make_glyph_icon(ui, IconKind::Plus);
+	// 图标改为离屏矢量烘焙（vgui_render_target）：矢量命令 → 离屏渲染 →
+	// 纹理，48×48（2× 逻辑尺寸）覆盖 200% DPI，任意缩放锐利。
+	// 烘焙目标随进程生命周期存活（与字形纹理同寿命）；失败回退 CPU 光栅化。
+	static std::vector<vgui_render_target*> icon_targets;
+	auto bake = [&](IconKind kind) -> vgui_texture*
+	{
+		return bake_glyph_icon(ui, cb, vgctx, kind, icon_targets);
+	};
+	shell.nav_icons[0] = bake(IconKind::Home);
+	shell.nav_icons[1] = bake(IconKind::Songs);
+	shell.nav_icons[2] = bake(IconKind::Albums);
+	shell.nav_icons[3] = bake(IconKind::Artists);
+	shell.nav_icons[4] = bake(IconKind::List);
+	shell.nav_icons[5] = bake(IconKind::Queue);
+	shell.nav_icons[6] = bake(IconKind::Settings);
+	shell.nav_icons[7] = bake(IconKind::Scan);
+	shell.playlist_icon = bake(IconKind::List);
+	shell.new_icon = bake(IconKind::Plus);
 
-	shell.icon_shuffle = make_glyph_icon(ui, IconKind::Shuffle);
-	shell.icon_prev = make_glyph_icon(ui, IconKind::Prev);
-	shell.icon_play = make_glyph_icon(ui, IconKind::Play);
-	shell.icon_pause = make_glyph_icon(ui, IconKind::Pause);
-	shell.icon_next = make_glyph_icon(ui, IconKind::Next);
-	shell.icon_repeat = make_glyph_icon(ui, IconKind::Repeat);
-	shell.icon_speaker = make_glyph_icon(ui, IconKind::Speaker);
-	shell.icon_back = make_glyph_icon(ui, IconKind::Back);
+	shell.icon_shuffle = bake(IconKind::Shuffle);
+	shell.icon_prev = bake(IconKind::Prev);
+	shell.icon_play = bake(IconKind::Play);
+	shell.icon_pause = bake(IconKind::Pause);
+	shell.icon_next = bake(IconKind::Next);
+	shell.icon_repeat = bake(IconKind::Repeat);
+	shell.icon_speaker = bake(IconKind::Speaker);
+	shell.icon_back = bake(IconKind::Back);
+	// 静态烘焙用独立提交：等 GPU 空闲后再进首帧，确保首帧采样到已写
+	// 完成的图标纹理（vgui_render_target.h 的时序要求）。
+	vgpu_wait_idle(vgctx);
 	shell.cover_placeholder = make_note_placeholder(ui);
 }
 
@@ -7017,7 +7233,7 @@ bool VguiHost::create(const char* title, int width, int height)
 	apply_animation_speed(self.shell);
 	vgui_context_set_size(self.ui, win_w, win_h);
 	self.shell.audio = &self.audio;
-	create_icons(self.shell, self.ui);
+	create_icons(self.shell, self.ui, self.commands, self.app->vgctx);
 #ifdef _WIN32
 	// 单实例转交（M6）：二次启动经 WM_COPYDATA 送来文件路径（换行分隔）。
 	// 钩子在窗口线程同步触发，直接入队并从第一个开始播放。

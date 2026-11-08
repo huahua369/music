@@ -228,6 +228,7 @@ vgui 0.3.0
 窗口 / 任务栏图标与 exe 的 PE 资源图标都由 `src/ui/AppIcon.h` 程序化绘制（蓝底圆角渐变 + 白色双八分音符），不依赖外部素材：
 
 - 运行时：`VguiHost.cpp` 调用 `render_app_icon()` 生成 256px 位图，`SDL_SetWindowIcon`。
+- 界面图标：`vgui_render_target` 离屏矢量烘焙（48×48，2× 逻辑尺寸覆盖 200% DPI），矢量命令一次烘焙成纹理，任意缩放锐利。
 - 可执行文件：`assets/app.rc` 引用 `assets/icons/app.ico`，编译时由 RC 打进 exe。
 
 修改图标绘制后重新生成 `.ico`：
