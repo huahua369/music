@@ -1790,7 +1790,7 @@ static bool reopen_stdout_to_pipe()
 
 static bool ensure_console(bool test_mode)
 {
-#ifndef DEBUG
+#ifndef _DEBUG
 	return true;
 #endif // DEBUG
 
