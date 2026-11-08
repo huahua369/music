@@ -1242,6 +1242,7 @@ struct Shell {
 	vgui_widget* lyrics_bottom_pad = nullptr;
 	vgui_widget* lyrics_hint = nullptr;
 	vgui_widget* lyrics_cover = nullptr;
+	vgui_widget* lyrics_note = nullptr;   // 无封面时的 ♪ 文本占位（字体渲染）
 	vgui_widget* lyrics_title = nullptr;
 	vgui_widget* lyrics_artist = nullptr;
 	vgui_widget* lyrics_album = nullptr;
@@ -6259,16 +6260,13 @@ void update_lyrics(Shell& shell, const music::audio::Snapshot& snap)
 	{
 		shell.shown_lyrics_cover = cover_key;
 		vgui_texture* tex = cover_texture(shell, cover_key);
+		vgui_widget_set_visible(shell.lyrics_note, tex ? 0 : 1);
+		vgui_widget_set_visible(shell.lyrics_cover, tex ? 1 : 0);
 		vgui_image_set_texture(shell.lyrics_cover,
 			tex ? tex : shell.cover_placeholder);
 		vgui_image_set_tint(shell.lyrics_cover,
 			tex ? static_cast<vgui_color>(0xFFFFFFFFu) : kAccent);
-		// 占位音符纹理是给 52px 播放栏画的，直接拉到 260px 会糊且偏心；
-		// 无封面时缩小到 100px 并居中，有真实封面才铺满整块。
-		const float side = tex ? 260.0f : 100.0f;
-		vgui_widget_set_size(shell.lyrics_cover, side, side);
-		vgui_image_set_fit(shell.lyrics_cover,
-			tex ? VGUI_IMAGE_FIT_COVER : VGUI_IMAGE_FIT_CONTAIN);
+		vgui_image_set_fit(shell.lyrics_cover, VGUI_IMAGE_FIT_COVER);
 	}
 
 	if (!shell.lyrics_scroll)
@@ -6534,8 +6532,13 @@ void build_lyrics_layout(vgui_context* ui, Shell& shell)
 	vgui_widget_set_rounding(cover_box, 20.0f);
 	vgui_widget_set_background(cover_box, kCard);
 	shell.lyrics_cover = vgui_widget_add(cover_box, VGUI_IMAGE, nullptr);
-	// 初始按「无封面」画：占位音符是 52px 纹理，缩到 100px 才清晰。
-	vgui_widget_set_size(shell.lyrics_cover, 100.0f, 100.0f);
+	// 初始按「无封面」画：音符用文本渲染（字体矢量，任意尺寸锐利），
+	// 字号 = 封面矩形（260px）的三分之一；有真实封面时文本隐藏、图片铺满。
+	// 可见性由 update_lyrics 按封面有无切换（隐藏控件不占布局空间）。
+	vgui_widget_set_size(shell.lyrics_cover, 260.0f, 260.0f);
+	shell.lyrics_note = add_label(cover_box, "♪", 260.0f / 3.0f, kAccent);
+	vgui_widget_set_input_enabled(shell.lyrics_note, 0);
+	vgui_widget_set_visible(shell.lyrics_cover, 0);
 	vgui_widget_set_rounding(shell.lyrics_cover, 20.0f);
 	vgui_image_set_texture(shell.lyrics_cover, shell.cover_placeholder);
 	vgui_image_set_tint(shell.lyrics_cover, kAccent);
@@ -6712,6 +6715,7 @@ void reset_ui_refs(Shell& shell)
 	shell.lyrics_bottom_pad = nullptr;
 	shell.lyrics_hint = nullptr;
 	shell.lyrics_cover = nullptr;
+	shell.lyrics_note = nullptr;
 	shell.spectrum_widget = nullptr;
 	shell.lyrics_title = nullptr;
 	shell.lyrics_artist = nullptr;
