@@ -1140,6 +1140,7 @@ struct Shell {
 	std::size_t cover_live = 0;     // 上次重建收尾后的实际张数（设置页展示）
 	vgui_texture* cover_placeholder = nullptr; // 无封面时的 ♪ 纹理
 	vgui_widget* player_cover = nullptr;      // 播放栏 52×52 的 VGUI_IMAGE
+	vgui_widget* player_note = nullptr;       // 无封面时的 ♪ 文本占位（字体渲染）
 
 	// 队列页专用控件（非队列页时置空，避免悬空引用）。
 	vgui_widget* empty_card = nullptr;
@@ -2269,10 +2270,13 @@ void refresh_player(Shell& shell)
 	{
 		shell.shown_cover = cover_key;
 		vgui_texture* tex = cover_texture(shell, cover_key);
+		// 无封面时显示文本 ♪（字体渲染），有封面时显示图片、隐藏文本。
+		if (shell.player_note)
+			vgui_widget_set_visible(shell.player_note, tex ? 0 : 1);
 		if (shell.player_cover)
 		{
-			vgui_image_set_texture(shell.player_cover,
-				tex ? tex : shell.cover_placeholder);
+			vgui_widget_set_visible(shell.player_cover, tex ? 1 : 0);
+			vgui_image_set_texture(shell.player_cover, tex);
 			vgui_image_set_tint(shell.player_cover,
 				tex ? static_cast<vgui_color>(0xFFFFFFFFu) : kAccent);
 		}
@@ -5899,6 +5903,11 @@ void build_player_bar(vgui_context* ui, Shell& shell)
 	vgui_widget_set_background(cover, pick(0xFF233046, 0xFFDCE7FF));
 	vgui_widget_set_rounding(cover, kRadiusCover);
 
+	// 无封面占位用文本 ♪（字体矢量，字号 = 矩形三分之一，与歌词页同
+	// 比例）；有真实封面时文本隐藏、图片铺满。可见性由 refresh_player
+	// 按封面有无切换（vgui 布局对隐藏控件不占空间）。
+	shell.player_note = add_label(cover, "♪", 52.0f / 2.0f, kAccent);
+	vgui_widget_set_input_enabled(shell.player_note, 0);
 	shell.player_cover = vgui_widget_add(cover, VGUI_IMAGE, nullptr);
 	vgui_widget_set_size(shell.player_cover, 52.0f, 52.0f);
 	vgui_widget_set_rounding(shell.player_cover, kRadiusCover);
@@ -5907,6 +5916,7 @@ void build_player_bar(vgui_context* ui, Shell& shell)
 	vgui_image_set_fit(shell.player_cover, VGUI_IMAGE_FIT_COVER);
 	vgui_widget_set_border(shell.player_cover, kTransparent, 0.0f);
 	vgui_widget_set_input_enabled(shell.player_cover, 0);
+	vgui_widget_set_visible(shell.player_cover, 0);
 	// 酷我式交互：点播放栏封面进入全屏歌词页。子 IMAGE 已关输入，
 	// PANEL 才收得到 CLICK。
 	vgui_widget_set_cursor(cover, VGUI_CURSOR_HAND);
@@ -6536,7 +6546,7 @@ void build_lyrics_layout(vgui_context* ui, Shell& shell)
 	// 字号 = 封面矩形（260px）的三分之一；有真实封面时文本隐藏、图片铺满。
 	// 可见性由 update_lyrics 按封面有无切换（隐藏控件不占布局空间）。
 	vgui_widget_set_size(shell.lyrics_cover, 260.0f, 260.0f);
-	shell.lyrics_note = add_label(cover_box, "♪", 260.0f / 3.0f, kAccent);
+	shell.lyrics_note = add_label(cover_box, "♪", 260.0f / 2.0f, kAccent);
 	vgui_widget_set_input_enabled(shell.lyrics_note, 0);
 	vgui_widget_set_visible(shell.lyrics_cover, 0);
 	vgui_widget_set_rounding(shell.lyrics_cover, 20.0f);
@@ -6691,6 +6701,7 @@ void reset_ui_refs(Shell& shell)
 		vgui_get_focus(shell.ui) == shell.search_edit;
 	shell.search_edit = nullptr;
 	shell.player_cover = nullptr;
+	shell.player_note = nullptr;
 	for (NavRow& r : shell.nav_rows)
 	{
 		r.row = nullptr;
