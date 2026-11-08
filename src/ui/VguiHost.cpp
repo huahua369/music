@@ -197,7 +197,7 @@ static void apply_app_icon(os_window* win)
 // ---- 程序化字形（播放控制，单色 + alpha，运行时由 tint 染色）----
 struct Shell;  // 前置声明：下方生成函数仅按引用使用 Shell
 enum class IconKind {
-	Shuffle, Prev, Play, Pause, Next, Repeat, Speaker, Back
+	Shuffle, Prev, Play, Pause, Next, Repeat, Back
 };
 
 struct IconCanvas {
@@ -216,10 +216,6 @@ struct IconCanvas {
 	}
 };
 
-static float sd_circle(float x, float y, float cx, float cy, float r)
-{
-	return std::hypot(x - cx, y - cy) - r;
-}
 static float sd_box(float x, float y, float cx, float cy, float hx, float hy)
 {
 	const float dx = std::fabs(x - cx) - hx;
@@ -311,22 +307,6 @@ static vgui_texture* make_glyph_icon(vgui_context* ui, IconKind kind)
 				d = std::min({ top, top_arrow, left, bottom, bot_arrow, right });
 				break;
 			}
-			case IconKind::Speaker: {
-				// 喇叭梯形 + 两道音波弧线。
-				const float body = sd_box(fx, fy, 4.8f, 12.0f, 2.0f, 2.6f);
-				const float top = sd_seg(fx, fy, 6.8f, 9.4f, 10.5f, 6.6f, 1.1f);
-				const float bot = sd_seg(fx, fy, 6.8f, 14.6f, 10.5f, 17.4f, 1.1f);
-				const float edge = sd_seg(fx, fy, 10.5f, 6.6f, 10.5f, 17.4f, 1.1f);
-				float wave = 1e9f;
-				if (fx > 11.0f)
-				{
-					const float w1 = std::fabs(sd_circle(fx, fy, 10.5f, 12.0f, 8.0f)) - 0.9f;
-					const float w2 = std::fabs(sd_circle(fx, fy, 10.5f, 12.0f, 11.5f)) - 0.9f;
-					wave = std::min(w1, w2);
-				}
-				d = std::min({ body, top, bot, edge, wave });
-				break;
-			}
 			case IconKind::Back: {
 				// 左向箭头：一条横杆 + 左侧三角箭头（歌词页返回主界面）。
 				const float shaft = sd_seg(fx, fy, 9.0f, 12.0f, 20.0f, 12.0f, 1.5f);
@@ -414,21 +394,6 @@ static void draw_glyph_vector(ovg_ctx_cb* cb, rvg_t* vg, IconKind kind, float s)
 		seg(18.0f, 15.5f, 7.0f, 15.5f, 1.3f);
 		tri(8.5f, 11.5f, 3.0f, 15.5f, 8.5f, 19.5f);
 		seg(19.0f, 15.5f, 19.0f, 8.5f, 1.3f);
-		break;
-	case IconKind::Speaker:
-		box(4.8f, 12.0f, 2.0f, 2.6f);
-		seg(6.8f, 9.4f, 10.5f, 6.6f, 1.1f);
-		seg(6.8f, 14.6f, 10.5f, 17.4f, 1.1f);
-		seg(10.5f, 6.6f, 10.5f, 17.4f, 1.1f);
-		// 两道音波弧（x>11 可见段的圆弧）
-		cb->circle(vg, 10.5f * s, 12.0f * s, 8.0f * s);
-		cb->set_line_width(vg, 1.8f * s);
-		cb->arc(vg, 10.5f * s, 12.0f * s, 8.0f * s, -1.51f, 1.51f);
-		cb->stroke(vg);
-		cb->circle(vg, 10.5f * s, 12.0f * s, 11.5f * s);
-		cb->set_line_width(vg, 1.8f * s);
-		cb->arc(vg, 10.5f * s, 12.0f * s, 11.5f * s, -1.35f, 1.35f);
-		cb->stroke(vg);
 		break;
 	case IconKind::Back:
 		seg(9.0f, 12.0f, 20.0f, 12.0f, 1.5f);
@@ -620,24 +585,29 @@ const Page kNavPages[kNavCount] = {
 const char* kNavLabels[kNavCount] = {
 	"首页", "歌曲", "专辑", "艺术家", "歌单", "队列", "设置", "扫描结果"
 };
-// 左侧栏图标字形：与 kNavLabels 同序，末项供「新建歌单」。
+// 界面图标字形：前 8 项与 kNavLabels 同序，其后是「新建歌单」与音量档位。
 enum NavGlyph {
 	kGlyphHome, kGlyphSongs, kGlyphAlbums, kGlyphArtists,
 	kGlyphPlaylists, kGlyphQueue, kGlyphSettings, kGlyphScan,
-	kGlyphNewPlaylist, kGlyphCount
+	kGlyphNewPlaylist,
+	kGlyphMute, kGlyphVolumeLow, kGlyphVolumeMedium, kGlyphVolumeHigh,
+	kGlyphCount
 };
 static_assert(kGlyphScan + 1 == kNavCount, "kNavLabels 与图标表顺序不一致");
 const char* kSideGlyphs[kGlyphCount] = {
 	"🏠",   // 首页
 	"🎼",   // 歌曲
 	"📜",   // 专辑
-	"👤",  // 艺术家
+	"👤",   // 艺术家
 	"🎹",   // 歌单
-	"🎶",   // 队列♫
+	"🎶",   // 队列
 	"⚙",   // 设置
-	"🔍",  // 扫描结果
+	"🔍",   // 扫描结果
 	"+",   // 新建歌单
-	"🔇","🔈","🔉","🔊",//静音，低音量，中音量，高音量
+	"🔇",  // 静音
+	"🔈",  // 低音量
+	"🔉",  // 中音量
+	"🔊",  // 高音量
 };
 
 // ---- 前向声明（匿名命名空间内，解决定义顺序）----
@@ -936,6 +906,7 @@ struct Shell {
 	vgui_widget* time_cur = nullptr;     // 进度条左侧：当前时间
 	vgui_widget* time_total = nullptr;   // 进度条右侧：总时长
 	vgui_widget* volume = nullptr;
+	vgui_widget* volume_icon = nullptr;  // 随音量档位切换的文本图标
 	vgui_widget* prev_button = nullptr;
 	vgui_widget* next_button = nullptr;
 	vgui_widget* shuffle_button = nullptr;
@@ -966,7 +937,6 @@ struct Shell {
 	vgui_texture* icon_pause = nullptr;
 	vgui_texture* icon_next = nullptr;
 	vgui_texture* icon_repeat = nullptr;
-	vgui_texture* icon_speaker = nullptr;
 
 	// 专辑封面纹理：由 CPU 缩略图创建，按缓存文件名复用，跨页面/主题重建保留。
 	// 256×256 RGBA 每张占 256 KiB，几千首的曲库若全量常驻会吃掉几百 MB 显存，
@@ -1305,7 +1275,6 @@ static void create_icons(Shell& shell, vgui_context* ui, ovg_ctx_cb* cb,
 	shell.icon_pause = bake(IconKind::Pause);
 	shell.icon_next = bake(IconKind::Next);
 	shell.icon_repeat = bake(IconKind::Repeat);
-	shell.icon_speaker = bake(IconKind::Speaker);
 	shell.icon_back = bake(IconKind::Back);
 	// 静态烘焙用独立提交：等 GPU 空闲后再进首帧，确保首帧采样到已写
 	// 完成的图标纹理（vgui_render_target.h 的时序要求）。
@@ -2385,6 +2354,22 @@ void seek_relative(Shell& shell, double delta_ms)
 		std::to_string(seconds) + " 秒", 900);
 }
 
+// 音量图标按档位切换：静音（0 或已静音）/ 低 / 中 / 高。
+void update_volume_icon(Shell& shell)
+{
+	if (!shell.volume_icon)
+		return;
+	const float v = shell.muted ? 0.0f : shell.volume_before_mute;
+	int glyph = kGlyphVolumeHigh;
+	if (v <= 0.001f)
+		glyph = kGlyphMute;
+	else if (v <= 1.0f / 3.0f)
+		glyph = kGlyphVolumeLow;
+	else if (v <= 2.0f / 3.0f)
+		glyph = kGlyphVolumeMedium;
+	vgui_widget_set_text(shell.volume_icon, kSideGlyphs[glyph]);
+}
+
 // 音量步进：±step（0..1），同步音量滑块并解除静音标记。
 void nudge_volume(Shell& shell, float step)
 {
@@ -2396,6 +2381,7 @@ void nudge_volume(Shell& shell, float step)
 	shell.volume_before_mute = target;
 	if (shell.volume)
 		vgui_widget_set_value(shell.volume, target * 100.0f);
+	update_volume_icon(shell);
 	show_notice(shell, "音量 " + std::to_string(
 		static_cast<int>(std::lround(target * 100.0f))) + "%", 900);
 }
@@ -2426,6 +2412,7 @@ void toggle_mute(Shell& shell)
 		shell.volume_before_mute = back;
 		show_notice(shell, "取消静音", 1200);
 	}
+	update_volume_icon(shell);
 }
 
 void on_play_click(vgui_widget* widget, const vgui_event* event, void* user)
@@ -2570,6 +2557,7 @@ void on_volume_value(vgui_widget* widget, float value, void* user)
 		// 手动拖过音量后静音标记失效，否则再按 M 会跳回拖动前的旧值。
 		shell->muted = false;
 		shell->volume_before_mute = value / 100.0f;
+		update_volume_icon(*shell);
 	}
 }
 
@@ -5862,13 +5850,12 @@ void build_player_bar(vgui_context* ui, Shell& shell)
 	vgui_widget_set_gap(vol_box, 10.0f);
 	make_flat(vol_box);
 
-	// 音量：喇叭图标取代「音量」文字标签，与整排图标按钮保持一致。
-	vgui_widget* vol_icon = vgui_widget_add(vol_box, VGUI_IMAGE, nullptr);
-	vgui_widget_set_size(vol_icon, 18.0f, 18.0f);
-	vgui_image_set_texture(vol_icon, shell.icon_speaker);
-	vgui_image_set_tint(vol_icon, kMuted);
-	vgui_widget_set_border(vol_icon, kTransparent, 0.0f);
-	vgui_widget_set_input_enabled(vol_icon, 0);
+	// 音量：随档位切换的文本图标（静音/低/中/高），与左侧栏图标同表。
+	shell.volume_icon = add_label(vol_box, kSideGlyphs[kGlyphVolumeHigh],
+		16.0f, kMuted);
+	vgui_widget_set_size(shell.volume_icon, 18.0f, 0.0f);
+	vgui_widget_set_text_align(shell.volume_icon, 0.5f, 0.5f);
+	vgui_widget_set_input_enabled(shell.volume_icon, 0);
 	shell.volume = vgui_widget_add(vol_box, VGUI_SLIDER, nullptr);
 	vgui_widget_set_size(shell.volume, 110.0f, 20.0f);
 	vgui_widget_set_range(shell.volume, 0.0f, 100.0f);
@@ -5876,6 +5863,7 @@ void build_player_bar(vgui_context* ui, Shell& shell)
 	vgui_widget_set_value(shell.volume, 80.0f);
 	vgui_widget_set_accent(shell.volume, kAccent);
 	vgui_widget_on_value(shell.volume, on_volume_value, &shell);
+	update_volume_icon(shell);
 }
 
 // ---- 全屏歌词页（参考酷我音乐「歌词写真」）----
@@ -6526,6 +6514,7 @@ void reset_ui_refs(Shell& shell)
 	shell.time_cur = nullptr;
 	shell.time_total = nullptr;
 	shell.volume = nullptr;
+	shell.volume_icon = nullptr;
 	shell.prev_button = nullptr;
 	shell.next_button = nullptr;
 	shell.shuffle_button = nullptr;
@@ -6648,6 +6637,7 @@ void rebuild_ui(Shell& shell)
 			shell.audio->set_volume(0.0f);
 		}
 	}
+	update_volume_icon(shell);
 }
 
 // 启动恢复：队列 / 当前曲目 / 进度 / 音量 / 播放模式。
@@ -6677,6 +6667,7 @@ void restore_session(Shell& shell)
 	shell.volume_before_mute = volume;
 	if (shell.audio)
 		shell.audio->set_volume(s.muted ? 0.0f : volume);
+	update_volume_icon(shell);
 	if (shell.shuffle_on)
 		style_toggle(shell.shuffle_button, shell.shuffle_icon, true);
 	if (shell.repeat_mode != music::playback::RepeatMode::Off)
