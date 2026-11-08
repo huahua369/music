@@ -1764,18 +1764,33 @@ static void reopen_console_streams()
 // CRT 的 stdout/stderr——WINDOWS 子系统的 CRT 不初始化控制台流，
 // 但句柄继承仍然有效，这一步让「从终端重定向运行自测」的输出照常
 // 进入管道（bash/CI 场景）。
+// 句柄有效性探测：GetStdHandle 可能返回「非空但已失效」的值（VS 调试器
+// 启动 GUI 进程时的典型状态）。直接 _open_osfhandle+_close 会在调试器下
+// 触发 CloseHandle 的无效句柄异常（0xC0000008），先用 GetHandleInformation
+// 验证（该 API 失败只返回 false，不抛异常）。
+static bool handle_valid(HANDLE h)
+{
+	DWORD flags = 0;
+	return h && h != INVALID_HANDLE_VALUE &&
+		GetHandleInformation(h, &flags) != 0;
+}
+
 static bool reopen_stdout_to_pipe()
 {
 	HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
 	HANDLE err = GetStdHandle(STD_ERROR_HANDLE);
-	if (!out || out == INVALID_HANDLE_VALUE)
+	if (!handle_valid(out))
 		return false;
 	const int fd_out = _open_osfhandle(reinterpret_cast<intptr_t>(out), 0);
 	if (fd_out < 0)
 		return false;
-	_dup2(fd_out, 1);
+	if (_dup2(fd_out, 1) != 0)
+	{
+		_close(fd_out);
+		return false;
+	}
 	_close(fd_out);
-	if (err && err != INVALID_HANDLE_VALUE)
+	if (handle_valid(err))
 	{
 		const int fd_err = _open_osfhandle(reinterpret_cast<intptr_t>(err), 0);
 		if (fd_err >= 0)
