@@ -125,7 +125,7 @@ vgui_color pick(vgui_color dark, vgui_color light)
 struct NavRow
 {
 	vgui_widget* row   = nullptr;  // PANEL：点击目标 + 选中/悬停高亮
-	vgui_widget* icon  = nullptr;  // VGUI_IMAGE
+	vgui_widget* icon  = nullptr;  // 图标字形 VGUI_LABEL
 	vgui_widget* label = nullptr;  // VGUI_LABEL
 	vgui_color   text_base = 0;    // 常态文字色（悬停/取消悬停时用它还原）
 	vgui_color   icon_base = 0;    // 常态图标色
@@ -194,10 +194,9 @@ static void apply_app_icon(os_window* win)
 	}
 }
 
-// ---- 程序化字形（导航 + 播放控制，单色 + alpha，运行时由 tint 染色）----
+// ---- 程序化字形（播放控制，单色 + alpha，运行时由 tint 染色）----
 struct Shell;  // 前置声明：下方生成函数仅按引用使用 Shell
 enum class IconKind {
-	Home, Songs, Albums, Artists, List, Queue, Settings, Plus, Scan,
 	Shuffle, Prev, Play, Pause, Next, Repeat, Speaker, Back
 };
 
@@ -227,13 +226,6 @@ static float sd_box(float x, float y, float cx, float cy, float hx, float hy)
 	const float dy = std::fabs(y - cy) - hy;
 	const float ox = std::max(dx, 0.0f), oy = std::max(dy, 0.0f);
 	return std::hypot(ox, oy) + std::min(std::max(dx, dy), 0.0f);
-}
-static float sd_box_rot(float x, float y, float cx, float cy, float hx, float hy, float ang)
-{
-	const float c = std::cos(-ang), s = std::sin(-ang);
-	const float rx = (x - cx) * c - (y - cy) * s;
-	const float ry = (x - cx) * s + (y - cy) * c;
-	return sd_box(rx, ry, 0.0f, 0.0f, hx, hy);
 }
 static float sd_seg(float x, float y, float ax, float ay, float bx, float by, float r)
 {
@@ -271,85 +263,6 @@ static vgui_texture* make_glyph_icon(vgui_context* ui, IconKind kind)
 			float d = 1e9f;
 			switch (kind)
 			{
-			case IconKind::Home: {
-				const float roof = sd_triangle(fx, fy, 3.0f, 11.0f, 12.0f, 3.0f, 21.0f, 11.0f);
-				const float body = sd_box(fx, fy, 12.0f, 16.5f, 7.0f, 6.5f);
-				d = std::min(roof, body);
-				if (sd_box(fx, fy, 12.0f, 19.0f, 2.2f, 3.5f) < 0.0f)  // 门（镂空）
-					d = 1e9f;
-				break;
-			}
-			case IconKind::Songs: {
-				const float head = sd_circle(fx, fy, 8.0f, 17.5f, 3.2f);
-				const float stem = sd_seg(fx, fy, 10.6f, 17.0f, 10.6f, 5.0f, 1.2f);
-				const float flag = sd_triangle(fx, fy, 10.6f, 5.0f, 15.5f, 7.6f, 10.6f, 9.6f);
-				d = std::min({ head, stem, flag });
-				break;
-			}
-			case IconKind::Albums: {
-				if (sd_circle(fx, fy, 12.0f, 12.0f, 6.4f) < 0.0f)
-					d = 1e9f;  // 内圈镂空
-				else
-					d = sd_circle(fx, fy, 12.0f, 12.0f, 9.0f);  // 外圈
-				if (sd_circle(fx, fy, 12.0f, 12.0f, 1.5f) < 0.0f)
-					d = sd_circle(fx, fy, 12.0f, 12.0f, 1.5f);  // 中心圆点
-				break;
-			}
-			case IconKind::Artists: {
-				const float head = sd_circle(fx, fy, 12.0f, 8.5f, 3.4f);
-				float body = sd_circle(fx, fy, 12.0f, 21.0f, 6.6f);
-				if (fy > 16.0f)
-					body = 1e9f;  // 只取肩膀上半
-				d = std::min(head, body);
-				break;
-			}
-			case IconKind::List: {
-				const float l1 = sd_box(fx, fy, 12.0f, 7.0f, 9.0f, 1.4f);
-				const float l2 = sd_box(fx, fy, 12.0f, 12.0f, 9.0f, 1.4f);
-				const float l3 = sd_box(fx, fy, 12.0f, 17.0f, 9.0f, 1.4f);
-				d = std::min({ l1, l2, l3 });
-				break;
-			}
-			case IconKind::Queue: {
-				const float l1 = sd_box(fx, fy, 14.0f, 7.0f, 7.0f, 1.4f);
-				const float l2 = sd_box(fx, fy, 14.0f, 12.0f, 7.0f, 1.4f);
-				const float l3 = sd_box(fx, fy, 14.0f, 17.0f, 7.0f, 1.4f);
-				const float tri = sd_triangle(fx, fy, 4.0f, 5.0f, 4.0f, 19.0f, 11.0f, 12.0f);
-				d = std::min({ l1, l2, l3, tri });
-				break;
-			}
-			case IconKind::Settings: {
-				if (sd_circle(fx, fy, 12.0f, 12.0f, 5.0f) < 0.0f)
-					d = 1e9f;  // 内孔
-				else
-					d = sd_circle(fx, fy, 12.0f, 12.0f, 8.0f);  // 外环
-				float tooth = 1e9f;
-				for (int i = 0; i < 8; ++i)
-				{
-					const float ang = i * 3.14159265f / 4.0f;
-					tooth = std::min(tooth, sd_box_rot(fx, fy,
-						12.0f + 9.4f * std::cos(ang), 12.0f + 9.4f * std::sin(ang),
-						2.2f, 1.4f, ang));
-				}
-				d = std::min(d, tooth);
-				break;
-			}
-			case IconKind::Plus: {
-				const float v = sd_box(fx, fy, 12.0f, 12.0f, 1.6f, 7.0f);
-				const float h = sd_box(fx, fy, 12.0f, 12.0f, 7.0f, 1.6f);
-				d = std::min(v, h);
-				break;
-			}
-			case IconKind::Scan: {
-				// 放大镜：环 + 45° 右下柄，代表「扫描曲库」。
-				if (sd_circle(fx, fy, 10.0f, 10.0f, 4.4f) < 0.0f)
-					d = 1e9f;  // 内孔
-				else
-					d = sd_circle(fx, fy, 10.0f, 10.0f, 6.6f);  // 镜片环
-				const float handle = sd_seg(fx, fy, 14.8f, 14.8f, 19.4f, 19.4f, 1.7f);
-				d = std::min(d, handle);
-				break;
-			}
 			case IconKind::Shuffle: {
 				// 两条交叉折线 + 右端箭头（上下各一），经典 shuffle 轮廓。
 				const float p1 = std::min({
@@ -436,22 +349,11 @@ static vgui_texture* make_glyph_icon(vgui_context* ui, IconKind kind)
 }
 
 // ---- 矢量字形绘制（离屏烘焙用）----
-// 与 make_glyph_icon 的 SDF 形状一一对应：circle/box/seg/triangle 直接
-// 映射为 ovg 图元（圆环 = 中径描边、镂空 = EVEN_ODD 双矩形、圆弧 =
-// arc+close）。坐标按 s = size/24 缩放，白色填充，运行时由 tint 染色。
+// 播放栏图标形状：box/seg/triangle 直接映射为 ovg 图元（圆环 = 中径
+// 描边、圆弧 = arc+stroke）。坐标按 s = size/24 缩放，白色填充，运行时
+// 由 tint 染色。
 static void draw_glyph_vector(ovg_ctx_cb* cb, rvg_t* vg, IconKind kind, float s)
 {
-	auto circle = [&](float cx, float cy, float r)
-	{
-		cb->circle(vg, cx * s, cy * s, r * s);
-		cb->fill(vg);
-	};
-	auto ring = [&](float cx, float cy, float r_mid, float w)
-	{
-		cb->circle(vg, cx * s, cy * s, r_mid * s);
-		cb->set_line_width(vg, w * s);
-		cb->stroke(vg);
-	};
 	auto box = [&](float cx, float cy, float hw, float hh)
 	{
 		cb->rectangle(vg, (cx - hw) * s, (cy - hh) * s,
@@ -473,18 +375,6 @@ static void draw_glyph_vector(ovg_ctx_cb* cb, rvg_t* vg, IconKind kind, float s)
 		cb->close_path(vg);
 		cb->fill(vg);
 	};
-	auto box_rot = [&](float cx, float cy, float hw, float hh, float ang)
-	{
-		const float cs = std::cos(ang) * s, si = std::sin(ang) * s;
-		const float px = cx * s, py = cy * s;
-		const float a = hw * s, b = hh * s;
-		cb->move_to(vg, px - cs * a - si * b, py - si * a + cs * b);
-		cb->line_to(vg, px + cs * a - si * b, py + si * a + cs * b);
-		cb->line_to(vg, px + cs * a + si * b, py + si * a - cs * b);
-		cb->line_to(vg, px - cs * a + si * b, py - si * a - cs * b);
-		cb->close_path(vg);
-		cb->fill(vg);
-	};
 
 	cb->set_source_rgba(vg, 1, 1, 1, 1);
 	cb->set_line_cap(vg, VG_LINE_CAP_ROUND);
@@ -492,62 +382,6 @@ static void draw_glyph_vector(ovg_ctx_cb* cb, rvg_t* vg, IconKind kind, float s)
 
 	switch (kind)
 	{
-	case IconKind::Home:
-		tri(3.0f, 11.0f, 12.0f, 3.0f, 21.0f, 11.0f);
-		// 主体 + 门：EVEN_ODD 双矩形抠出门洞
-		cb->set_fill_rule(vg, VG_FILL_RULE_EVEN_ODD);
-		cb->rectangle(vg, 5.0f * s, 10.0f * s, 14.0f * s, 13.0f * s);
-		cb->rectangle(vg, 9.8f * s, 15.5f * s, 4.4f * s, 7.0f * s);
-		cb->fill(vg);
-		cb->set_fill_rule(vg, VG_FILL_RULE_NON_ZERO);
-		break;
-	case IconKind::Songs:
-		circle(8.0f, 17.5f, 3.2f);
-		seg(10.6f, 17.0f, 10.6f, 5.0f, 1.2f);
-		tri(10.6f, 5.0f, 15.5f, 7.6f, 10.6f, 9.6f);
-		break;
-	case IconKind::Albums:
-		ring(12.0f, 12.0f, 7.7f, 2.6f);
-		circle(12.0f, 12.0f, 1.5f);
-		break;
-	case IconKind::Artists:
-		circle(12.0f, 8.5f, 3.4f);
-		// 肩膀：圆的上半（y<16），用弧 + 弦闭合
-		cb->circle(vg, 12.0f * s, 21.0f * s, 6.6f * s);
-		cb->set_line_width(vg, 0.0f);
-		cb->arc(vg, 12.0f * s, 21.0f * s, 6.6f * s,
-			-2.28f, -0.86f);
-		cb->close_path(vg);
-		cb->fill(vg);
-		break;
-	case IconKind::List:
-		box(12.0f, 7.0f, 9.0f, 1.4f);
-		box(12.0f, 12.0f, 9.0f, 1.4f);
-		box(12.0f, 17.0f, 9.0f, 1.4f);
-		break;
-	case IconKind::Queue:
-		box(14.0f, 7.0f, 7.0f, 1.4f);
-		box(14.0f, 12.0f, 7.0f, 1.4f);
-		box(14.0f, 17.0f, 7.0f, 1.4f);
-		tri(4.0f, 5.0f, 4.0f, 19.0f, 11.0f, 12.0f);
-		break;
-	case IconKind::Settings:
-		ring(12.0f, 12.0f, 6.5f, 3.0f);
-		for (int i = 0; i < 8; ++i)
-		{
-			const float ang = i * 3.14159265f / 4.0f;
-			box_rot(12.0f + 9.4f * std::cos(ang),
-				12.0f + 9.4f * std::sin(ang), 2.2f, 1.4f, ang);
-		}
-		break;
-	case IconKind::Plus:
-		box(12.0f, 12.0f, 1.6f, 7.0f);
-		box(12.0f, 12.0f, 7.0f, 1.6f);
-		break;
-	case IconKind::Scan:
-		ring(10.0f, 10.0f, 5.5f, 2.2f);
-		seg(14.8f, 14.8f, 19.4f, 19.4f, 1.7f);
-		break;
 	case IconKind::Shuffle:
 		seg(3.0f, 7.0f, 8.0f, 7.0f, 1.3f);
 		seg(8.0f, 7.0f, 15.0f, 17.0f, 1.3f);
@@ -786,6 +620,25 @@ const Page kNavPages[kNavCount] = {
 const char* kNavLabels[kNavCount] = {
 	"首页", "歌曲", "专辑", "艺术家", "歌单", "队列", "设置", "扫描结果"
 };
+// 左侧栏图标字形：与 kNavLabels 同序，末项供「新建歌单」。
+enum NavGlyph {
+	kGlyphHome, kGlyphSongs, kGlyphAlbums, kGlyphArtists,
+	kGlyphPlaylists, kGlyphQueue, kGlyphSettings, kGlyphScan,
+	kGlyphNewPlaylist, kGlyphCount
+};
+static_assert(kGlyphScan + 1 == kNavCount, "kNavLabels 与图标表顺序不一致");
+const char* kSideGlyphs[kGlyphCount] = {
+	"🏠",   // 首页
+	"🎼",   // 歌曲
+	"📜",   // 专辑
+	"👤",  // 艺术家
+	"🎹",   // 歌单
+	"🎶",   // 队列♫
+	"⚙",   // 设置
+	"🔍",  // 扫描结果
+	"+",   // 新建歌单
+	"🔇","🔈","🔉","🔊",//静音，低音量，中音量，高音量
+};
 
 // ---- 前向声明（匿名命名空间内，解决定义顺序）----
 struct Shell;
@@ -947,8 +800,8 @@ vgui_widget* add_section_label(vgui_widget* parent, const char* text)
 }
 
 // 一行导航 = PANEL(行布局) + 图标 + 文本。
-// 子控件关闭输入，让点击直接命中 PANEL（否则 hit-test 会停在 IMAGE/LABEL 上）。
-NavRow add_nav_row(vgui_widget* parent, const char* text, vgui_texture* icon,
+// 子控件关闭输入，让点击直接命中 PANEL（否则 hit-test 会停在 LABEL 上）。
+NavRow add_nav_row(vgui_widget* parent, const char* text, const char* glyph,
 	vgui_color text_color, vgui_color icon_color)
 {
 	NavRow r;
@@ -965,16 +818,11 @@ NavRow add_nav_row(vgui_widget* parent, const char* text, vgui_texture* icon,
 	vgui_widget_set_background(r.row, kTransparent);
 	vgui_widget_set_border(r.row, kTransparent, 0.0f);
 
-	if (icon)
-	{
-		r.icon = vgui_widget_add(r.row, VGUI_IMAGE, nullptr);
-		vgui_widget_set_size(r.icon, 18.0f, 18.0f);
-		vgui_image_set_texture(r.icon, icon);
-		vgui_image_set_tint(r.icon, icon_color);
-		// VGUI_IMAGE 默认带 theme.panel_border，会在图标外画一个小方框。
-		vgui_widget_set_border(r.icon, kTransparent, 0.0f);
-		vgui_widget_set_input_enabled(r.icon, 0);
-	}
+	// 图标字形占满 18px 槽位，各行文本缩进一致。
+	r.icon = add_label(r.row, glyph, 16.0f, icon_color);
+	vgui_widget_set_size(r.icon, 18.0f, 0.0f);
+	vgui_widget_set_text_align(r.icon, 0.5f, 0.5f);
+	vgui_widget_set_input_enabled(r.icon, 0);
 
 	r.label = add_label(r.row, text, 14.0f, text_color);
 	vgui_widget_set_grow(r.label, 1.0f);
@@ -1111,9 +959,7 @@ struct Shell {
 	std::vector<NavRow> extra_rows;
 
 	// 程序化字形纹理（创建一次，跨页面切换复用，不随控件销毁）。
-	vgui_texture* nav_icons[kNavCount] = {};
-	vgui_texture* playlist_icon = nullptr;
-	vgui_texture* new_icon = nullptr;
+	// 侧边栏图标全部走文本字形，这里只剩播放栏/歌词页用到的图标。
 	vgui_texture* icon_shuffle = nullptr;
 	vgui_texture* icon_prev = nullptr;
 	vgui_texture* icon_play = nullptr;
@@ -1453,17 +1299,6 @@ static void create_icons(Shell& shell, vgui_context* ui, ovg_ctx_cb* cb,
 	{
 		return bake_glyph_icon(ui, cb, vgctx, kind, icon_targets);
 	};
-	shell.nav_icons[0] = bake(IconKind::Home);
-	shell.nav_icons[1] = bake(IconKind::Songs);
-	shell.nav_icons[2] = bake(IconKind::Albums);
-	shell.nav_icons[3] = bake(IconKind::Artists);
-	shell.nav_icons[4] = bake(IconKind::List);
-	shell.nav_icons[5] = bake(IconKind::Queue);
-	shell.nav_icons[6] = bake(IconKind::Settings);
-	shell.nav_icons[7] = bake(IconKind::Scan);
-	shell.playlist_icon = bake(IconKind::List);
-	shell.new_icon = bake(IconKind::Plus);
-
 	shell.icon_shuffle = bake(IconKind::Shuffle);
 	shell.icon_prev = bake(IconKind::Prev);
 	shell.icon_play = bake(IconKind::Play);
@@ -2785,7 +2620,7 @@ void style_nav_row(const NavRow& r, bool active, bool hovered)
 	vgui_widget_set_background(r.row, bg);
 	vgui_widget_set_text_color(r.label, text);
 	if (r.icon)
-		vgui_image_set_tint(r.icon, icon);
+		vgui_widget_set_text_color(r.icon, icon);
 }
 
 void set_active_nav(Shell& shell)
@@ -5805,7 +5640,8 @@ void build_sidebar_into(vgui_widget* body, Shell& shell)
 	add_section_label(side, "音乐库");
 	for (int i = 0; i < kNavCount; ++i)
 	{
-		NavRow r = add_nav_row(side, kNavLabels[i], shell.nav_icons[i], kText, kMuted);
+		NavRow r = add_nav_row(side, kNavLabels[i], kSideGlyphs[i],
+			kText, kMuted);
 		r.action = 0;
 		r.page = i;
 		vgui_widget_on_event(r.row, on_side_row_event, &shell);
@@ -5819,7 +5655,7 @@ void build_sidebar_into(vgui_widget* body, Shell& shell)
 		if (shown_playlists++ >= 6)
 			break;   // 侧边栏高度有限，完整列表在歌单页
 		NavRow r = add_nav_row(side, pl.name.c_str(),
-			shell.playlist_icon, kText, kMuted);
+			kSideGlyphs[kGlyphPlaylists], kText, kMuted);
 		r.action = 1;
 		r.playlist_id = pl.id;
 		vgui_widget_on_event(r.row, on_side_row_event, &shell);
@@ -5833,7 +5669,8 @@ void build_sidebar_into(vgui_widget* body, Shell& shell)
 	vgui_widget_set_border(spacer, kTransparent, 0.0f);
 
 	// “+ 新建歌单”：描边按钮，图标与文本同上方导航行左对齐（文本不再自带 "+"）。
-	NavRow new_pl = add_nav_row(side, "新建歌单", shell.new_icon, kAccent, kAccent);
+	NavRow new_pl = add_nav_row(side, "新建歌单",
+		kSideGlyphs[kGlyphNewPlaylist], kAccent, kAccent);
 	vgui_widget_set_border(new_pl.row, kAccent, 1.0f);
 	new_pl.action = 2;
 	vgui_widget_on_event(new_pl.row, on_side_row_event, &shell);
@@ -5906,7 +5743,7 @@ void build_player_bar(vgui_context* ui, Shell& shell)
 	// 无封面占位用文本 ♪（字体矢量，字号 = 矩形三分之一，与歌词页同
 	// 比例）；有真实封面时文本隐藏、图片铺满。可见性由 refresh_player
 	// 按封面有无切换（vgui 布局对隐藏控件不占空间）。
-	shell.player_note = add_label(cover, "♪", 52.0f / 2.0f, kAccent);
+	shell.player_note = add_label(cover, "♪", round(52.0f * 0.80f), kAccent);
 	vgui_widget_set_input_enabled(shell.player_note, 0);
 	shell.player_cover = vgui_widget_add(cover, VGUI_IMAGE, nullptr);
 	vgui_widget_set_size(shell.player_cover, 52.0f, 52.0f);
@@ -6546,7 +6383,7 @@ void build_lyrics_layout(vgui_context* ui, Shell& shell)
 	// 字号 = 封面矩形（260px）的三分之一；有真实封面时文本隐藏、图片铺满。
 	// 可见性由 update_lyrics 按封面有无切换（隐藏控件不占布局空间）。
 	vgui_widget_set_size(shell.lyrics_cover, 260.0f, 260.0f);
-	shell.lyrics_note = add_label(cover_box, "♪", 260.0f / 2.0f, kAccent);
+	shell.lyrics_note = add_label(cover_box, "♪", round(260.0f / 2.0f), kAccent);
 	vgui_widget_set_input_enabled(shell.lyrics_note, 0);
 	vgui_widget_set_visible(shell.lyrics_cover, 0);
 	vgui_widget_set_rounding(shell.lyrics_cover, 20.0f);
@@ -7260,7 +7097,7 @@ bool VguiHost::create(const char* title, int width, int height)
 	self.app->set_msaa_samples(8);
 
 	self.fonts = new_font_family(self.app->font_ctx,
-		"Microsoft YaHei UI,Microsoft YaHei,Segoe UI,Tahoma,Arial", nullptr);
+		"Microsoft YaHei UI,Microsoft YaHei,Segoe UI Emoji,Segoe UI,Tahoma,Arial,Segoe UI Symbol", nullptr);
 
 	self.commands = new_ctx_cb();
 	if (self.commands)
