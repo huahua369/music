@@ -1426,13 +1426,25 @@ static void trim_cover_textures(Shell& shell)
 
 // 创建一次全部字形纹理（白字 + alpha，运行时由 image tint 染色）。
 // 纹理随进程生命周期存活，跨页面切换复用，不随控件销毁。
+// 离屏烘焙的图标目标：随进程生命周期存活，但退出时必须显式销毁——
+// 否则 Vulkan/验证层会报一批 VkImage 未释放（VG-ui 沉默不管理它们的
+// 生命周期，vgui_texture 只是借用其颜色附件）。
+static std::vector<vgui_render_target*> icon_targets;
+
+static void destroy_icon_targets()
+{
+	for (auto* rt : icon_targets)
+		vgui_render_target_destroy(rt);
+	icon_targets.clear();
+}
+
 static void create_icons(Shell& shell, vgui_context* ui, ovg_ctx_cb* cb,
 	vgpu_ctx_t* vgctx)
 {
 	// 图标改为离屏矢量烘焙（vgui_render_target）：矢量命令 → 离屏渲染 →
 	// 纹理，48×48（2× 逻辑尺寸）覆盖 200% DPI，任意缩放锐利。
 	// 烘焙目标随进程生命周期存活（与字形纹理同寿命）；失败回退 CPU 光栅化。
-	static std::vector<vgui_render_target*> icon_targets;
+	// （icon_targets 已提升为文件级静态，见 destroy_icon_targets）
 	auto bake = [&](IconKind kind) -> vgui_texture*
 	{
 		return bake_glyph_icon(ui, cb, vgctx, kind, icon_targets);
@@ -6790,6 +6802,47 @@ struct VguiHost::Impl {
 	// 托盘菜单项回调载荷（命令编号），随托盘销毁回收。
 	std::vector<std::unique_ptr<int>> tray_targets;
 
+	// SMTC：首次真实运行时注册到系统媒体面板；逐条执行面板/媒体键命令。
+	// 每帧与最小化路径都会调用。
+	void smtc_tick()
+	{
+		Shell& shell = this->shell;
+		if (!shell.smtc_ready && shell.persist_enabled && window &&
+			window->window)
+		{
+			void* hwnd = SDL_GetPointerProperty(
+				SDL_GetWindowProperties(window->window),
+				SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr);
+			shell.smtc_ready = shell.smtc.init(hwnd);
+		}
+		vgui_event ev{};
+		ev.type = VGUI_EVENT_CLICK;
+		for (;;)
+		{
+			const int cmd = shell.smtc.pop_command();
+			if (cmd == 0)
+				break;
+			switch (cmd)
+			{
+			case 1:   // 播放
+			{
+				const auto st = audio.snapshot();
+				if (st.state == music::audio::PlayerState::Paused)
+					audio.resume();
+				else if (st.state != music::audio::PlayerState::Playing &&
+					!shell.queue.empty())
+					play_queue_index(shell, shell.queue.current_index());
+				break;
+			}
+			case 2: audio.pause(); break;
+			case 3: audio.stop(); break;
+			case 4: on_next_click(nullptr, &ev, &shell); break;
+			case 5: on_prev_click(nullptr, &ev, &shell); break;
+			default: break;
+			}
+		}
+	}
+
 	// 托盘菜单命令（SDL_tray 回调在主线程触发）：
 	// 0=播放/暂停 1=上一首 2=下一首 3=退出
 	void handle_tray_command(int cmd)
@@ -6985,6 +7038,10 @@ struct VguiHost::Impl {
 			return;
 
 		app->wait_gpu();
+		// 离屏烘焙的图标目标：GPU 空闲后、UI 上下文销毁前显式释放
+		// （目标内部引用 owner context，必须在 vgui_destroy 之前销毁；
+		// 不销毁则验证层报 VkImage 泄漏）。
+		destroy_icon_targets();
 		if (ui)
 		{
 			if (window && window->viewport)
@@ -6992,6 +7049,7 @@ struct VguiHost::Impl {
 			vgui_destroy(ui);
 			ui = nullptr;
 		}
+		
 		if (fonts)
 		{
 			delete_font_family(fonts);
@@ -7027,6 +7085,18 @@ struct VguiHost::Impl {
 		}
 
 		vg_fbo_t* fbo = &window->fbo;
+
+		// 最小化：交换链获取会阻塞/失败，跳过本帧绘制；但自动换歌、睡眠
+		// 定时、SMTC 等播放逻辑必须继续跑，否则最小化听歌到曲末就停摆。
+		if ((SDL_GetWindowFlags(window->window) & SDL_WINDOW_MINIMIZED) != 0)
+		{
+			refresh_player(shell);
+			smtc_tick();
+			tick_sleep_timer(shell, audio.snapshot());
+			SDL_Delay(30);   // 最小化下 30ms 一拍，避免空转烧 CPU
+			return;
+		}
+
 		if (!vgpu_acquire_swapchain(app->vgctx, fbo, 1, true))
 			return;
 
@@ -7094,43 +7164,7 @@ struct VguiHost::Impl {
 				rebuild_content(shell);
 		}
 		refresh_player(shell);
-		// SMTC：首次真实运行时注册到系统媒体面板（无头测试 persist 关闭不注册）。
-		if (!shell.smtc_ready && shell.persist_enabled && window && window->window)
-		{
-			void* hwnd = SDL_GetPointerProperty(
-				SDL_GetWindowProperties(window->window),
-				SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr);
-			shell.smtc_ready = shell.smtc.init(hwnd);
-		}
-		// 面板按钮（含键盘媒体键）命令：线程池线程投递，这里逐条执行。
-		{
-			vgui_event ev{};
-			ev.type = VGUI_EVENT_CLICK;
-			for (;;)
-			{
-				const int cmd = shell.smtc.pop_command();
-				if (cmd == 0)
-					break;
-				switch (cmd)
-				{
-				case 1:   // 播放
-				{
-					const auto st = audio.snapshot();
-					if (st.state == music::audio::PlayerState::Paused)
-						audio.resume();
-					else if (st.state != music::audio::PlayerState::Playing &&
-						!shell.queue.empty())
-						play_queue_index(shell, shell.queue.current_index());
-					break;
-				}
-				case 2: audio.pause(); break;
-				case 3: audio.stop(); break;
-				case 4: on_next_click(nullptr, &ev, &shell); break;
-				case 5: on_prev_click(nullptr, &ev, &shell); break;
-				default: break;
-				}
-			}
-		}
+		smtc_tick();
 		// 睡眠定时：到点前淡出、到点暂停；设置页可见时刷新剩余时间标签。
 		if (shell.sleep_timer_on)
 		{
