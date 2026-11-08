@@ -9,7 +9,7 @@ if (POLICY CMP0141)
   set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT "$<IF:$<AND:$<C_COMPILER_ID:MSVC>,$<CXX_COMPILER_ID:MSVC>>,$<$<CONFIG:Debug,RelWithDebInfo>:EditAndContinue>,$<$<CONFIG:Debug,RelWithDebInfo>:ProgramDatabase>>")
 endif()
 
-project(music VERSION 0.1.0 LANGUAGES C CXX)
+project(music VERSION 0.2.0 LANGUAGES C CXX)
 
 # exe 图标需要 RC 编译器（MSVC 下由 Windows SDK 的 rc.exe 提供）。
 if(WIN32)
