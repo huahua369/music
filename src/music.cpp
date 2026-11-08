@@ -1903,9 +1903,16 @@ int run_player(const std::vector<std::string>& args)
 	// ---- 单实例（M6）----
 	// 已有实例在跑：把要打开的文件经 WM_COPYDATA 转交给它、把它的窗口
 	// 拉到前台，然后退出。互斥量故意持有到进程结束（不释放）。
-	const wchar_t* kSingleInstanceMutex = L"Local\music-player-instance";
-	HANDLE single_instance = CreateMutexW(nullptr, TRUE, kSingleInstanceMutex);
-	if (single_instance && GetLastError() == ERROR_ALREADY_EXISTS)
+	// 注意两个坑：①互斥量名的反斜杠必须写成 \\（"\m" 是无效转义，会被
+	// 静默降级成错误的名字）；②不能用 bInitialOwner=TRUE + GetLastError
+	// 判定——GetLastError 可能残留前面调用留下的 ERROR_ALREADY_EXISTS
+	//（每次 GUI 启动都误判成已有实例而静默退出）。正确姿势：
+	// bInitialOwner=FALSE 创建 + WaitForSingleObject(0) 确定性测试所有权。
+	const wchar_t* kSingleInstanceMutex = L"Local\\music-player-instance";
+	HANDLE single_instance = CreateMutexW(nullptr, FALSE, kSingleInstanceMutex);
+	const bool already_running = single_instance &&
+		WaitForSingleObject(single_instance, 0) == WAIT_TIMEOUT;
+	if (already_running)
 	{
 		const HWND existing = ::FindWindowW(nullptr,
 			L"music —" " 本地音乐播放器");

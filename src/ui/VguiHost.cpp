@@ -610,33 +610,63 @@ static vgui_texture* bake_glyph_icon(vgui_context* ui, ovg_ctx_cb* cb,
 	vgpu_ctx_t* vgctx, IconKind kind,
 	std::vector<vgui_render_target*>& keep)
 {
+	// 4× 超采样烘焙 + GPU 线性缩小到最终尺寸：离屏 pass 无 MSAA，直接
+	// 渲 48px 会硬锯齿；4× 渲染再缩小等效 4×MSAA 的平滑度。
 	constexpr int N = 48;
-	vgui_render_target_desc desc{};
-	vgui_render_target_desc_default(&desc);
-	desc.width = N;
-	desc.height = N;
-	vgui_render_target* rt = vgui_render_target_create(ui, vgctx, cb, &desc);
-	if (!rt)
+	constexpr int SS = N * 4;   // 192
+
+	// 超采样目标
+	vgui_render_target_desc ss_desc{};
+	vgui_render_target_desc_default(&ss_desc);
+	ss_desc.width = SS;
+	ss_desc.height = SS;
+	vgui_render_target* ss_rt = vgui_render_target_create(ui, vgctx, cb, &ss_desc);
+	if (!ss_rt)
 		return make_glyph_icon(ui, kind);
+
+	// 最终尺寸目标（color_tex 同样是 SAMPLER|COLOR_TARGET，可作 blit 目标）
+	vgui_render_target_desc out_desc{};
+	vgui_render_target_desc_default(&out_desc);
+	out_desc.width = N;
+	out_desc.height = N;
+	vgui_render_target* out_rt = vgui_render_target_create(ui, vgctx, cb, &out_desc);
 
 	struct BakeCtx { IconKind kind; };
 	BakeCtx ctx{ kind };
 	// submit = record + 独立 vgpu_render_frame：静态烘焙专用（create 阶段
 	// 没有其它 pass 在飞）。回调在 submit 内同步执行，栈上 ctx 安全。
-	if (vgui_render_target_submit(rt, [](void* ud, ovg_ctx_cb* cb2,
-		rvg_t* vg, int w, int h)
+	const bool baked = vgui_render_target_submit(ss_rt,
+		[](void* ud, ovg_ctx_cb* cb2, rvg_t* vg, int w, int h)
 	{
 		auto* bc = static_cast<BakeCtx*>(ud);
 		draw_glyph_vector(cb2, vg, bc->kind,
 			static_cast<float>(w) / 24.0f);
 		(void)h;
-	}, &ctx) != 0)
+	}, &ctx) != 0;
+
+	vgui_texture* result = nullptr;
+	if (baked && out_rt)
 	{
-		vgui_render_target_destroy(rt);
+		// GPU 线性缩小：超采样纹理 → 最终纹理（独立命令缓冲 + 提交，
+		// 与应用的帧管线互不干扰）。
+		vgpu_blit_texture(vgctx,
+			vgui_render_target_native_texture(out_rt), N, N,
+			vgui_render_target_native_texture(ss_rt), SS, SS);
+		result = vgui_render_target_texture(out_rt);
+	}
+	keep.push_back(ss_rt);
+	if (out_rt)
+		keep.push_back(out_rt);
+	if (!result)
+	{
+		keep.pop_back();
+		keep.pop_back();
+		vgui_render_target_destroy(ss_rt);
+		if (out_rt)
+			vgui_render_target_destroy(out_rt);
 		return make_glyph_icon(ui, kind);
 	}
-	keep.push_back(rt);
-	return vgui_render_target_texture(rt);
+	return result;
 }
 
 // 「无封面」占位：字体渲染的 ♪（GDI 光栅化 Segoe UI Symbol 的矢量字形）。
