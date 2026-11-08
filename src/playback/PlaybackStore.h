@@ -144,6 +144,9 @@ public:
 	// 歌词频谱「中央对称」样式（低频居中，中间高两边低）。
 	bool spectrum_centered() const { return spectrum_centered_; }
 	void set_spectrum_centered(bool on) { spectrum_centered_ = on; }
+	// 歌词频谱「流光变换」配色（彩虹色相随位置与时间流动）。
+	bool spectrum_flow() const { return spectrum_flow_; }
+	void set_spectrum_flow(bool on) { spectrum_flow_ = on; }
 
 	// ---- 均衡器 ----
 	// 只更新内存；由帧循环的 5 秒节流写盘与退出强制写盘带走（滑杆拖动
@@ -172,6 +175,7 @@ private:
 	bool reduce_animations_ = false;
 	bool rg_enabled_ = false;
 	bool spectrum_centered_ = false;
+	bool spectrum_flow_ = false;
 	bool loaded_ = false;
 };
 

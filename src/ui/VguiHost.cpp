@@ -1218,6 +1218,8 @@ struct Shell {
 	bool rg_enabled = false;
 	// 歌词频谱「中央对称」样式（低频居中、中间高两边低）。
 	bool spectrum_centered = false;
+	// 歌词频谱「流光变换」配色（色相随位置与时间流动）。
+	bool spectrum_flow = false;
 
 	// ---- 系统集成（M6）----
 	bool sleep_guard_active = false;   // 播放中阻止系统休眠（状态变化才调 API）
@@ -5232,6 +5234,19 @@ void on_spectrum_centered_value(vgui_widget* widget, float value, void* user)
 		: "频谱样式：线性", 2000);
 }
 
+void on_spectrum_flow_value(vgui_widget* widget, float value, void* user)
+{
+	(void)widget;
+	auto* shell = static_cast<Shell*>(user);
+	if (!shell)
+		return;
+	shell->spectrum_flow = value > 0.5f;
+	shell->store.set_spectrum_flow(shell->spectrum_flow);
+	shell->store.save();
+	show_notice(*shell, shell->spectrum_flow ? "频谱配色：流光变换"
+		: "频谱配色：主题渐变", 2000);
+}
+
 void on_reduce_animations_value(vgui_widget* widget, float value, void* user)
 {
 	(void)widget;
@@ -5535,6 +5550,8 @@ void build_settings(Shell& shell)
 	}
 	add_switch_row(appear, "歌词频谱中央对称（中间高两边低）",
 		shell.spectrum_centered, on_spectrum_centered_value, &shell, false);
+	add_switch_row(appear, "歌词频谱流光变换（彩虹流动）",
+		shell.spectrum_flow, on_spectrum_flow_value, &shell, false);
 	add_switch_row(appear, "减少动画（悬停/勾选不再过渡）", shell.reduce_animations,
 		on_reduce_animations_value, &shell, false);
 
@@ -6337,6 +6354,22 @@ void draw_spectrum(vgui_widget*, ovg_ctx_cb* cb, rvg_t* vg,
 		return Rgb{ a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t,
 			a.b + (b.b - a.b) * t };
 	};
+	// HSV → RGB（流光变换用）；h 按 1.0 取模循环。
+	auto hsv = [](float h, float sat, float v) -> Rgb
+	{
+		h -= std::floor(h);
+		const float c = v * sat;
+		const float x = c * (1.0f - std::fabs(std::fmod(h * 6.0f, 2.0f) - 1.0f));
+		const float m = v - c;
+		float r = 0.0f, g = 0.0f, b = 0.0f;
+		if (h < 1.0f / 6.0f)      { r = c; g = x; }
+		else if (h < 2.0f / 6.0f) { r = x; g = c; }
+		else if (h < 0.5f)        { g = c; b = x; }
+		else if (h < 2.0f / 3.0f) { g = x; b = c; }
+		else if (h < 5.0f / 6.0f) { r = x; b = c; }
+		else                      { r = c; b = x; }
+		return Rgb{ r + m, g + m, b + m };
+	};
 
 	const float pad_x = 28.0f;
 	const float usable = w - 2.0f * pad_x;
@@ -6383,8 +6416,17 @@ void draw_spectrum(vgui_widget*, ovg_ctx_cb* cb, rvg_t* vg,
 				? static_cast<std::size_t>(band_t * static_cast<float>(kBands - 1) + 0.5f)
 				: 0);
 		const float t = band_t;
-		const Rgb col = t < 0.5f ? mix(low, mid, t * 2.0f)
+		Rgb col = t < 0.5f ? mix(low, mid, t * 2.0f)
 			: mix(mid, high, (t - 0.5f) * 2.0f);
+		// 流光变换：色相随频段位置与时间流动（彩虹波，每秒 12% 相位）。
+		if (shell.spectrum_flow)
+		{
+			const float seconds =
+				static_cast<float>(SDL_GetTicks() % 1'200'000) / 1000.0f;
+			const float hue = std::fmod(
+				band_t * 0.55f + seconds * 0.12f + 0.58f, 1.0f);
+			col = hsv(hue, 0.82f, 1.0f);
+		}
 
 		// 轻微 gamma 让中低能量的层次更明显，纯音乐/静音仍归零。
 		const float v = std::pow(std::clamp(
@@ -7257,6 +7299,7 @@ bool VguiHost::create(const char* title, int width, int height)
 		self.shell.reduce_animations = self.shell.store.reduce_animations();
 		self.shell.rg_enabled = self.shell.store.rg_enabled();
 		self.shell.spectrum_centered = self.shell.store.spectrum_centered();
+		self.shell.spectrum_flow = self.shell.store.spectrum_flow();
 	}
 
 	// 窗口直接以保存的尺寸创建（M6 窗口状态记忆），避免「默认尺寸→
