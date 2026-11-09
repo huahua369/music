@@ -116,6 +116,8 @@ add_executable(music
     "src/library/LibraryService.h"
     "src/ui/VguiHost.cpp"
     "src/ui/VguiHost.h"
+    "src/ui/DesktopLyrics.cpp"
+    "src/ui/DesktopLyrics.h"
     "src/ui/CrashDump.cpp"
     "src/ui/CrashDump.h"
     "src/ui/Smtc.cpp"

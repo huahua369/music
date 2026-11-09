@@ -1,0 +1,58 @@
+// DesktopLyrics.h: 桌面歌词浮层。
+//
+// 独立的置顶透明窗口，与主窗口共用同一个 GPU 设备，但拥有自己的
+// vgui_context / rvg_t。歌词按播放进度做卡拉 OK 填充；锁定状态下文字区域
+// 对鼠标完全透明，只有右上角的锁按钮可点击；解锁后整窗可拖动。
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <string>
+
+#include <vgui/vgui.h>
+
+class app_mgr;
+class draw_datas_cx;
+
+namespace music::ui {
+
+class DesktopLyrics {
+public:
+	DesktopLyrics();
+	~DesktopLyrics();
+
+	DesktopLyrics(const DesktopLyrics&) = delete;
+	DesktopLyrics& operator=(const DesktopLyrics&) = delete;
+
+	// 创建透明置顶窗口、独立 vgui 上下文与录制画布。失败时返回 false 并清理。
+	bool create(app_mgr* app, font_familys_t* fonts, ovg_ctx_cb* commands);
+	void destroy();
+
+	bool valid() const;
+	bool enabled() const;
+	bool locked() const;
+
+	// 显示/隐藏浮层。隐藏时不参与渲染，窗口保留，重新打开无需重建。
+	void set_enabled(bool on);
+	void set_locked(bool locked);
+
+	// 恢复上次保存的位置；哨兵值或点不在任何显示器上时回退到主屏底部居中。
+	void restore_position(int x, int y);
+	// 读取当前窗口位置（窗口不存在时返回最后记录值）。
+	void position(int* x, int* y) const;
+
+	// 每帧调用。track_path 变化时重新加载同名 .lrc；position_ms 驱动高亮与填充。
+	void update(float delta, const std::string& track_path,
+		const std::string& track_title, double position_ms,
+		double duration_ms, std::uint32_t accent_color);
+
+	// 录制本帧绘制（clear + vgui_draw）并把绘制列表追加到 out。未显示时不做任何事。
+	void append_draw_data(draw_datas_cx& out);
+
+	struct Impl;
+
+private:
+	std::unique_ptr<Impl> impl_;
+};
+
+} // namespace music::ui

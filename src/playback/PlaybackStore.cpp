@@ -244,6 +244,15 @@ bool PlaybackStore::load()
 				session_.win_w = get_or<std::int32_t>(s, "win_w", 0);
 				session_.win_h = get_or<std::int32_t>(s, "win_h", 0);
 				session_.win_maximized = get_or<int>(s, "win_maximized", 0) != 0;
+				// 桌面歌词：旧文件没有这些键时保持「关闭 + 锁定 + 未记录位置」。
+				session_.desktop_lyrics =
+					get_or<int>(s, "desktop_lyrics", 0) != 0;
+				session_.desktop_lyrics_locked =
+					get_or<int>(s, "desktop_lyrics_locked", 1) != 0;
+				session_.desktop_lyrics_x =
+					get_or<std::int32_t>(s, "desktop_lyrics_x", -32000);
+				session_.desktop_lyrics_y =
+					get_or<std::int32_t>(s, "desktop_lyrics_y", -32000);
 			}
 			// 配色主题：顶层 "theme"（旧文件缺键 → 0 暗色）。
 	theme_index_ = get_or<int>(j, "theme", 0);
@@ -326,6 +335,10 @@ bool PlaybackStore::save() const
 		s["win_w"] = session_.win_w;
 		s["win_h"] = session_.win_h;
 		s["win_maximized"] = session_.win_maximized ? 1 : 0;
+		s["desktop_lyrics"] = session_.desktop_lyrics ? 1 : 0;
+		s["desktop_lyrics_locked"] = session_.desktop_lyrics_locked ? 1 : 0;
+		s["desktop_lyrics_x"] = session_.desktop_lyrics_x;
+		s["desktop_lyrics_y"] = session_.desktop_lyrics_y;
 		j["theme"] = theme_index_;
 	j["reduce_animations"] = reduce_animations_ ? 1 : 0;
 	j["rg_enabled"] = rg_enabled_ ? 1 : 0;

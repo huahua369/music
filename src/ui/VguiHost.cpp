@@ -8,6 +8,7 @@
 #include "VguiHost.h"
 
 #include "AppIcon.h"
+#include "DesktopLyrics.h"
 #include "Smtc.h"
 
 #include <SDL3/SDL_tray.h>
@@ -1087,6 +1088,14 @@ struct Shell {
 	std::array<float, music::audio::kSpectrumBands> spectrum_display{};
 	std::array<float, music::audio::kSpectrumBands> spectrum_peaks{};
 
+	// ---- 桌面歌词浮层（独立透明置顶窗口，生命周期由 Impl 持有）----
+	DesktopLyrics* desktop_lyrics = nullptr;
+	bool desktop_lyrics_on = false;
+	bool desktop_lyrics_locked = true;
+	// 播放栏「词」按钮：用于同步开/关配色（重建后重新绑定）。
+	vgui_widget* desktop_lyrics_button = nullptr;
+	vgui_widget* desktop_lyrics_icon = nullptr;
+
 	// ---- M4：歌单 / 播放历史 / 播放现场 ----
 	// 与 library.json 分开的 playback.json，跨页面与主题重建持久存在。
 	music::playback::PlaybackStore store;
@@ -1513,6 +1522,14 @@ void capture_session(Shell& shell, const music::audio::Snapshot& snap)
 	s.shuffle = shell.shuffle_on;
 	s.repeat = shell.repeat_mode;
 	s.muted = shell.muted;
+	// 桌面歌词：开关/锁定态/窗口位置随播放现场一起保存。位置读取的是
+	// 浮层实际窗口（隐藏时也能读），下次启动原样恢复。
+	s.desktop_lyrics = shell.desktop_lyrics_on;
+	s.desktop_lyrics_locked = shell.desktop_lyrics
+		? shell.desktop_lyrics->locked() : shell.desktop_lyrics_locked;
+	if (shell.desktop_lyrics)
+		shell.desktop_lyrics->position(&s.desktop_lyrics_x,
+			&s.desktop_lyrics_y);
 	shell.store.set_session(std::move(s));
 }
 
@@ -4953,6 +4970,55 @@ void on_crossfade_seconds(vgui_widget* widget, float value, void* user)
 		format_crossfade_sec(value));
 }
 
+// ---- 桌面歌词 ----
+// 播放栏「词」按钮与设置页开关共用：同步浮层可见性、按钮配色并落盘。
+void style_desktop_lyrics_button(Shell& shell)
+{
+	if (!shell.desktop_lyrics_button || !shell.desktop_lyrics_icon)
+		return;
+	const vgui_color bg = shell.desktop_lyrics_on
+		? ((kAccent & 0x00FFFFFFu) | 0x33000000u)
+		: kTransparent;
+	vgui_widget_set_background(shell.desktop_lyrics_button, bg);
+	vgui_widget_set_text_color(shell.desktop_lyrics_icon,
+		shell.desktop_lyrics_on ? kAccent : kMuted);
+}
+
+void apply_desktop_lyrics(Shell& shell, bool on)
+{
+	if (shell.desktop_lyrics_on == on)
+		return;
+	shell.desktop_lyrics_on = on;
+	if (shell.desktop_lyrics)
+		shell.desktop_lyrics->set_enabled(on);
+	style_desktop_lyrics_button(shell);
+	persist_now(shell);
+	show_notice(shell, on
+		? "桌面歌词已开启 · 锁定后鼠标穿透，点右上角锁图标解锁拖动"
+		: "桌面歌词已关闭", 3200);
+}
+
+void on_desktop_lyrics_click(vgui_widget* widget, const vgui_event* event,
+	void* user)
+{
+	(void)widget;
+	if (!event || event->type != VGUI_EVENT_CLICK || !user)
+		return;
+	auto& shell = *static_cast<Shell*>(user);
+	apply_desktop_lyrics(shell, !shell.desktop_lyrics_on);
+}
+
+void on_desktop_lyrics_value(vgui_widget* widget, float value, void* user)
+{
+	(void)widget;
+	auto* shell = static_cast<Shell*>(user);
+	if (!shell)
+		return;
+	apply_desktop_lyrics(*shell, value > 0.5f);
+	// 设置页说明文字随开关变化。
+	shell->pending_content_rebuild = true;
+}
+
 // 扫描结果页：最近一次扫描的概要统计 + 按「新增 / 更新 / 移除 / 缺失」
 // 分组的曲目明细。报告来自 LibraryService::last_scan_report()，会话内有效，
 // 不持久化——刚启动时显示引导文案。明细行都带格式与完整路径。
@@ -5432,6 +5498,11 @@ void build_settings(Shell& shell)
 		add_outlined_button(sleeprow, label.c_str(), on_sleep_minutes_click,
 			new SleepMinutesTarget{ &shell, minutes });
 	}
+	add_switch_row(playback, "桌面歌词（透明置顶、跟随进度染色）",
+		shell.desktop_lyrics_on, on_desktop_lyrics_value, &shell, false);
+	add_label(playback, shell.desktop_lyrics_on
+		? "已开启：锁定状态鼠标穿透；点歌词右上角锁图标解锁后可拖动"
+		: "已关闭：可在播放栏点「词」或按 Ctrl+Shift+L 开启", 12.0f, kMuted);
 
 	// 均衡器：启用开关 + 预设 + 前级 + 十段滑杆。滑杆拖动只改内存与
 	// 引擎系数，落盘走 5 秒节流。
@@ -5840,6 +5911,25 @@ void build_player_bar(vgui_context* ui, Shell& shell)
 	shell.time_total = add_label(progress, "0:00", 12.0f, kMuted);
 	vgui_widget_set_size(shell.time_total, 40.0f, 20.0f);
 	vgui_widget_set_text_align(shell.time_total, 0.0f, 0.5f);
+
+	// ---- 右：桌面歌词开关（点击切换，开启时强调色高亮）----
+	vgui_widget* lyrics_box = vgui_widget_add(bar, VGUI_PANEL, nullptr);
+	vgui_widget_set_layout(lyrics_box, VGUI_LAYOUT_ROW);
+	vgui_widget_set_align_items(lyrics_box, VGUI_ALIGN_CENTER);
+	vgui_widget_set_justify(lyrics_box, VGUI_JUSTIFY_CENTER);
+	vgui_widget_set_size(lyrics_box, 36.0f, 36.0f);
+	vgui_widget_set_rounding(lyrics_box, 8.0f);
+	vgui_widget_set_background(lyrics_box, kTransparent);
+	vgui_widget_set_border(lyrics_box, kTransparent, 0.0f);
+	shell.desktop_lyrics_button = lyrics_box;
+	shell.desktop_lyrics_icon = add_label(lyrics_box, "词", 16.0f, kMuted);
+	vgui_widget_set_size(shell.desktop_lyrics_icon, 24.0f, 24.0f);
+	vgui_widget_set_text_align(shell.desktop_lyrics_icon, 0.5f, 0.5f);
+	vgui_widget_set_input_enabled(shell.desktop_lyrics_icon, 0);
+	vgui_widget_set_cursor(lyrics_box, VGUI_CURSOR_HAND);
+	vgui_widget_set_tooltip(lyrics_box, "桌面歌词（Ctrl+Shift+L）");
+	vgui_widget_on_event(lyrics_box, on_desktop_lyrics_click, &shell);
+	style_desktop_lyrics_button(shell);
 
 	// ---- 右：音量（喇叭图标 + 细滑条）----
 	vgui_widget* vol_box = vgui_widget_add(bar, VGUI_PANEL, nullptr);
@@ -6528,6 +6618,8 @@ void reset_ui_refs(Shell& shell)
 	shell.search_edit = nullptr;
 	shell.player_cover = nullptr;
 	shell.player_note = nullptr;
+	shell.desktop_lyrics_button = nullptr;
+	shell.desktop_lyrics_icon = nullptr;
 	for (NavRow& r : shell.nav_rows)
 	{
 		r.row = nullptr;
@@ -6755,6 +6847,7 @@ struct VguiHost::Impl {
 	font_familys_t* fonts = nullptr;
 	ovg_ctx_cb* commands = nullptr;
 	rvg_t* canvas = nullptr;
+	std::unique_ptr<DesktopLyrics> desktop_lyrics;
 	os_window* window = nullptr;
 	vgui_context* ui = nullptr;
 	Shell shell;
@@ -6801,6 +6894,13 @@ struct VguiHost::Impl {
 		if ((mods & VGUI_MOD_CTRL) && (key == 'Q' || key == 'q'))
 		{
 			self->running = false;
+			return 1;
+		}
+		if ((mods & VGUI_MOD_CTRL) && (mods & VGUI_MOD_SHIFT) &&
+			(key == 'L' || key == 'l'))
+		{
+			// Ctrl+Shift+L：桌面歌词开关；Ctrl+L 仍是定位当前曲目。
+			apply_desktop_lyrics(self->shell, !self->shell.desktop_lyrics_on);
 			return 1;
 		}
 		if ((mods & VGUI_MOD_CTRL) && (key == 'L' || key == 'l'))
@@ -6886,6 +6986,69 @@ struct VguiHost::Impl {
 		return 0;
 	}
 
+	// ---- 桌面歌词浮层 ----
+	// 创建失败（透明窗口/交换链不支持）时只记录日志，主界面照常运行。
+	bool create_desktop_lyrics()
+	{
+		if (!app || !fonts || !commands)
+			return false;
+		desktop_lyrics = std::make_unique<DesktopLyrics>();
+		if (!desktop_lyrics->create(app, fonts, commands))
+		{
+			desktop_lyrics.reset();
+			return false;
+		}
+		shell.desktop_lyrics = desktop_lyrics.get();
+		desktop_lyrics->set_locked(shell.desktop_lyrics_locked);
+		const auto& ses = shell.store.session();
+		desktop_lyrics->restore_position(ses.desktop_lyrics_x,
+			ses.desktop_lyrics_y);
+		desktop_lyrics->set_enabled(shell.desktop_lyrics_on);
+		return true;
+	}
+
+	void destroy_desktop_lyrics()
+	{
+		if (!desktop_lyrics)
+			return;
+		desktop_lyrics->destroy();
+		desktop_lyrics.reset();
+		shell.desktop_lyrics = nullptr;
+	}
+
+	// 每帧刷新浮层内容并推进它自己的 vgui 上下文。主窗口最小化时也要
+	// 调用，否则桌面歌词会停在最后一帧。
+	void update_desktop_lyrics(float delta)
+	{
+		if (!desktop_lyrics || !shell.desktop_lyrics_on ||
+			!desktop_lyrics->valid())
+			return;
+		const music::audio::Snapshot snap = audio.snapshot();
+		std::string path = snap.advance_path;
+		if (path.empty())
+			if (const auto* cur = shell.queue.current())
+				path = cur->path;
+		const music::library::Track* track = path.empty()
+			? nullptr : shell.library.find_by_path(path);
+		// 曲库标签优先，其次解码器标题；浮层在无 LRC 时用标题占位。
+		const std::string title = track && !track->title.empty()
+			? track->title : snap.title;
+		desktop_lyrics->update(delta, path, title, snap.position_ms,
+			snap.duration_ms, kAccent);
+		shell.desktop_lyrics_locked = desktop_lyrics->locked();
+	}
+
+	// 主窗口最小化或交换链获取失败时只渲染浮层，让歌词继续走。
+	void render_desktop_lyrics_only()
+	{
+		if (!desktop_lyrics || !shell.desktop_lyrics_on ||
+			!desktop_lyrics->valid())
+			return;
+		draw_datas_cx drawable;
+		desktop_lyrics->append_draw_data(drawable);
+		drawable.render(app->vgctx);
+	}
+
 	void destroy()
 	{
 		running = false;
@@ -6923,6 +7086,9 @@ struct VguiHost::Impl {
 			return;
 
 		app->wait_gpu();
+		// 浮层有自己的窗口/FBO/rvg/UI 上下文，必须在 GPU 空闲后、字体与
+		// ovg 上下文释放前销毁。
+		destroy_desktop_lyrics();
 		// 离屏烘焙的图标目标：GPU 空闲后、UI 上下文销毁前显式释放
 		// （目标内部引用 owner context，必须在 vgui_destroy 之前销毁；
 		// 不销毁则验证层报 VkImage 泄漏）。
@@ -6978,17 +7144,29 @@ struct VguiHost::Impl {
 			refresh_player(shell);
 			smtc_tick();
 			tick_sleep_timer(shell, audio.snapshot());
+			// 主窗口最小化不影响桌面歌词：浮层仍按播放进度更新并单独提交。
+			update_desktop_lyrics(delta);
+			render_desktop_lyrics_only();
 			SDL_Delay(30);   // 最小化下 30ms 一拍，避免空转烧 CPU
 			return;
 		}
 
 		if (!vgpu_acquire_swapchain(app->vgctx, fbo, 1, true))
+		{
+			// 主窗口交换链暂时不可用（遮挡/最小化边缘）时，浮层仍可渲染。
+			update_desktop_lyrics(delta);
+			render_desktop_lyrics_only();
 			return;
+		}
 
 		const int w = static_cast<int>(fbo->display_size.x);
 		const int h = static_cast<int>(fbo->display_size.y);
 		if (w <= 0 || h <= 0)
+		{
+			update_desktop_lyrics(delta);
+			render_desktop_lyrics_only();
 			return;
+		}
 
 		if (w != width || h != height)
 		{
@@ -7060,6 +7238,8 @@ struct VguiHost::Impl {
 			set_text(shell.sleep_time_label, shell.shown_sleep_text,
 				sleep_remaining_text(shell));
 
+		update_desktop_lyrics(delta);
+
 		commands->clear(canvas);
 		commands->reset_clip(canvas, 1);
 		vgui_draw(ui, commands, canvas);
@@ -7067,6 +7247,10 @@ struct VguiHost::Impl {
 		draw_datas_cx drawable;
 		drawable.set(fbo);
 		drawable.add(canvas);
+		// 浮层与主窗口共用一个命令缓冲：append 会把浮层 fbo 记录到条目里，
+		// vgpu_render_frame 为每个 FBO 各编码一个 render pass。
+		if (desktop_lyrics)
+			desktop_lyrics->append_draw_data(drawable);
 		drawable.render(app->vgctx);
 	}
 };

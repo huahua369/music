@@ -70,6 +70,12 @@ struct SessionState {
 	std::int32_t win_w = 0;
 	std::int32_t win_h = 0;
 	bool win_maximized = false;
+
+	// 桌面歌词浮层：开关、锁定状态与窗口位置（-32000 表示未记录）。
+	bool desktop_lyrics = false;
+	bool desktop_lyrics_locked = true;
+	std::int32_t desktop_lyrics_x = -32000;
+	std::int32_t desktop_lyrics_y = -32000;
 };
 
 class PlaybackStore {
