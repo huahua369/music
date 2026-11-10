@@ -80,6 +80,13 @@ std::uint32_t with_alpha(std::uint32_t color, float alpha)
 		(static_cast<std::uint32_t>(std::lround(a * 255.0f)) << 24);
 }
 
+// 按层级衰减已有 alpha，保留拾色器设定的透明度。
+std::uint32_t scale_alpha(std::uint32_t color, float factor)
+{
+	const float a = static_cast<float>((color >> 24) & 0xFFu) / 255.0f;
+	return with_alpha(color, a * std::clamp(factor, 0.0f, 1.0f));
+}
+
 bool blank_text(const std::string& text)
 {
 	for (const unsigned char c : text)
@@ -1173,7 +1180,7 @@ struct DesktopLyrics::Impl {
 		if (!next.empty())
 			draw_text_stroked(widget, cb, vg, fonts, next, next_x, next_top,
 				next_w, next_h, next_base,
-				with_alpha(style.stroke_color, 0.65f), 1.2f, next_font,
+				scale_alpha(style.stroke_color, 0.65f), 1.2f, next_font,
 				scale);
 
 		if (!locked)

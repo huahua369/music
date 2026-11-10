@@ -77,8 +77,8 @@ struct SessionState {
 	std::int32_t desktop_lyrics_x = -32000;
 	std::int32_t desktop_lyrics_y = -32000;
 	// 外观：歌词色是否跟随主题强调色；独立歌词色/描边色/文本底色
-	// 统一按 0xAARRGGBB 保存。歌词色与描边色只使用 RGB；文本底色是
-	// 未播放部分的文字颜色，alpha 决定其透明度。
+	// 统一按 0xAARRGGBB 保存。歌词色只使用 RGB；描边色与文本底色
+	// 的 alpha 决定其透明度。
 	bool desktop_lyrics_follow_theme = true;
 	std::uint32_t desktop_lyrics_color = 0xFFFFFFFF;
 	std::uint32_t desktop_lyrics_stroke_color = 0xFF7FB8FF;

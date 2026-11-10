@@ -5057,6 +5057,13 @@ void refresh_desktop_lyrics_color_row(DlColorRow& row)
 		std::snprintf(text, sizeof(text), "#%06X · %u%%",
 			static_cast<unsigned>(color & 0x00FFFFFFu), alpha);
 	}
+	else if (row.which == 1 && (color >> 24) != 0xFFu)
+	{
+		// 描边色支持透明度：非全不透明时把百分比一并显示出来。
+		const unsigned alpha = ((color >> 24) & 0xFFu) * 100u / 255u;
+		std::snprintf(text, sizeof(text), "#%06X · %u%%",
+			static_cast<unsigned>(color & 0x00FFFFFFu), alpha);
+	}
 	else
 	{
 		std::snprintf(text, sizeof(text), "#%06X",
@@ -5111,8 +5118,9 @@ void on_desktop_lyrics_color_change(void* user, const char* hex)
 		return;
 	auto& color = desktop_lyrics_color_ref(*row->shell, row->which);
 	color = picker_hex_to_color(hex);
-	// 歌词色/描边色只使用 RGB：alpha 由绘制端按层级派生，保持不透明。
-	if (row->which != 2)
+	// 歌词色只使用 RGB：alpha 由绘制端按层级派生，保持不透明；
+	// 描边色和文本底色保留拾色器里的透明度。
+	if (row->which == 0)
 		color |= 0xFF000000u;
 	refresh_desktop_lyrics_color_row(*row);
 	apply_desktop_lyrics_style(*row->shell);
@@ -5213,8 +5221,8 @@ void on_desktop_lyrics_value(vgui_widget* widget, float value, void* user)
 }
 
 // 一行颜色设置：标题 + 可点击色块 + 十六进制值。点击色块弹出 vgui 自带
-// 拾色器；颜色变化即时写回 Shell 并驱动浮层重绘。文本底色是未播放文字
-// 颜色、可调透明度，歌词色/描边色只使用 RGB。
+// 拾色器；颜色变化即时写回 Shell 并驱动浮层重绘。描边色和文本底色的
+// alpha 可调，歌词色只使用 RGB。
 vgui_widget* add_desktop_lyrics_color_row(vgui_widget* card, Shell& shell,
 	int which, const char* title)
 {
