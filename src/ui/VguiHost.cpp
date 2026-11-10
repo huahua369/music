@@ -3441,7 +3441,10 @@ vgui_widget* make_album_card(vgui_widget* parent, Shell& shell,
 	return card;
 }
 
-vgui_widget* add_table_row(vgui_widget* parent, const char* cols[4], bool header)
+// third_align 控制第三列（播放次数 / 专辑）的对齐：
+// 最近播放的「播放次数」右对齐，最近添加的「专辑」跟艺术家一样左对齐。
+vgui_widget* add_table_row(vgui_widget* parent, const char* cols[4], bool header,
+	float third_align = 0.0f)
 {
 	vgui_widget* row = vgui_widget_add(parent, VGUI_PANEL, nullptr);
 	vgui_widget_set_layout(row, VGUI_LAYOUT_ROW);
@@ -3459,12 +3462,18 @@ vgui_widget* add_table_row(vgui_widget* parent, const char* cols[4], bool header
 		if (fixed > 0.0f)
 			vgui_widget_set_size(l, fixed, 0.0f);
 		else
+		{
+			// grow 只在「剩余空间」上按比例分配；若列宽跟着文字固有宽度走，
+			// 每行的列起点都会随内容漂移，看起来就像居中/右对齐。给一个 1px
+			// 的基准宽度后，列宽只由 grow 比例决定，跨行严格对齐。
+			vgui_widget_set_size(l, 1.0f, 0.0f);
 			vgui_widget_set_grow(l, grow);
+		}
 		vgui_widget_set_text_align(l, align, 0.5f);
 	};
 	col(cols[0], 3.0f, 0.0f, header ? kMuted : kText, 0.0f);
 	col(cols[1], 2.0f, 0.0f, kMuted, 0.0f);
-	col(cols[2], 2.0f, 0.0f, kMuted, 0.0f);
+	col(cols[2], 2.0f, 0.0f, kMuted, third_align);
 	col(cols[3], 0.0f, 72.0f, kMuted, 1.0f);
 	return row;
 }
@@ -3579,7 +3588,7 @@ void build_home(Shell& shell)
 		vgui_widget_set_rounding(table, kRadiusCard);
 		vgui_widget_set_padding(table, 4.0f, 8.0f, 4.0f, 8.0f);
 		const char* header[4] = { "标题", "艺术家", "播放次数", "时长" };
-		add_table_row(table, header, true);
+		add_table_row(table, header, true, 1.0f);
 		add_hairline(table);
 		for (std::size_t i = 0; i < recent_plays.size(); ++i)
 		{
@@ -3594,7 +3603,7 @@ void build_home(Shell& shell)
 			const std::string dur = format_time(t ? t->duration_ms : 0.0);
 			const char* row[4] = { title.c_str(), artist.c_str(),
 				count.c_str(), dur.c_str() };
-			vgui_widget* line = add_table_row(table, row, false);
+			vgui_widget* line = add_table_row(table, row, false, 1.0f);
 			vgui_widget_on_event(line, on_recent_row,
 				new HomeRecentTarget{ &shell, h.path });
 			if (i + 1 < recent_plays.size())

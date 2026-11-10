@@ -1061,10 +1061,19 @@ struct DesktopLyrics::Impl {
 				next_h, kNextText, 0.0f, next_font, scale);
 		}
 
-		// 解锁状态：画一圈强调色边框和操作提示，让用户知道当前整窗可拖。
+		// 解锁状态：先铺一层很淡的底色，再画边框和提示。
+		// 分层窗口只在 alpha>0 的像素上接收鼠标消息，纯透明区域会直接
+		// 穿透给下层窗口；没有这层底色时只有字形本身能拖，看起来就像
+		// 「解锁后拖不动」。alpha 保持很低，仍能看清桌面。
 		if (!locked)
 		{
 			const Rgb rgb = unpack_rgb(accent);
+			cb->new_path(vg);
+			cb->rounded_rectangle(vg, abs_x, abs_y, abs_w, abs_h,
+				10.0f * scale);
+			cb->set_source_rgba(vg, 0.02f, 0.03f, 0.06f, 0.12f);
+			cb->fill(vg);
+
 			cb->new_path(vg);
 			cb->rounded_rectangle(vg, abs_x + 1.0f * scale,
 				abs_y + 1.0f * scale, abs_w - 2.0f * scale,
@@ -1082,18 +1091,16 @@ struct DesktopLyrics::Impl {
 				hint_h, kHintText, 0.0f, hint_font, scale);
 		}
 
-		// 右上角锁按钮。锁定态压低透明度，不抢歌词；解锁态用强调色高亮。
+		// 右上角锁按钮。两种状态都用中性半透明底：强调色圆底会盖住
+		// 右上角边框，看起来像一块蓝色补丁。解锁态已有整窗淡底和边框，
+		// 靠变形的开锁图标本身就足够提示。
 		const float bx = abs_x + button_x;
 		const float by = abs_y + button_y;
 		const float bw = button_w;
 		const float bh = button_h;
-		const Rgb rgb = unpack_rgb(accent);
 		cb->new_path(vg);
 		cb->rounded_rectangle(vg, bx, by, bw, bh, bh * 0.5f);
-		if (locked)
-			cb->set_source_rgba(vg, 0.04f, 0.05f, 0.08f, 0.38f);
-		else
-			cb->set_source_rgba(vg, rgb.r, rgb.g, rgb.b, 0.88f);
+		cb->set_source_rgba(vg, 0.04f, 0.05f, 0.08f, 0.38f);
 		cb->fill(vg);
 
 		cb->new_path(vg);
