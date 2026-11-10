@@ -22,7 +22,7 @@ namespace music::ui {
 // 描边宽度与阴影偏移按逻辑像素计。
 struct DesktopLyricsStyle {
 	bool follow_theme = true;
-	std::uint32_t text_color = 0xFFFFFFFF;   // 播放进度经过后的填充色
+	std::uint32_t text_color = 0xFF4C8DFF;   // 播放进度经过后的填充色
 	std::uint32_t stroke_color = 0xFF7FB8FF; // 文字描边颜色
 	float stroke_width = 1.6f;               // 当前行描边宽度
 	std::uint32_t shadow_color = 0x9E000000; // 文字阴影颜色

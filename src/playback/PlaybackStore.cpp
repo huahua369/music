@@ -259,7 +259,7 @@ bool PlaybackStore::load()
 					get_or<int>(s, "desktop_lyrics_follow_theme", 1) != 0;
 				session_.desktop_lyrics_color = static_cast<std::uint32_t>(
 					get_or<std::int64_t>(s, "desktop_lyrics_color",
-						0xFFFFFFFFLL));
+						0xFF4C8DFFLL));
 				// 描边色的旧键名是 glow（外发光），保留读取以兼容上一版。
 				if (s.find("desktop_lyrics_stroke_color") != s.end())
 					session_.desktop_lyrics_stroke_color =

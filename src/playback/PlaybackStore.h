@@ -80,7 +80,7 @@ struct SessionState {
 	// 统一按 0xAARRGGBB 保存。歌词色只使用 RGB；描边色、文本底色和阴影色
 	// 的 alpha 决定其透明度。描边宽度与阴影偏移按逻辑像素保存。
 	bool desktop_lyrics_follow_theme = true;
-	std::uint32_t desktop_lyrics_color = 0xFFFFFFFF;
+	std::uint32_t desktop_lyrics_color = 0xFF4C8DFF;
 	std::uint32_t desktop_lyrics_stroke_color = 0xFF7FB8FF;
 	float desktop_lyrics_stroke_width = 1.6f;
 	std::uint32_t desktop_lyrics_shadow_color = 0x9E000000;

@@ -1108,7 +1108,7 @@ struct Shell {
 	bool desktop_lyrics_locked = true;
 	// 外观：歌词色跟随主题，或使用独立歌词色/描边色/阴影色/文本底色。
 	bool desktop_lyrics_follow_theme = true;
-	std::uint32_t desktop_lyrics_color = 0xFFFFFFFF;
+	std::uint32_t desktop_lyrics_color = 0xFF4C8DFF;
 	std::uint32_t desktop_lyrics_stroke_color = 0xFF7FB8FF;
 	float desktop_lyrics_stroke_width = 1.6f;
 	std::uint32_t desktop_lyrics_shadow_color = 0x9E000000;
@@ -5212,7 +5212,7 @@ void on_desktop_lyrics_swatch_click(vgui_widget* widget,
 		x, y + h + 6.0f);
 }
 
-// 恢复默认：跟随主题 + 默认描边/阴影参数 + 白色未播放文字。
+// 恢复默认：跟随主题 + 默认蓝色歌词/描边/阴影参数 + 白色未播放文字。
 void on_desktop_lyrics_reset_colors(vgui_widget* widget,
 	const vgui_event* event, void* user)
 {
@@ -5221,7 +5221,7 @@ void on_desktop_lyrics_reset_colors(vgui_widget* widget,
 		return;
 	auto& shell = *static_cast<Shell*>(user);
 	shell.desktop_lyrics_follow_theme = true;
-	shell.desktop_lyrics_color = 0xFFFFFFFFu;
+	shell.desktop_lyrics_color = 0xFF4C8DFFu;
 	shell.desktop_lyrics_stroke_color = 0xFF7FB8FFu;
 	shell.desktop_lyrics_stroke_width = 1.6f;
 	shell.desktop_lyrics_shadow_color = 0x9E000000u;
