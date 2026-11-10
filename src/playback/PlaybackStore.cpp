@@ -269,6 +269,18 @@ bool PlaybackStore::load()
 					session_.desktop_lyrics_stroke_color =
 						static_cast<std::uint32_t>(get_or<std::int64_t>(s,
 							"desktop_lyrics_glow_color", 0xFF7FB8FFLL));
+				session_.desktop_lyrics_stroke_width = std::clamp(
+					get_or<float>(s, "desktop_lyrics_stroke_width", 1.6f),
+					0.0f, 4.0f);
+				session_.desktop_lyrics_shadow_color =
+					static_cast<std::uint32_t>(get_or<std::int64_t>(s,
+						"desktop_lyrics_shadow_color", 0x9E000000LL));
+				session_.desktop_lyrics_shadow_x = std::clamp(
+					get_or<float>(s, "desktop_lyrics_shadow_x", 1.6f),
+					-6.0f, 6.0f);
+				session_.desktop_lyrics_shadow_y = std::clamp(
+					get_or<float>(s, "desktop_lyrics_shadow_y", 1.6f),
+					-6.0f, 6.0f);
 				session_.desktop_lyrics_base_color =
 					static_cast<std::uint32_t>(get_or<std::int64_t>(s,
 						"desktop_lyrics_base_color", 0xFFFFFFFFLL));
@@ -364,6 +376,11 @@ bool PlaybackStore::save() const
 			static_cast<std::int64_t>(session_.desktop_lyrics_color);
 		s["desktop_lyrics_stroke_color"] =
 			static_cast<std::int64_t>(session_.desktop_lyrics_stroke_color);
+		s["desktop_lyrics_stroke_width"] = session_.desktop_lyrics_stroke_width;
+		s["desktop_lyrics_shadow_color"] =
+			static_cast<std::int64_t>(session_.desktop_lyrics_shadow_color);
+		s["desktop_lyrics_shadow_x"] = session_.desktop_lyrics_shadow_x;
+		s["desktop_lyrics_shadow_y"] = session_.desktop_lyrics_shadow_y;
 		s["desktop_lyrics_base_color"] =
 			static_cast<std::int64_t>(session_.desktop_lyrics_base_color);
 		j["theme"] = theme_index_;

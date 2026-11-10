@@ -894,7 +894,7 @@ struct Shell;
 struct DlColorRow
 {
 	Shell* shell = nullptr;
-	int which = 0;                 // 0=歌词色 1=描边色 2=文本底色
+	int which = 0;                 // 0=歌词色 1=描边色 2=文本底色 3=阴影色
 	vgui_widget* swatch = nullptr;
 	vgui_widget* value = nullptr;
 	vgui_editor_color_picker* picker = nullptr;
@@ -1106,11 +1106,22 @@ struct Shell {
 	DesktopLyrics* desktop_lyrics = nullptr;
 	bool desktop_lyrics_on = false;
 	bool desktop_lyrics_locked = true;
-	// 外观：歌词色跟随主题，或使用独立歌词色/描边色/文本底色。
+	// 外观：歌词色跟随主题，或使用独立歌词色/描边色/阴影色/文本底色。
 	bool desktop_lyrics_follow_theme = true;
 	std::uint32_t desktop_lyrics_color = 0xFFFFFFFF;
 	std::uint32_t desktop_lyrics_stroke_color = 0xFF7FB8FF;
+	float desktop_lyrics_stroke_width = 1.6f;
+	std::uint32_t desktop_lyrics_shadow_color = 0x9E000000;
+	float desktop_lyrics_shadow_x = 1.6f;
+	float desktop_lyrics_shadow_y = 1.6f;
 	std::uint32_t desktop_lyrics_base_color = 0xFFFFFFFF;
+	// 数值行的值标签；设置页重建时重新绑定。
+	vgui_widget* desktop_lyrics_stroke_width_label = nullptr;
+	std::string shown_desktop_lyrics_stroke_width;
+	vgui_widget* desktop_lyrics_shadow_x_label = nullptr;
+	std::string shown_desktop_lyrics_shadow_x;
+	vgui_widget* desktop_lyrics_shadow_y_label = nullptr;
+	std::string shown_desktop_lyrics_shadow_y;
 	// 设置页颜色行（含按需创建的拾色器句柄），随设置页重建回收。
 	std::vector<std::unique_ptr<DlColorRow>> desktop_lyrics_color_rows;
 	// 播放栏「词」按钮：用于同步开/关配色（重建后重新绑定）。
@@ -1554,6 +1565,10 @@ void capture_session(Shell& shell, const music::audio::Snapshot& snap)
 	s.desktop_lyrics_follow_theme = shell.desktop_lyrics_follow_theme;
 	s.desktop_lyrics_color = shell.desktop_lyrics_color;
 	s.desktop_lyrics_stroke_color = shell.desktop_lyrics_stroke_color;
+	s.desktop_lyrics_stroke_width = shell.desktop_lyrics_stroke_width;
+	s.desktop_lyrics_shadow_color = shell.desktop_lyrics_shadow_color;
+	s.desktop_lyrics_shadow_x = shell.desktop_lyrics_shadow_x;
+	s.desktop_lyrics_shadow_y = shell.desktop_lyrics_shadow_y;
 	s.desktop_lyrics_base_color = shell.desktop_lyrics_base_color;
 	shell.store.set_session(std::move(s));
 }
@@ -5024,6 +5039,7 @@ std::uint32_t& desktop_lyrics_color_ref(Shell& shell, int which)
 	{
 	case 1: return shell.desktop_lyrics_stroke_color;
 	case 2: return shell.desktop_lyrics_base_color;
+	case 3: return shell.desktop_lyrics_shadow_color;
 	default: return shell.desktop_lyrics_color;
 	}
 }
@@ -5036,6 +5052,10 @@ void apply_desktop_lyrics_style(Shell& shell)
 	style.follow_theme = shell.desktop_lyrics_follow_theme;
 	style.text_color = shell.desktop_lyrics_color;
 	style.stroke_color = shell.desktop_lyrics_stroke_color;
+	style.stroke_width = shell.desktop_lyrics_stroke_width;
+	style.shadow_color = shell.desktop_lyrics_shadow_color;
+	style.shadow_x = shell.desktop_lyrics_shadow_x;
+	style.shadow_y = shell.desktop_lyrics_shadow_y;
 	style.base_color = shell.desktop_lyrics_base_color;
 	shell.desktop_lyrics->set_style(style);
 }
@@ -5051,16 +5071,10 @@ void refresh_desktop_lyrics_color_row(DlColorRow& row)
 	if (!row.value)
 		return;
 	char text[64];
-	if (row.which == 2)
+	// 文本底色始终显示透明度；描边色与阴影色只在非全不透明时显示。
+	const unsigned alpha = ((color >> 24) & 0xFFu) * 100u / 255u;
+	if (row.which == 2 || (row.which != 0 && alpha != 100u))
 	{
-		const unsigned alpha = ((color >> 24) & 0xFFu) * 100u / 255u;
-		std::snprintf(text, sizeof(text), "#%06X · %u%%",
-			static_cast<unsigned>(color & 0x00FFFFFFu), alpha);
-	}
-	else if (row.which == 1 && (color >> 24) != 0xFFu)
-	{
-		// 描边色支持透明度：非全不透明时把百分比一并显示出来。
-		const unsigned alpha = ((color >> 24) & 0xFFu) * 100u / 255u;
 		std::snprintf(text, sizeof(text), "#%06X · %u%%",
 			static_cast<unsigned>(color & 0x00FFFFFFu), alpha);
 	}
@@ -5119,11 +5133,56 @@ void on_desktop_lyrics_color_change(void* user, const char* hex)
 	auto& color = desktop_lyrics_color_ref(*row->shell, row->which);
 	color = picker_hex_to_color(hex);
 	// 歌词色只使用 RGB：alpha 由绘制端按层级派生，保持不透明；
-	// 描边色和文本底色保留拾色器里的透明度。
+	// 描边色、文本底色和阴影色保留拾色器里的透明度。
 	if (row->which == 0)
 		color |= 0xFF000000u;
 	refresh_desktop_lyrics_color_row(*row);
 	apply_desktop_lyrics_style(*row->shell);
+}
+
+std::string format_desktop_lyrics_px(float value)
+{
+	char text[32];
+	std::snprintf(text, sizeof(text), "%.1f px", value);
+	return text;
+}
+
+// 描边宽度与阴影偏移：拖动即时套用，数值标签同步更新。
+void on_desktop_lyrics_stroke_width(vgui_widget* widget, float value,
+	void* user)
+{
+	(void)widget;
+	auto* shell = static_cast<Shell*>(user);
+	if (!shell)
+		return;
+	shell->desktop_lyrics_stroke_width = value;
+	set_text(shell->desktop_lyrics_stroke_width_label,
+		shell->shown_desktop_lyrics_stroke_width, format_desktop_lyrics_px(value));
+	apply_desktop_lyrics_style(*shell);
+}
+
+void on_desktop_lyrics_shadow_x(vgui_widget* widget, float value, void* user)
+{
+	(void)widget;
+	auto* shell = static_cast<Shell*>(user);
+	if (!shell)
+		return;
+	shell->desktop_lyrics_shadow_x = value;
+	set_text(shell->desktop_lyrics_shadow_x_label,
+		shell->shown_desktop_lyrics_shadow_x, format_desktop_lyrics_px(value));
+	apply_desktop_lyrics_style(*shell);
+}
+
+void on_desktop_lyrics_shadow_y(vgui_widget* widget, float value, void* user)
+{
+	(void)widget;
+	auto* shell = static_cast<Shell*>(user);
+	if (!shell)
+		return;
+	shell->desktop_lyrics_shadow_y = value;
+	set_text(shell->desktop_lyrics_shadow_y_label,
+		shell->shown_desktop_lyrics_shadow_y, format_desktop_lyrics_px(value));
+	apply_desktop_lyrics_style(*shell);
 }
 
 // 点色块：首次按需创建拾色器，把它作为 context 级弹窗挂在色块下方。
@@ -5153,7 +5212,7 @@ void on_desktop_lyrics_swatch_click(vgui_widget* widget,
 		x, y + h + 6.0f);
 }
 
-// 恢复默认：跟随主题 + 默认描边色 + 白色未播放文字。
+// 恢复默认：跟随主题 + 默认描边/阴影参数 + 白色未播放文字。
 void on_desktop_lyrics_reset_colors(vgui_widget* widget,
 	const vgui_event* event, void* user)
 {
@@ -5164,6 +5223,10 @@ void on_desktop_lyrics_reset_colors(vgui_widget* widget,
 	shell.desktop_lyrics_follow_theme = true;
 	shell.desktop_lyrics_color = 0xFFFFFFFFu;
 	shell.desktop_lyrics_stroke_color = 0xFF7FB8FFu;
+	shell.desktop_lyrics_stroke_width = 1.6f;
+	shell.desktop_lyrics_shadow_color = 0x9E000000u;
+	shell.desktop_lyrics_shadow_x = 1.6f;
+	shell.desktop_lyrics_shadow_y = 1.6f;
 	shell.desktop_lyrics_base_color = 0xFFFFFFFFu;
 	apply_desktop_lyrics_style(shell);
 	shell.pending_content_rebuild = true;
@@ -5220,9 +5283,38 @@ void on_desktop_lyrics_value(vgui_widget* widget, float value, void* user)
 	shell->pending_content_rebuild = true;
 }
 
+// 一行数值设置：标题 + 滑杆 + 当前值。用于描边宽度和阴影偏移。
+vgui_widget* add_desktop_lyrics_slider_row(vgui_widget* card,
+	const char* title, float min_value, float max_value, float step,
+	float value, vgui_value_fn fn, void* user, vgui_widget** out_label)
+{
+	add_hairline(card);
+	vgui_widget* row = vgui_widget_add(card, VGUI_PANEL, nullptr);
+	vgui_widget_set_layout(row, VGUI_LAYOUT_ROW);
+	vgui_widget_set_align_items(row, VGUI_ALIGN_CENTER);
+	vgui_widget_set_gap(row, 12.0f);
+	vgui_widget_set_size(row, 0.0f, 34.0f);
+	make_flat(row);
+	add_label(row, title, 13.0f, kText);
+	vgui_widget* slider = vgui_widget_add(row, VGUI_SLIDER, nullptr);
+	vgui_widget_set_grow(slider, 1.0f);
+	vgui_widget_set_range(slider, min_value, max_value);
+	vgui_widget_set_step(slider, step);
+	vgui_widget_set_value(slider, value);
+	vgui_widget_set_accent(slider, kAccent);
+	vgui_widget_on_value(slider, fn, user);
+	vgui_widget* value_label = add_label(row,
+		format_desktop_lyrics_px(value).c_str(), 12.0f, kMuted);
+	vgui_widget_set_size(value_label, 64.0f, 0.0f);
+	vgui_widget_set_text_align(value_label, 1.0f, 0.5f);
+	if (out_label)
+		*out_label = value_label;
+	return slider;
+}
+
 // 一行颜色设置：标题 + 可点击色块 + 十六进制值。点击色块弹出 vgui 自带
-// 拾色器；颜色变化即时写回 Shell 并驱动浮层重绘。描边色和文本底色的
-// alpha 可调，歌词色只使用 RGB。
+// 拾色器；颜色变化即时写回 Shell 并驱动浮层重绘。描边色、文本底色和
+// 阴影色的 alpha 可调，歌词色只使用 RGB。
 vgui_widget* add_desktop_lyrics_color_row(vgui_widget* card, Shell& shell,
 	int which, const char* title)
 {
@@ -5267,7 +5359,9 @@ vgui_widget* add_desktop_lyrics_color_row(vgui_widget* card, Shell& shell,
 
 	add_label(box, which == 2
 		? "未播放的歌词文字颜色（可调透明度）；进度经过后改用歌词颜色"
-		: "点击色块打开拾色器，拖动即时生效", 12.0f, kMuted);
+		: which == 3
+			? "文字阴影颜色；把透明度调到 0% 即可关闭阴影"
+			: "点击色块打开拾色器，拖动即时生效", 12.0f, kMuted);
 
 	refresh_desktop_lyrics_color_row(*row_ptr);
 	return box;
@@ -5720,8 +5814,24 @@ void build_settings(Shell& shell)
 	if (!shell.desktop_lyrics_follow_theme)
 		add_desktop_lyrics_color_row(dl, shell, 0, "歌词颜色");
 	add_desktop_lyrics_color_row(dl, shell, 1, "描边颜色");
+	add_desktop_lyrics_slider_row(dl, "描边宽度", 0.0f, 4.0f, 0.1f,
+		shell.desktop_lyrics_stroke_width, on_desktop_lyrics_stroke_width,
+		&shell, &shell.desktop_lyrics_stroke_width_label);
+	shell.shown_desktop_lyrics_stroke_width =
+		format_desktop_lyrics_px(shell.desktop_lyrics_stroke_width);
+	add_desktop_lyrics_color_row(dl, shell, 3, "阴影颜色");
+	add_desktop_lyrics_slider_row(dl, "阴影水平偏移", -6.0f, 6.0f, 0.2f,
+		shell.desktop_lyrics_shadow_x, on_desktop_lyrics_shadow_x, &shell,
+		&shell.desktop_lyrics_shadow_x_label);
+	shell.shown_desktop_lyrics_shadow_x =
+		format_desktop_lyrics_px(shell.desktop_lyrics_shadow_x);
+	add_desktop_lyrics_slider_row(dl, "阴影垂直偏移", -6.0f, 6.0f, 0.2f,
+		shell.desktop_lyrics_shadow_y, on_desktop_lyrics_shadow_y, &shell,
+		&shell.desktop_lyrics_shadow_y_label);
+	shell.shown_desktop_lyrics_shadow_y =
+		format_desktop_lyrics_px(shell.desktop_lyrics_shadow_y);
 	add_desktop_lyrics_color_row(dl, shell, 2, "文本底色（未播放部分）");
-	add_label(dl, "文字描边始终开启；颜色即时生效，并随播放现场一起保存",
+	add_label(dl, "描边与阴影即时生效，并随播放现场一起保存",
 		12.0f, kMuted);
 	// 恢复默认：跟随主题 + 默认描边色 + 白色未播放文字。
 	vgui_widget* reset_row = vgui_widget_add(dl, VGUI_PANEL, nullptr);
@@ -7629,6 +7739,14 @@ bool VguiHost::create(const char* title, int width, int height)
 			self.shell.store.session().desktop_lyrics_color;
 		self.shell.desktop_lyrics_stroke_color =
 			self.shell.store.session().desktop_lyrics_stroke_color;
+		self.shell.desktop_lyrics_stroke_width =
+			self.shell.store.session().desktop_lyrics_stroke_width;
+		self.shell.desktop_lyrics_shadow_color =
+			self.shell.store.session().desktop_lyrics_shadow_color;
+		self.shell.desktop_lyrics_shadow_x =
+			self.shell.store.session().desktop_lyrics_shadow_x;
+		self.shell.desktop_lyrics_shadow_y =
+			self.shell.store.session().desktop_lyrics_shadow_y;
 		self.shell.desktop_lyrics_base_color =
 			self.shell.store.session().desktop_lyrics_base_color;
 	}

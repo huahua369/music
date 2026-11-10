@@ -183,24 +183,19 @@ std::uint32_t to_ovg_color(std::uint32_t color)
 		((color & 0x000000FFu) << 16);
 }
 
-// 文本描边：vgui 的 custom draw 文本只做填充，但 ovg 的 text_style_t
-// 支持矢量字形描边。这里直接调用 add_text，让 ovg 先描边再填充正文，
-// 边缘比多次偏移重绘更干净，也不会把文字糊成一团光晕。
-void draw_text_stroked(vgui_widget* widget, ovg_ctx_cb* cb, rvg_t* vg,
+// 文本样式绘制：vgui 的 custom draw 文本只做填充，但 ovg 的 text_style_t
+// 原生支持矢量字形描边与阴影。这里直接调用 add_text，一次完成阴影、描边、
+// 填充，阴影位置与颜色完全沿用 text_style_t 的参数。
+void draw_text_styled(ovg_ctx_cb* cb, rvg_t* vg,
 	font_familys_t* fonts, const std::string& text, float x, float y,
 	float width, float height, std::uint32_t color,
-	std::uint32_t stroke_color, float stroke_width, float font_size,
-	float scale)
+	std::uint32_t stroke_color, float stroke_width,
+	std::uint32_t shadow_color, float shadow_x, float shadow_y,
+	float font_size, float scale)
 {
 	if (text.empty() || width <= 0.5f || height <= 0.5f || !fonts ||
 		!cb || !vg)
 		return;
-	if (stroke_color == 0 || stroke_width <= 0.01f)
-	{
-		draw_text(widget, cb, vg, text, x, y, width, height, color,
-			0.0f, font_size);
-		return;
-	}
 
 	const float fs = font_size * scale;
 	if (fs < 1.0f)
@@ -215,8 +210,11 @@ void draw_text_stroked(vgui_widget* widget, ovg_ctx_cb* cb, rvg_t* vg,
 	st.family = fonts;
 	st.fontsize = fs;
 	st.color = to_ovg_color(color);
-	st.stroke = stroke_width * scale;   // 正数：ovg 用矢量路径描边
+	// 正数：ovg 用矢量路径描边；0 表示关闭描边。
+	st.stroke = stroke_width > 0.01f ? stroke_width * scale : 0.0f;
 	st.color_stroke = to_ovg_color(stroke_color);
+	st.shadow_pos = { shadow_x * scale, shadow_y * scale };
+	st.color_shadow = to_ovg_color(shadow_color);
 	st.min_subpixel = 1;
 
 	text_box_rt box = {};
@@ -367,6 +365,10 @@ struct DesktopLyrics::Impl {
 		if (next.follow_theme == style.follow_theme &&
 			next.text_color == style.text_color &&
 			next.stroke_color == style.stroke_color &&
+			next.stroke_width == style.stroke_width &&
+			next.shadow_color == style.shadow_color &&
+			next.shadow_x == style.shadow_x &&
+			next.shadow_y == style.shadow_y &&
 			next.base_color == style.base_color)
 			return;
 		style = next;
@@ -1165,10 +1167,12 @@ struct DesktopLyrics::Impl {
 			cb->stroke(vg);
 		}
 
-		// 描边画在正文下方：ovg 先描边再填充文字，轮廓颜色由设置页
-		// 控制。下一行用更细、更淡的描边，保持主次层级。
-		draw_text_stroked(widget, cb, vg, fonts, current, cur_x, cur_top,
-			cur_w, cur_h, cur_base, style.stroke_color, 1.6f, cur_font,
+		// 阴影、描边、正文由 ovg 的 text_style_t 一次绘制；阴影参数
+		// 直接对应 color_shadow / shadow_pos。下一行用更细、更淡的
+		// 描边与阴影，保持主次层级。
+		draw_text_styled(cb, vg, fonts, current, cur_x, cur_top,
+			cur_w, cur_h, cur_base, style.stroke_color, style.stroke_width,
+			style.shadow_color, style.shadow_x, style.shadow_y, cur_font,
 			scale);
 
 		// 卡拉 OK 填充：未播放部分保持文本底色，进度经过的宽度再画一遍
@@ -1178,10 +1182,12 @@ struct DesktopLyrics::Impl {
 				cur_w * p, cur_h, fill, 0.0f, cur_font);
 
 		if (!next.empty())
-			draw_text_stroked(widget, cb, vg, fonts, next, next_x, next_top,
+			draw_text_styled(cb, vg, fonts, next, next_x, next_top,
 				next_w, next_h, next_base,
-				scale_alpha(style.stroke_color, 0.65f), 1.2f, next_font,
-				scale);
+				scale_alpha(style.stroke_color, 0.65f),
+				style.stroke_width * 0.75f,
+				scale_alpha(style.shadow_color, 0.65f), style.shadow_x,
+				style.shadow_y, next_font, scale);
 
 		if (!locked)
 		{

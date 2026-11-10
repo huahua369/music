@@ -18,11 +18,16 @@ class draw_datas_cx;
 namespace music::ui {
 
 // 桌面歌词外观。颜色统一为 0xAARRGGBB：歌词色只使用 RGB（亮度由绘制端
-// 按层级派生）；描边色与文本底色保留 alpha，决定各自的透明度。
+// 按层级派生）；描边色、文本底色和阴影色保留 alpha，决定各自的透明度。
+// 描边宽度与阴影偏移按逻辑像素计。
 struct DesktopLyricsStyle {
 	bool follow_theme = true;
 	std::uint32_t text_color = 0xFFFFFFFF;   // 播放进度经过后的填充色
 	std::uint32_t stroke_color = 0xFF7FB8FF; // 文字描边颜色
+	float stroke_width = 1.6f;               // 当前行描边宽度
+	std::uint32_t shadow_color = 0x9E000000; // 文字阴影颜色
+	float shadow_x = 1.6f;                   // 阴影水平偏移
+	float shadow_y = 1.6f;                   // 阴影垂直偏移
 	std::uint32_t base_color = 0xFFFFFFFF;   // 未播放部分的文字颜色
 };
 
