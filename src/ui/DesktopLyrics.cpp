@@ -75,6 +75,14 @@ Rgb unpack_rgb(std::uint32_t color)
 	};
 }
 
+// 保留 RGB，替换 alpha。用于按层级从同一歌词色派生基础色/下一行颜色。
+std::uint32_t with_alpha(std::uint32_t color, float alpha)
+{
+	const float a = std::clamp(alpha, 0.0f, 1.0f);
+	return (color & 0x00FFFFFFu) |
+		(static_cast<std::uint32_t>(std::lround(a * 255.0f)) << 24);
+}
+
 bool blank_text(const std::string& text)
 {
 	for (const unsigned char c : text)
@@ -161,6 +169,49 @@ void draw_text_shadow(vgui_widget* widget, ovg_ctx_cb* cb, rvg_t* vg,
 		width + offset * 2.0f, height, kShadow, align_x, font_size);
 	draw_text(widget, cb, vg, text, x, y, width, height, color,
 		align_x, font_size);
+}
+
+// ovg 的文本绘制没有高斯发光，这里用同一段文字在若干偏移位置低透明度
+// 重绘来近似外发光：内圈负责贴边的一层亮晕，外圈把光晕摊得更开。
+// 圆形排列而不是四方向，避免斜边出现明显的十字形伪影。
+void draw_text_glow(vgui_widget* widget, ovg_ctx_cb* cb, rvg_t* vg,
+	const std::string& text, float x, float y, float width, float height,
+	std::uint32_t glow_color, float font_size, float scale, float strength)
+{
+	if (text.empty() || width <= 0.5f || height <= 0.5f || strength <= 0.001f)
+		return;
+	const float source_alpha =
+		static_cast<float>((glow_color >> 24) & 0xFFu) / 255.0f;
+	const float alpha = source_alpha * strength;
+	if (alpha <= 0.001f)
+		return;
+
+	constexpr int kDirections = 8;
+	const float inner = 2.2f * scale;
+	const float outer = 5.0f * scale;
+	const auto paint_ring = [&](float radius, float step_alpha)
+	{
+		const float w = width + radius * 2.0f;
+		const float h = height + radius * 2.0f;
+		const std::uint32_t color =
+			with_alpha(glow_color, alpha * step_alpha);
+		for (int i = 0; i < kDirections; ++i)
+		{
+			const float angle = kPi * 2.0f *
+				static_cast<float>(i) / static_cast<float>(kDirections);
+			draw_text(widget, cb, vg, text,
+				x - radius + std::cos(angle) * radius,
+				y - radius + std::sin(angle) * radius,
+				w, h, color, 0.5f, font_size);
+		}
+	};
+	paint_ring(inner, 0.10f);
+	paint_ring(outer, 0.045f);
+	// 正中间补一层很淡的底光，让字形边缘与光晕之间没有硬过渡；
+	// 文字本体随后会完全覆盖中心区域。
+	draw_text(widget, cb, vg, text, x - inner, y - inner,
+		width + inner * 2.0f, height + inner * 2.0f,
+		with_alpha(glow_color, alpha * 0.05f), 0.5f, font_size);
 }
 
 // 把字体缩到能放进可用宽度；已经放得下就保持基准字号。
@@ -257,6 +308,7 @@ struct DesktopLyrics::Impl {
 	std::size_t active = 0;
 	float progress = 0.0f;
 	std::uint32_t accent = 0xFF5B9CFF;
+	DesktopLyricsStyle style;
 
 	// 已经写进离屏纹理的视觉状态。用它们判断“这一帧真的需要重绘吗”，
 	// 暂停时就能完全跳过渲染与回读。
@@ -288,6 +340,18 @@ struct DesktopLyrics::Impl {
 	void toggle_locked()
 	{
 		locked = !locked;
+		force_render = true;
+	}
+
+	void apply_style(const DesktopLyricsStyle& next)
+	{
+		if (next.follow_theme == style.follow_theme &&
+			next.text_color == style.text_color &&
+			next.glow_color == style.glow_color &&
+			next.background_color == style.background_color)
+			return;
+		style = next;
+		// 颜色变化与进度无关，暂停时也要立即重绘。
 		force_render = true;
 	}
 
@@ -1034,32 +1098,31 @@ struct DesktopLyrics::Impl {
 		float cur_w = vgui_widget_measure_text_sized(widget,
 			current.c_str(), cur_font);
 		const float cur_x = abs_x + (abs_w - cur_w) * 0.5f;
-		draw_text_shadow(widget, cb, vg, current, cur_x, cur_top, cur_w,
-			cur_h, lines.empty() ? kBaseTextDim : kBaseText, 0.0f,
-			cur_font, scale);
 
-		// 卡拉 OK 填充：基础色之上再画一遍强调色，裁剪宽度 = 文本宽度 × 进度。
-		if (!lines.empty() && p > 0.001f)
-		{
-			const Rgb rgb = unpack_rgb(accent);
-			const std::uint32_t fill = 0xFF000000u |
-				(static_cast<std::uint32_t>(rgb.r * 255.0f) << 16) |
-				(static_cast<std::uint32_t>(rgb.g * 255.0f) << 8) |
-				static_cast<std::uint32_t>(rgb.b * 255.0f);
-			draw_text(widget, cb, vg, current, cur_x, cur_top,
-				cur_w * p, cur_h, fill, 0.0f, cur_font);
-		}
-
+		float next_font = 0.0f;
+		float next_w = 0.0f;
+		float next_x = 0.0f;
 		if (!next.empty())
 		{
-			float next_font = fit_font(widget, next, 17.0f, 11.0f,
+			next_font = fit_font(widget, next, 17.0f, 11.0f,
 				abs_w - margin * 2.0f);
-			float next_w = vgui_widget_measure_text_sized(widget,
+			next_w = vgui_widget_measure_text_sized(widget,
 				next.c_str(), next_font);
-			const float next_x = abs_x + (abs_w - next_w) * 0.5f;
-			draw_text_shadow(widget, cb, vg, next, next_x, next_top, next_w,
-				next_h, kNextText, 0.0f, next_font, scale);
+			next_x = abs_x + (abs_w - next_w) * 0.5f;
 		}
+
+		// 配色：跟随主题时沿用原来的白字 + 强调色填充；独立配色时让
+		// 基础色、当前行填充和下一行都从同一个歌词色派生，避免只有
+		// 高亮部分变色、暂停在 0% 时看起来像设置没生效。
+		const bool follow = style.follow_theme;
+		const std::uint32_t cur_base = lines.empty()
+			? (follow ? kBaseTextDim : with_alpha(style.text_color, 0.70f))
+			: (follow ? kBaseText : with_alpha(style.text_color, 0.86f));
+		const std::uint32_t next_base = follow
+			? kNextText : with_alpha(style.text_color, 0.48f);
+		const std::uint32_t fill = follow
+			? (0xFF000000u | (accent & 0x00FFFFFFu))
+			: with_alpha(style.text_color, 1.0f);
 
 		// 解锁状态：先铺一层很淡的底色，再画边框和提示。
 		// 分层窗口只在 alpha>0 的像素上接收鼠标消息，纯透明区域会直接
@@ -1081,10 +1144,65 @@ struct DesktopLyrics::Impl {
 			cb->set_line_width(vg, 1.5f * scale);
 			cb->set_source_rgba(vg, rgb.r, rgb.g, rgb.b, 0.55f);
 			cb->stroke(vg);
+		}
 
+		// 文本底色：只覆盖歌词实际占用的区域（当前行 + 下一行），不铺满
+		// 整窗；alpha=0 时完全不画，保持原来的纯透明外观。
+		const float bg_alpha =
+			static_cast<float>((style.background_color >> 24) & 0xFFu) /
+			255.0f;
+		if (bg_alpha > 0.002f)
+		{
+			const float pad_x = 24.0f * scale;
+			const float pad_y = 9.0f * scale;
+			const float content_w = std::max(cur_w, next_w);
+			const float content_h = next.empty()
+				? cur_h : (next_top + next_h - cur_top);
+			float bg_x = abs_x + (abs_w - content_w) * 0.5f - pad_x;
+			float bg_y = cur_top - pad_y;
+			float bg_w = content_w + pad_x * 2.0f;
+			float bg_h = content_h + pad_y * 2.0f;
+			const float inset = 4.0f * scale;
+			bg_x = std::max(bg_x, abs_x + inset);
+			bg_y = std::max(bg_y, abs_y + inset);
+			bg_w = std::min(bg_w, abs_x + abs_w - inset - bg_x);
+			bg_h = std::min(bg_h, abs_y + abs_h - inset - bg_y);
+			if (bg_w > 8.0f * scale && bg_h > 8.0f * scale)
+			{
+				const Rgb rgb = unpack_rgb(style.background_color);
+				cb->new_path(vg);
+				cb->rounded_rectangle(vg, bg_x, bg_y, bg_w, bg_h,
+					14.0f * scale);
+				cb->set_source_rgba(vg, rgb.r, rgb.g, rgb.b, bg_alpha);
+				cb->fill(vg);
+			}
+		}
+
+		// 外发光必须画在文字和底色之上、正文之下；先画光晕再画阴影，
+		// 阴影只负责提升字缘对比度，不会盖掉向外扩散的光。
+		draw_text_glow(widget, cb, vg, current, cur_x, cur_top, cur_w, cur_h,
+			style.glow_color, cur_font, scale, 1.0f);
+		draw_text_shadow(widget, cb, vg, current, cur_x, cur_top, cur_w,
+			cur_h, cur_base, 0.0f, cur_font, scale);
+
+		// 卡拉 OK 填充：基础色之上再画一遍歌词色，裁剪宽度 = 文本宽度 × 进度。
+		if (!lines.empty() && p > 0.001f)
+			draw_text(widget, cb, vg, current, cur_x, cur_top,
+				cur_w * p, cur_h, fill, 0.0f, cur_font);
+
+		if (!next.empty())
+		{
+			draw_text_glow(widget, cb, vg, next, next_x, next_top, next_w,
+				next_h, style.glow_color, next_font, scale, 0.55f);
+			draw_text_shadow(widget, cb, vg, next, next_x, next_top, next_w,
+				next_h, next_base, 0.0f, next_font, scale);
+		}
+
+		if (!locked)
+		{
 			const std::string hint = "拖动歌词移动位置 · 点击右上角锁图标锁定";
-			float hint_font = 12.0f;
-			float hint_w = vgui_widget_measure_text_sized(widget,
+			const float hint_font = 12.0f;
+			const float hint_w = vgui_widget_measure_text_sized(widget,
 				hint.c_str(), hint_font);
 			const float hint_x = abs_x + (abs_w - hint_w) * 0.5f;
 			draw_text_shadow(widget, cb, vg, hint, hint_x, hint_top, hint_w,
@@ -1205,6 +1323,12 @@ void DesktopLyrics::set_locked(bool locked)
 		impl_->locked = locked;
 		impl_->force_render = true;
 	}
+}
+
+void DesktopLyrics::set_style(const DesktopLyricsStyle& style)
+{
+	if (impl_)
+		impl_->apply_style(style);
 }
 
 void DesktopLyrics::restore_position(int x, int y)

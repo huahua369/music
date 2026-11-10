@@ -35,6 +35,7 @@
 #include <iterator>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -42,6 +43,7 @@
 #include <vgui/backend/vgui_sdl3.h>
 #include <vgui/file_dialog.h>
 #include <vgui/vgui.h>
+#include <vgui/vgui_editor.h>
 
 #include <SDL3/SDL.h>
 
@@ -886,6 +888,18 @@ struct MenuTarget
 	std::size_t playlist_index = static_cast<std::size_t>(-1);
 };
 
+// 设置页桌面歌词配色控件的回调载荷。每行持有一个按需创建的 vgui 拾色器，
+// 随设置页重建回收（拾色器自身的弹窗控件也一并销毁）。
+struct Shell;
+struct DlColorRow
+{
+	Shell* shell = nullptr;
+	int which = 0;                 // 0=歌词色 1=发光色 2=文本底色
+	vgui_widget* swatch = nullptr;
+	vgui_widget* value = nullptr;
+	vgui_editor_color_picker* picker = nullptr;
+};
+
 struct Shell {
 	music::audio::AudioEngine* audio = nullptr;
 	vgui_context* ui = nullptr;          // 供主题切换重建整棵 UI 用
@@ -1092,6 +1106,13 @@ struct Shell {
 	DesktopLyrics* desktop_lyrics = nullptr;
 	bool desktop_lyrics_on = false;
 	bool desktop_lyrics_locked = true;
+	// 外观：歌词色跟随主题，或使用独立歌词色/发光色/文本底色。
+	bool desktop_lyrics_follow_theme = true;
+	std::uint32_t desktop_lyrics_color = 0xFFFFFFFF;
+	std::uint32_t desktop_lyrics_glow_color = 0xFF7FB8FF;
+	std::uint32_t desktop_lyrics_bg_color = 0x00000000;
+	// 设置页颜色行（含按需创建的拾色器句柄），随设置页重建回收。
+	std::vector<std::unique_ptr<DlColorRow>> desktop_lyrics_color_rows;
 	// 播放栏「词」按钮：用于同步开/关配色（重建后重新绑定）。
 	vgui_widget* desktop_lyrics_button = nullptr;
 	vgui_widget* desktop_lyrics_icon = nullptr;
@@ -1530,6 +1551,10 @@ void capture_session(Shell& shell, const music::audio::Snapshot& snap)
 	if (shell.desktop_lyrics)
 		shell.desktop_lyrics->position(&s.desktop_lyrics_x,
 			&s.desktop_lyrics_y);
+	s.desktop_lyrics_follow_theme = shell.desktop_lyrics_follow_theme;
+	s.desktop_lyrics_color = shell.desktop_lyrics_color;
+	s.desktop_lyrics_glow_color = shell.desktop_lyrics_glow_color;
+	s.desktop_lyrics_bg_color = shell.desktop_lyrics_bg_color;
 	shell.store.set_session(std::move(s));
 }
 
@@ -4993,6 +5018,165 @@ void style_desktop_lyrics_button(Shell& shell)
 		shell.desktop_lyrics_on ? kAccent : kMuted);
 }
 
+std::uint32_t& desktop_lyrics_color_ref(Shell& shell, int which)
+{
+	switch (which)
+	{
+	case 1: return shell.desktop_lyrics_glow_color;
+	case 2: return shell.desktop_lyrics_bg_color;
+	default: return shell.desktop_lyrics_color;
+	}
+}
+
+void apply_desktop_lyrics_style(Shell& shell)
+{
+	if (!shell.desktop_lyrics)
+		return;
+	DesktopLyricsStyle style;
+	style.follow_theme = shell.desktop_lyrics_follow_theme;
+	style.text_color = shell.desktop_lyrics_color;
+	style.glow_color = shell.desktop_lyrics_glow_color;
+	style.background_color = shell.desktop_lyrics_bg_color;
+	shell.desktop_lyrics->set_style(style);
+}
+
+void refresh_desktop_lyrics_color_row(DlColorRow& row)
+{
+	if (!row.shell)
+		return;
+	const std::uint32_t color =
+		desktop_lyrics_color_ref(*row.shell, row.which);
+	if (row.swatch)
+		vgui_widget_set_background(row.swatch, color);
+	if (!row.value)
+		return;
+	char text[64];
+	if (row.which == 2)
+	{
+		const unsigned alpha = ((color >> 24) & 0xFFu) * 100u / 255u;
+		std::snprintf(text, sizeof(text), "#%06X · %u%%",
+			static_cast<unsigned>(color & 0x00FFFFFFu), alpha);
+	}
+	else
+	{
+		std::snprintf(text, sizeof(text), "#%06X",
+			static_cast<unsigned>(color & 0x00FFFFFFu));
+	}
+	vgui_widget_set_text(row.value, text);
+}
+
+// 0xAARRGGBB <-> 拾色器的 "#RRGGBB[AA]"（alpha 在最后，255 时省略）。
+std::string color_to_picker_hex(std::uint32_t color)
+{
+	char text[16];
+	const unsigned alpha = (color >> 24) & 0xFFu;
+	if (alpha == 255)
+		std::snprintf(text, sizeof(text), "#%06X",
+			static_cast<unsigned>(color & 0x00FFFFFFu));
+	else
+		std::snprintf(text, sizeof(text), "#%06X%02X",
+			static_cast<unsigned>(color & 0x00FFFFFFu), alpha);
+	return text;
+}
+
+std::uint32_t picker_hex_to_color(const char* hex)
+{
+	if (!hex)
+		return 0;
+	std::string_view s(hex);
+	if (!s.empty() && s.front() == '#')
+		s.remove_prefix(1);
+	std::uint32_t value = 0;
+	for (const char c : s)
+	{
+		const int digit = c >= '0' && c <= '9' ? c - '0'
+			: c >= 'a' && c <= 'f' ? c - 'a' + 10
+			: c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+		if (digit < 0)
+			return 0;
+		value = (value << 4) | static_cast<std::uint32_t>(digit);
+	}
+	if (s.size() == 6)
+		return 0xFF000000u | value;
+	if (s.size() == 8)
+		return ((value & 0xFFu) << 24) | (value >> 8);
+	return 0;
+}
+
+// 拾色器每次拖动都会回调；立即写回 Shell 并驱动浮层重绘。
+void on_desktop_lyrics_color_change(void* user, const char* hex)
+{
+	auto* row = static_cast<DlColorRow*>(user);
+	if (!row || !row->shell)
+		return;
+	auto& color = desktop_lyrics_color_ref(*row->shell, row->which);
+	color = picker_hex_to_color(hex);
+	// 歌词色/发光色只使用 RGB：alpha 由绘制端按层级派生，保持不透明。
+	if (row->which != 2)
+		color |= 0xFF000000u;
+	refresh_desktop_lyrics_color_row(*row);
+	apply_desktop_lyrics_style(*row->shell);
+}
+
+// 点色块：首次按需创建拾色器，把它作为 context 级弹窗挂在色块下方。
+void on_desktop_lyrics_swatch_click(vgui_widget* widget,
+	const vgui_event* event, void* user)
+{
+	auto* row = static_cast<DlColorRow*>(user);
+	if (!row || !row->shell || !widget || !event ||
+		event->type != VGUI_EVENT_CLICK)
+		return;
+	Shell& shell = *row->shell;
+	if (!row->picker)
+	{
+		row->picker = vgui_editor_color_picker_create(shell.ui);
+		if (!row->picker)
+			return;
+		vgui_editor_color_picker_set_on_change(row->picker,
+			on_desktop_lyrics_color_change, row);
+	}
+	const std::string hex = color_to_picker_hex(
+		desktop_lyrics_color_ref(shell, row->which));
+	vgui_editor_color_picker_set_value(row->picker, hex.c_str());
+	vgui_editor_color_picker_set_current(row->picker, hex.c_str());
+	float x = 0.0f, y = 0.0f, w = 0.0f, h = 0.0f;
+	vgui_widget_get_rect(widget, &x, &y, &w, &h);
+	vgui_popup_open(shell.ui, vgui_editor_color_picker_widget(row->picker),
+		x, y + h + 6.0f);
+}
+
+// 恢复默认：跟随主题 + 默认发光色 + 无文本底色。
+void on_desktop_lyrics_reset_colors(vgui_widget* widget,
+	const vgui_event* event, void* user)
+{
+	(void)widget;
+	if (!event || event->type != VGUI_EVENT_CLICK || !user)
+		return;
+	auto& shell = *static_cast<Shell*>(user);
+	shell.desktop_lyrics_follow_theme = true;
+	shell.desktop_lyrics_color = 0xFFFFFFFFu;
+	shell.desktop_lyrics_glow_color = 0xFF7FB8FFu;
+	shell.desktop_lyrics_bg_color = 0x00000000u;
+	apply_desktop_lyrics_style(shell);
+	shell.pending_content_rebuild = true;
+	persist_now(shell);
+	show_notice(shell, "桌面歌词配色已恢复默认", 2400);
+}
+
+void on_desktop_lyrics_follow_theme_value(vgui_widget* widget, float value,
+	void* user)
+{
+	(void)widget;
+	auto* shell = static_cast<Shell*>(user);
+	if (!shell)
+		return;
+	shell->desktop_lyrics_follow_theme = value > 0.5f;
+	apply_desktop_lyrics_style(*shell);
+	// 颜色行在跟随主题时隐藏，切换后整页重建一次即可。
+	shell->pending_content_rebuild = true;
+	persist_now(*shell);
+}
+
 void apply_desktop_lyrics(Shell& shell, bool on)
 {
 	if (shell.desktop_lyrics_on == on)
@@ -5026,6 +5210,59 @@ void on_desktop_lyrics_value(vgui_widget* widget, float value, void* user)
 	apply_desktop_lyrics(*shell, value > 0.5f);
 	// 设置页说明文字随开关变化。
 	shell->pending_content_rebuild = true;
+}
+
+// 一行颜色设置：标题 + 可点击色块 + 十六进制值。点击色块弹出 vgui 自带
+// 拾色器；颜色变化即时写回 Shell 并驱动浮层重绘。文本底色可调透明度，
+// 歌词色/发光色只使用 RGB。
+vgui_widget* add_desktop_lyrics_color_row(vgui_widget* card, Shell& shell,
+	int which, const char* title)
+{
+	add_hairline(card);
+
+	auto row = std::make_unique<DlColorRow>();
+	row->shell = &shell;
+	row->which = which;
+	DlColorRow* row_ptr = row.get();
+	shell.desktop_lyrics_color_rows.push_back(std::move(row));
+
+	vgui_widget* box = vgui_widget_add(card, VGUI_PANEL, nullptr);
+	vgui_widget_set_layout(box, VGUI_LAYOUT_COLUMN);
+	vgui_widget_set_align_items(box, VGUI_ALIGN_STRETCH);
+	vgui_widget_set_gap(box, 3.0f);
+	vgui_widget_set_margin(box, 0.0f, 8.0f, 0.0f, 2.0f);
+	make_flat(box);
+
+	vgui_widget* header = vgui_widget_add(box, VGUI_PANEL, nullptr);
+	vgui_widget_set_layout(header, VGUI_LAYOUT_ROW);
+	vgui_widget_set_align_items(header, VGUI_ALIGN_CENTER);
+	vgui_widget_set_justify(header, VGUI_JUSTIFY_SPACE_BETWEEN);
+	vgui_widget_set_size(header, 0.0f, 26.0f);
+	make_flat(header);
+	add_label(header, title, 13.0f, kText);
+
+	vgui_widget* right = vgui_widget_add(header, VGUI_PANEL, nullptr);
+	vgui_widget_set_layout(right, VGUI_LAYOUT_ROW);
+	vgui_widget_set_align_items(right, VGUI_ALIGN_CENTER);
+	vgui_widget_set_gap(right, 8.0f);
+	vgui_widget_set_size(right, 0.0f, 22.0f);
+	make_flat(right);
+	row_ptr->swatch = vgui_widget_add(right, VGUI_PANEL, nullptr);
+	vgui_widget_set_size(row_ptr->swatch, 72.0f, 22.0f);
+	vgui_widget_set_rounding(row_ptr->swatch, 6.0f);
+	vgui_widget_set_border(row_ptr->swatch, kBorder, 1.0f);
+	vgui_widget_on_event(row_ptr->swatch, on_desktop_lyrics_swatch_click,
+		row_ptr);
+	row_ptr->value = add_label(right, "", 12.0f, kMuted);
+	vgui_widget_set_size(row_ptr->value, 120.0f, 0.0f);
+	vgui_widget_set_text_align(row_ptr->value, 1.0f, 0.5f);
+
+	add_label(box, which == 2
+		? "点击色块打开拾色器；颜色含透明度，0% 时不显示底色"
+		: "点击色块打开拾色器，拖动即时生效", 12.0f, kMuted);
+
+	refresh_desktop_lyrics_color_row(*row_ptr);
+	return box;
 }
 
 // 扫描结果页：最近一次扫描的概要统计 + 按「新增 / 更新 / 移除 / 缺失」
@@ -5458,6 +5695,35 @@ void build_settings(Shell& shell)
 	add_switch_row(appear, "减少动画（悬停/勾选不再过渡）", shell.reduce_animations,
 		on_reduce_animations_value, &shell, false);
 
+	// 桌面歌词：开关、配色与外发光。主题强调色在 update_desktop_lyrics
+	// 里逐帧传入；独立歌词色/发光色/文本底色由 Shell 保存并即时套用。
+	vgui_widget* dl = add_section_card(c, "桌面歌词");
+	add_switch_row(dl, "桌面歌词（透明置顶、跟随进度染色）",
+		shell.desktop_lyrics_on, on_desktop_lyrics_value, &shell, false);
+	add_label(dl, shell.desktop_lyrics_on
+		? "已开启：锁定状态鼠标穿透；点歌词右上角锁图标解锁后可拖动"
+		: "已关闭：可在播放栏点「词」或按 Ctrl+Shift+L 开启", 12.0f, kMuted);
+	add_switch_row(dl, "歌词颜色跟随主题强调色",
+		shell.desktop_lyrics_follow_theme, on_desktop_lyrics_follow_theme_value,
+		&shell, true);
+	add_label(dl, shell.desktop_lyrics_follow_theme
+		? "当前跟随主题：当前行高亮使用主题强调色"
+		: "当前使用独立歌词色；点下方色块选择颜色", 12.0f, kMuted);
+	if (!shell.desktop_lyrics_follow_theme)
+		add_desktop_lyrics_color_row(dl, shell, 0, "歌词颜色");
+	add_desktop_lyrics_color_row(dl, shell, 1, "发光颜色");
+	add_desktop_lyrics_color_row(dl, shell, 2, "文本底色");
+	add_label(dl, "外发光始终开启；颜色即时生效，并随播放现场一起保存",
+		12.0f, kMuted);
+	// 恢复默认：跟随主题 + 默认发光色 + 无文本底色。
+	vgui_widget* reset_row = vgui_widget_add(dl, VGUI_PANEL, nullptr);
+	vgui_widget_set_layout(reset_row, VGUI_LAYOUT_ROW);
+	vgui_widget_set_justify(reset_row, VGUI_JUSTIFY_END);
+	vgui_widget_set_size(reset_row, 0.0f, 34.0f);
+	make_flat(reset_row);
+	add_outlined_button(reset_row, "恢复默认颜色",
+		on_desktop_lyrics_reset_colors, &shell);
+
 	vgui_widget* playback = add_section_card(c, "播放");
 	add_switch_row(playback, "交叉淡化（自动切歌平滑过渡）",
 		shell.crossfade.enabled, on_crossfade_toggle, &shell, false);
@@ -5507,11 +5773,6 @@ void build_settings(Shell& shell)
 		add_outlined_button(sleeprow, label.c_str(), on_sleep_minutes_click,
 			new SleepMinutesTarget{ &shell, minutes });
 	}
-	add_switch_row(playback, "桌面歌词（透明置顶、跟随进度染色）",
-		shell.desktop_lyrics_on, on_desktop_lyrics_value, &shell, false);
-	add_label(playback, shell.desktop_lyrics_on
-		? "已开启：锁定状态鼠标穿透；点歌词右上角锁图标解锁后可拖动"
-		: "已关闭：可在播放栏点「词」或按 Ctrl+Shift+L 开启", 12.0f, kMuted);
 
 	// 均衡器：启用开关 + 预设 + 前级 + 十段滑杆。滑杆拖动只改内存与
 	// 引擎系数，落盘走 5 秒节流。
@@ -5645,6 +5906,12 @@ void rebuild_content(Shell& shell)
 	shell.eq_preset_targets.clear();
 	// 主题按钮的载荷同理。
 	shell.theme_targets.clear();
+	// 桌面歌词配色行：拾色器是 detached 弹窗，必须显式销毁；行载荷随
+	// 设置页一起回收。
+	for (auto& row : shell.desktop_lyrics_color_rows)
+		if (row->picker)
+			vgui_editor_color_picker_destroy(row->picker);
+	shell.desktop_lyrics_color_rows.clear();
 	// 可见曲目列表随页面重建：留着上一页的残量会让「本页没填列表却双击
 	// 某行」按旧列表入队。
 	shell.song_view.clear();
@@ -7009,6 +7276,7 @@ struct VguiHost::Impl {
 		}
 		shell.desktop_lyrics = desktop_lyrics.get();
 		desktop_lyrics->set_locked(shell.desktop_lyrics_locked);
+		apply_desktop_lyrics_style(shell);
 		const auto& ses = shell.store.session();
 		desktop_lyrics->restore_position(ses.desktop_lyrics_x,
 			ses.desktop_lyrics_y);
@@ -7347,6 +7615,14 @@ bool VguiHost::create(const char* title, int width, int height)
 			self.shell.store.session().desktop_lyrics;
 		self.shell.desktop_lyrics_locked =
 			self.shell.store.session().desktop_lyrics_locked;
+		self.shell.desktop_lyrics_follow_theme =
+			self.shell.store.session().desktop_lyrics_follow_theme;
+		self.shell.desktop_lyrics_color =
+			self.shell.store.session().desktop_lyrics_color;
+		self.shell.desktop_lyrics_glow_color =
+			self.shell.store.session().desktop_lyrics_glow_color;
+		self.shell.desktop_lyrics_bg_color =
+			self.shell.store.session().desktop_lyrics_bg_color;
 	}
 
 	// 窗口直接以保存的尺寸创建（M6 窗口状态记忆），避免「默认尺寸→

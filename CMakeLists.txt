@@ -83,7 +83,9 @@ find_package(OpusFile CONFIG REQUIRED)
 # vgui：保留模式 GUI，作为 git 子模块放在 third_party/vgui。
 # vgui 的 SDL3 后端依赖 OVG、HarfBuzz、Fontconfig、Vulkan 等，统一由 vcpkg 提供。
 set(VGUI_BUILD_SAMPLES OFF CACHE BOOL "" FORCE)
-set(VGUI_BUILD_EDITOR_KIT OFF CACHE BOOL "" FORCE)
+# 设置页的桌面歌词配色使用 vgui 自带的拾色器（vgui_editor_color_picker），
+# 它位于 editor kit 中；只用到颜色选择，其它编辑器控件不参与业务代码。
+set(VGUI_BUILD_EDITOR_KIT ON CACHE BOOL "" FORCE)
 set(VGUI_BUILD_CHART OFF CACHE BOOL "" FORCE)
 set(VGUI_INSTALL OFF CACHE BOOL "" FORCE)
 add_subdirectory(third_party/vgui EXCLUDE_FROM_ALL)
@@ -125,7 +127,7 @@ add_executable(music
 
 target_compile_features(music PRIVATE cxx_std_23)
 target_include_directories(music PRIVATE "${MUSIC_SOURCE_DIR}/src" ${DRLIBS_INCLUDE_DIR})
-target_link_libraries(music PRIVATE SDL3::SDL3 vgui::vgui nlohmann_json::nlohmann_json TagLib::tag OpusFile::opusfile)
+target_link_libraries(music PRIVATE SDL3::SDL3 vgui::vgui vgui::editor_kit nlohmann_json::nlohmann_json TagLib::tag OpusFile::opusfile)
 
 # exe 的 PE 图标资源（assets/icons/app.ico 由 music_icon_tool 生成）。
 if(WIN32)

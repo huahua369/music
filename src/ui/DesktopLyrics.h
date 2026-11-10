@@ -17,6 +17,15 @@ class draw_datas_cx;
 
 namespace music::ui {
 
+// 桌面歌词外观。颜色统一为 0xAARRGGBB：歌词色/发光色只使用 RGB（亮度由
+// 绘制端按层级派生），文本底色使用 alpha（0 表示不铺底色）。
+struct DesktopLyricsStyle {
+	bool follow_theme = true;
+	std::uint32_t text_color = 0xFFFFFFFF;
+	std::uint32_t glow_color = 0xFF7FB8FF;
+	std::uint32_t background_color = 0x00000000;
+};
+
 class DesktopLyrics {
 public:
 	DesktopLyrics();
@@ -36,6 +45,9 @@ public:
 	// 显示/隐藏浮层。隐藏时不参与渲染，窗口保留，重新打开无需重建。
 	void set_enabled(bool on);
 	void set_locked(bool locked);
+
+	// 更新歌词配色。字段变化时强制下一帧重绘（暂停时也能立即看到效果）。
+	void set_style(const DesktopLyricsStyle& style);
 
 	// 恢复上次保存的位置；哨兵值或点不在任何显示器上时回退到主屏底部居中。
 	void restore_position(int x, int y);

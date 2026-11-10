@@ -76,6 +76,12 @@ struct SessionState {
 	bool desktop_lyrics_locked = true;
 	std::int32_t desktop_lyrics_x = -32000;
 	std::int32_t desktop_lyrics_y = -32000;
+	// 外观：歌词色是否跟随主题强调色；独立歌词色/发光色/文本底色
+	// 统一按 0xAARRGGBB 保存。歌词色与发光色只使用 RGB，底色使用 alpha。
+	bool desktop_lyrics_follow_theme = true;
+	std::uint32_t desktop_lyrics_color = 0xFFFFFFFF;
+	std::uint32_t desktop_lyrics_glow_color = 0xFF7FB8FF;
+	std::uint32_t desktop_lyrics_bg_color = 0x00000000;
 };
 
 class PlaybackStore {
