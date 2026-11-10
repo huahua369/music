@@ -56,9 +56,6 @@ constexpr float kPi = 3.14159265358979323846f;
 // 也能避免在主循环里每帧都做一次下载。
 constexpr Uint64 kMinRenderIntervalMs = 33;
 
-constexpr std::uint32_t kBaseText = 0xE8FFFFFF;
-constexpr std::uint32_t kBaseTextDim = 0xC8FFFFFF;
-constexpr std::uint32_t kNextText = 0xA8FFFFFF;
 constexpr std::uint32_t kHintText = 0x8CFFFFFF;
 constexpr std::uint32_t kShadow = 0x9E000000;
 
@@ -171,47 +168,62 @@ void draw_text_shadow(vgui_widget* widget, ovg_ctx_cb* cb, rvg_t* vg,
 		align_x, font_size);
 }
 
-// ovg 的文本绘制没有高斯发光，这里用同一段文字在若干偏移位置低透明度
-// 重绘来近似外发光：内圈负责贴边的一层亮晕，外圈把光晕摊得更开。
-// 圆形排列而不是四方向，避免斜边出现明显的十字形伪影。
-void draw_text_glow(vgui_widget* widget, ovg_ctx_cb* cb, rvg_t* vg,
-	const std::string& text, float x, float y, float width, float height,
-	std::uint32_t glow_color, float font_size, float scale, float strength)
+// vgui 的颜色是 0xAARRGGBB，ovg 的 text_style_t 使用 0xAABBGGRR。
+std::uint32_t to_ovg_color(std::uint32_t color)
 {
-	if (text.empty() || width <= 0.5f || height <= 0.5f || strength <= 0.001f)
-		return;
-	const float source_alpha =
-		static_cast<float>((glow_color >> 24) & 0xFFu) / 255.0f;
-	const float alpha = source_alpha * strength;
-	if (alpha <= 0.001f)
-		return;
+	return (color & 0xFF00FF00u) |
+		((color & 0x00FF0000u) >> 16) |
+		((color & 0x000000FFu) << 16);
+}
 
-	constexpr int kDirections = 8;
-	const float inner = 2.2f * scale;
-	const float outer = 5.0f * scale;
-	const auto paint_ring = [&](float radius, float step_alpha)
+// 文本描边：vgui 的 custom draw 文本只做填充，但 ovg 的 text_style_t
+// 支持矢量字形描边。这里直接调用 add_text，让 ovg 先描边再填充正文，
+// 边缘比多次偏移重绘更干净，也不会把文字糊成一团光晕。
+void draw_text_stroked(vgui_widget* widget, ovg_ctx_cb* cb, rvg_t* vg,
+	font_familys_t* fonts, const std::string& text, float x, float y,
+	float width, float height, std::uint32_t color,
+	std::uint32_t stroke_color, float stroke_width, float font_size,
+	float scale)
+{
+	if (text.empty() || width <= 0.5f || height <= 0.5f || !fonts ||
+		!cb || !vg)
+		return;
+	if (stroke_color == 0 || stroke_width <= 0.01f)
 	{
-		const float w = width + radius * 2.0f;
-		const float h = height + radius * 2.0f;
-		const std::uint32_t color =
-			with_alpha(glow_color, alpha * step_alpha);
-		for (int i = 0; i < kDirections; ++i)
-		{
-			const float angle = kPi * 2.0f *
-				static_cast<float>(i) / static_cast<float>(kDirections);
-			draw_text(widget, cb, vg, text,
-				x - radius + std::cos(angle) * radius,
-				y - radius + std::sin(angle) * radius,
-				w, h, color, 0.5f, font_size);
-		}
-	};
-	paint_ring(inner, 0.10f);
-	paint_ring(outer, 0.045f);
-	// 正中间补一层很淡的底光，让字形边缘与光晕之间没有硬过渡；
-	// 文字本体随后会完全覆盖中心区域。
-	draw_text(widget, cb, vg, text, x - inner, y - inner,
-		width + inner * 2.0f, height + inner * 2.0f,
-		with_alpha(glow_color, alpha * 0.05f), 0.5f, font_size);
+		draw_text(widget, cb, vg, text, x, y, width, height, color,
+			0.0f, font_size);
+		return;
+	}
+
+	const float fs = font_size * scale;
+	if (fs < 1.0f)
+		return;
+	const vg_font_metrics_t metrics = vg_get_font_metrics(fonts, fs);
+	const float measured = vg_measure_text_width(fonts,
+		static_cast<int>(fs), text.c_str(), static_cast<int>(text.size()));
+	const float tw = std::max(width, measured);
+	const float th = std::max(height, metrics.line_height);
+
+	text_style_t st = {};
+	st.family = fonts;
+	st.fontsize = fs;
+	st.color = to_ovg_color(color);
+	st.stroke = stroke_width * scale;   // 正数：ovg 用矢量路径描边
+	st.color_stroke = to_ovg_color(stroke_color);
+	st.min_subpixel = 1;
+
+	text_box_rt box = {};
+	box.text_align = { 0.0f, 0.5f };
+	box.rc = { static_cast<int>(x), static_cast<int>(y),
+		static_cast<int>(tw), static_cast<int>(th) };
+	box.baseline = static_cast<int>(metrics.ascent);
+
+	text_st_t t = {};
+	t.pos = { x, y };
+	t.size = { tw, height };
+	t.text = text.c_str();
+	t.text_len = static_cast<int>(text.size());
+	cb->add_text(vg, &t, &st, &box);
 }
 
 // 把字体缩到能放进可用宽度；已经放得下就保持基准字号。
@@ -347,8 +359,8 @@ struct DesktopLyrics::Impl {
 	{
 		if (next.follow_theme == style.follow_theme &&
 			next.text_color == style.text_color &&
-			next.glow_color == style.glow_color &&
-			next.background_color == style.background_color)
+			next.stroke_color == style.stroke_color &&
+			next.base_color == style.base_color)
 			return;
 		style = next;
 		// 颜色变化与进度无关，暂停时也要立即重绘。
@@ -1111,15 +1123,15 @@ struct DesktopLyrics::Impl {
 			next_x = abs_x + (abs_w - next_w) * 0.5f;
 		}
 
-		// 配色：跟随主题时沿用原来的白字 + 强调色填充；独立配色时让
-		// 基础色、当前行填充和下一行都从同一个歌词色派生，避免只有
-		// 高亮部分变色、暂停在 0% 时看起来像设置没生效。
+		// 配色：文本底色用于尚未播放的部分；播放进度经过后改用主题强调色
+		// （跟随主题）或独立歌词色。下一行从同一底色降低透明度派生。
 		const bool follow = style.follow_theme;
-		const std::uint32_t cur_base = lines.empty()
-			? (follow ? kBaseTextDim : with_alpha(style.text_color, 0.70f))
-			: (follow ? kBaseText : with_alpha(style.text_color, 0.86f));
-		const std::uint32_t next_base = follow
-			? kNextText : with_alpha(style.text_color, 0.48f);
+		const float base_alpha =
+			static_cast<float>((style.base_color >> 24) & 0xFFu) / 255.0f;
+		const std::uint32_t cur_base = with_alpha(style.base_color,
+			base_alpha * (lines.empty() ? 0.78f : 1.0f));
+		const std::uint32_t next_base =
+			with_alpha(style.base_color, base_alpha * 0.60f);
 		const std::uint32_t fill = follow
 			? (0xFF000000u | (accent & 0x00FFFFFFu))
 			: with_alpha(style.text_color, 1.0f);
@@ -1146,57 +1158,23 @@ struct DesktopLyrics::Impl {
 			cb->stroke(vg);
 		}
 
-		// 文本底色：只覆盖歌词实际占用的区域（当前行 + 下一行），不铺满
-		// 整窗；alpha=0 时完全不画，保持原来的纯透明外观。
-		const float bg_alpha =
-			static_cast<float>((style.background_color >> 24) & 0xFFu) /
-			255.0f;
-		if (bg_alpha > 0.002f)
-		{
-			const float pad_x = 24.0f * scale;
-			const float pad_y = 9.0f * scale;
-			const float content_w = std::max(cur_w, next_w);
-			const float content_h = next.empty()
-				? cur_h : (next_top + next_h - cur_top);
-			float bg_x = abs_x + (abs_w - content_w) * 0.5f - pad_x;
-			float bg_y = cur_top - pad_y;
-			float bg_w = content_w + pad_x * 2.0f;
-			float bg_h = content_h + pad_y * 2.0f;
-			const float inset = 4.0f * scale;
-			bg_x = std::max(bg_x, abs_x + inset);
-			bg_y = std::max(bg_y, abs_y + inset);
-			bg_w = std::min(bg_w, abs_x + abs_w - inset - bg_x);
-			bg_h = std::min(bg_h, abs_y + abs_h - inset - bg_y);
-			if (bg_w > 8.0f * scale && bg_h > 8.0f * scale)
-			{
-				const Rgb rgb = unpack_rgb(style.background_color);
-				cb->new_path(vg);
-				cb->rounded_rectangle(vg, bg_x, bg_y, bg_w, bg_h,
-					14.0f * scale);
-				cb->set_source_rgba(vg, rgb.r, rgb.g, rgb.b, bg_alpha);
-				cb->fill(vg);
-			}
-		}
+		// 描边画在正文下方：ovg 先描边再填充文字，轮廓颜色由设置页
+		// 控制。下一行用更细、更淡的描边，保持主次层级。
+		draw_text_stroked(widget, cb, vg, fonts, current, cur_x, cur_top,
+			cur_w, cur_h, cur_base, style.stroke_color, 1.6f, cur_font,
+			scale);
 
-		// 外发光必须画在文字和底色之上、正文之下；先画光晕再画阴影，
-		// 阴影只负责提升字缘对比度，不会盖掉向外扩散的光。
-		draw_text_glow(widget, cb, vg, current, cur_x, cur_top, cur_w, cur_h,
-			style.glow_color, cur_font, scale, 1.0f);
-		draw_text_shadow(widget, cb, vg, current, cur_x, cur_top, cur_w,
-			cur_h, cur_base, 0.0f, cur_font, scale);
-
-		// 卡拉 OK 填充：基础色之上再画一遍歌词色，裁剪宽度 = 文本宽度 × 进度。
+		// 卡拉 OK 填充：未播放部分保持文本底色，进度经过的宽度再画一遍
+		// 歌词色，裁剪宽度 = 文本宽度 × 进度。
 		if (!lines.empty() && p > 0.001f)
 			draw_text(widget, cb, vg, current, cur_x, cur_top,
 				cur_w * p, cur_h, fill, 0.0f, cur_font);
 
 		if (!next.empty())
-		{
-			draw_text_glow(widget, cb, vg, next, next_x, next_top, next_w,
-				next_h, style.glow_color, next_font, scale, 0.55f);
-			draw_text_shadow(widget, cb, vg, next, next_x, next_top, next_w,
-				next_h, next_base, 0.0f, next_font, scale);
-		}
+			draw_text_stroked(widget, cb, vg, fonts, next, next_x, next_top,
+				next_w, next_h, next_base,
+				with_alpha(style.stroke_color, 0.65f), 1.2f, next_font,
+				scale);
 
 		if (!locked)
 		{

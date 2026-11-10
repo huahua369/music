@@ -254,18 +254,24 @@ bool PlaybackStore::load()
 				session_.desktop_lyrics_y =
 					get_or<std::int32_t>(s, "desktop_lyrics_y", -32000);
 				// 桌面歌词外观：旧文件没有这些键时保持「跟随主题 +
-				// 默认独立色 + 无文本底色」。颜色按 0xAARRGGBB 存。
+				// 默认独立色 + 白色未播放文字」。颜色按 0xAARRGGBB 存。
 				session_.desktop_lyrics_follow_theme =
 					get_or<int>(s, "desktop_lyrics_follow_theme", 1) != 0;
 				session_.desktop_lyrics_color = static_cast<std::uint32_t>(
 					get_or<std::int64_t>(s, "desktop_lyrics_color",
 						0xFFFFFFFFLL));
-				session_.desktop_lyrics_glow_color =
+				// 描边色的旧键名是 glow（外发光），保留读取以兼容上一版。
+				if (s.find("desktop_lyrics_stroke_color") != s.end())
+					session_.desktop_lyrics_stroke_color =
+						static_cast<std::uint32_t>(get_or<std::int64_t>(s,
+							"desktop_lyrics_stroke_color", 0xFF7FB8FFLL));
+				else
+					session_.desktop_lyrics_stroke_color =
+						static_cast<std::uint32_t>(get_or<std::int64_t>(s,
+							"desktop_lyrics_glow_color", 0xFF7FB8FFLL));
+				session_.desktop_lyrics_base_color =
 					static_cast<std::uint32_t>(get_or<std::int64_t>(s,
-						"desktop_lyrics_glow_color", 0xFF7FB8FFLL));
-				session_.desktop_lyrics_bg_color =
-					static_cast<std::uint32_t>(get_or<std::int64_t>(s,
-						"desktop_lyrics_bg_color", 0x00000000LL));
+						"desktop_lyrics_base_color", 0xFFFFFFFFLL));
 			}
 			// 配色主题：顶层 "theme"（旧文件缺键 → 0 暗色）。
 	theme_index_ = get_or<int>(j, "theme", 0);
@@ -356,10 +362,10 @@ bool PlaybackStore::save() const
 			session_.desktop_lyrics_follow_theme ? 1 : 0;
 		s["desktop_lyrics_color"] =
 			static_cast<std::int64_t>(session_.desktop_lyrics_color);
-		s["desktop_lyrics_glow_color"] =
-			static_cast<std::int64_t>(session_.desktop_lyrics_glow_color);
-		s["desktop_lyrics_bg_color"] =
-			static_cast<std::int64_t>(session_.desktop_lyrics_bg_color);
+		s["desktop_lyrics_stroke_color"] =
+			static_cast<std::int64_t>(session_.desktop_lyrics_stroke_color);
+		s["desktop_lyrics_base_color"] =
+			static_cast<std::int64_t>(session_.desktop_lyrics_base_color);
 		j["theme"] = theme_index_;
 	j["reduce_animations"] = reduce_animations_ ? 1 : 0;
 	j["rg_enabled"] = rg_enabled_ ? 1 : 0;
