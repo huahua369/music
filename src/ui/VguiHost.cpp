@@ -7137,6 +7137,11 @@ struct VguiHost::Impl {
 
 		vg_fbo_t* fbo = &window->fbo;
 
+		// 桌面歌词的呈现与主窗口渲染解耦：上一帧画进离屏纹理的歌词在这里
+		// 回读并提交给分层窗口，随后才决定本帧要不要再录一份新的。
+		if (desktop_lyrics)
+			desktop_lyrics->present_pending();
+
 		// 最小化：交换链获取会阻塞/失败，跳过本帧绘制；但自动换歌、睡眠
 		// 定时、SMTC 等播放逻辑必须继续跑，否则最小化听歌到曲末就停摆。
 		if ((SDL_GetWindowFlags(window->window) & SDL_WINDOW_MINIMIZED) != 0)
@@ -7327,6 +7332,12 @@ bool VguiHost::create(const char* title, int width, int height)
 		self.shell.rg_enabled = self.shell.store.rg_enabled();
 		self.shell.spectrum_centered = self.shell.store.spectrum_centered();
 		self.shell.spectrum_flow = self.shell.store.spectrum_flow();
+		// 桌面歌词开关/锁定态：在首屏构建前恢复，设置页开关与播放栏
+		// 「词」按钮才能显示正确状态。
+		self.shell.desktop_lyrics_on =
+			self.shell.store.session().desktop_lyrics;
+		self.shell.desktop_lyrics_locked =
+			self.shell.store.session().desktop_lyrics_locked;
 	}
 
 	// 窗口直接以保存的尺寸创建（M6 窗口状态记忆），避免「默认尺寸→
@@ -7474,6 +7485,13 @@ bool VguiHost::create(const char* title, int width, int height)
 		}
 	}
 	const std::uint64_t t2 = SDL_GetTicks();
+	// 桌面歌词浮层：透明置顶窗口 + 独立 vgui/rvg。创建失败不影响主界面，
+	// 只是「词」按钮/快捷键暂时没有可显示的窗口。
+	if (self.create_desktop_lyrics())
+		std::printf("[desktop-lyrics] ready (%s)\n",
+			self.shell.desktop_lyrics_on ? "enabled" : "hidden");
+	else
+		std::fprintf(stderr, "[desktop-lyrics] unavailable\n");
 	build_layout(self.ui, self.shell);
 	const std::uint64_t t3 = SDL_GetTicks();
 	// 启动分段耗时：大曲库下用来看瓶颈在磁盘/JSON 还是首屏构建。

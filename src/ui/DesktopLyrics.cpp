@@ -1,19 +1,25 @@
 // DesktopLyrics.cpp: 桌面歌词浮层的窗口、命中测试与自绘实现。
 //
-// 渲染路线：复用 vgui/SDL3 的多窗口能力。每个窗口有自己的 vgui_context 和
-// rvg_t，主窗口与浮层在同一帧里各录制一份 draw list，再由一次
-// vgpu_render_frame() 分别提交到各自的 swapchain。
+// 渲染路线：歌词先在离屏 FBO 里用 vgui/ovg 渲染，再把像素回读到 CPU，最后
+// 通过 WS_EX_LAYERED + UpdateLayeredWindow 贴到桌面上。SDL3 GPU API 明确
+// 拒绝 SDL_WINDOW_TRANSPARENT（见 SDL_ClaimWindowForGPUDevice），所以不能用
+// 普通交换链窗口直接做逐像素透明。
 //
 // 透明与穿透：
-//   - 窗口使用 SDL_WINDOW_TRANSPARENT（Vulkan 走预乘 alpha 合成）。
+//   - 窗口是分层窗口，位图使用预乘 alpha，完全透明处自然不遮挡桌面。
 //   - 子类化 HWND 处理 WM_NCHITTEST：锁定时文字区域返回 HTTRANSPARENT，
 //     只有右上角锁按钮返回 HTCLIENT；解锁后文字区域返回 HTCAPTION，
 //     由系统原生拖动窗口。
+//
+// 同步：离屏 FBO 与主窗口在同一次 vgpu_render_frame() 里提交；下一帧开头
+// 再用独立命令缓冲把上一帧的纹理下载回来并提交给分层窗口，避免在渲染
+// 提交后立刻等待 GPU。
 #include "DesktopLyrics.h"
 
 #include "library/Lyrics.h"
 
 #include <SDL3/SDL.h>
+#include <SDL3/SDL_gpu.h>
 #include <vgui/backend/vgui_sdl3.h>
 #include <vgui/vgui.h>
 
@@ -29,6 +35,7 @@
 #endif
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -44,6 +51,10 @@ namespace {
 constexpr int kWindowWidth = 960;    // 逻辑点，实际像素由 DPI 缩放
 constexpr int kWindowHeight = 168;
 constexpr float kPi = 3.14159265358979323846f;
+
+// 进度变化的最小重绘间隔。回读是 GPU -> CPU 的整窗拷贝，30fps 足够顺滑，
+// 也能避免在主循环里每帧都做一次下载。
+constexpr Uint64 kMinRenderIntervalMs = 33;
 
 constexpr std::uint32_t kBaseText = 0xE8FFFFFF;
 constexpr std::uint32_t kBaseTextDim = 0xC8FFFFFF;
@@ -89,6 +100,19 @@ bool point_on_display(int x, int y)
 	}
 	SDL_free(displays);
 	return found;
+}
+
+// 回读纹理的字节序：分层窗口位图固定是 BGRA 预乘 alpha。
+bool format_is_bgra(SDL_GPUTextureFormat format)
+{
+	return format == SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM ||
+		format == SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM_SRGB;
+}
+
+bool format_is_rgba(SDL_GPUTextureFormat format)
+{
+	return format == SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM ||
+		format == SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB;
 }
 
 struct DisplayLine {
@@ -190,10 +214,32 @@ struct DesktopLyrics::Impl {
 	app_mgr* app = nullptr;
 	font_familys_t* fonts = nullptr;
 	ovg_ctx_cb* commands = nullptr;
-	os_window* window = nullptr;
+	SDL_Window* window = nullptr;
 	vgui_context* ui = nullptr;
 	rvg_t* canvas = nullptr;
 	vgui_widget* custom = nullptr;
+
+	// 离屏目标与回读。fbo 属于主窗口共享的 vgpu 上下文，颜色格式与交换链
+	// 一致（Windows 上通常是 BGRA8）。
+	vgpu_ctx_t* gpu_ctx = nullptr;
+	vg_fbo_t fbo = {};
+	SDL_GPUTransferBuffer* readback = nullptr;
+	int readback_bytes = 0;
+	bool awaiting_present = false;
+	bool needs_render = false;
+	bool force_render = true;
+	bool readback_error_logged = false;
+	Uint64 last_render_ms = 0;
+
+#ifdef _WIN32
+	// 分层窗口位图（预乘 BGRA、自上而下）。
+	HDC dib_dc = nullptr;
+	HBITMAP dib = nullptr;
+	HBITMAP dib_old = nullptr;
+	void* dib_bits = nullptr;
+	int dib_w = 0;
+	int dib_h = 0;
+#endif
 
 	bool enabled = false;
 	bool locked = true;
@@ -212,6 +258,15 @@ struct DesktopLyrics::Impl {
 	float progress = 0.0f;
 	std::uint32_t accent = 0xFF5B9CFF;
 
+	// 已经写进离屏纹理的视觉状态。用它们判断“这一帧真的需要重绘吗”，
+	// 暂停时就能完全跳过渲染与回读。
+	std::string drawn_title;
+	bool drawn_lines_empty = true;
+	std::size_t drawn_active = 0;
+	float drawn_progress = -1.0f;
+	bool drawn_locked = true;
+	std::uint32_t drawn_accent = 0;
+
 	// 自绘时缓存的锁按钮矩形（物理像素），WM_NCHITTEST 用它做命中测试。
 	float button_x = 0.0f;
 	float button_y = 0.0f;
@@ -221,7 +276,20 @@ struct DesktopLyrics::Impl {
 #ifdef _WIN32
 	HWND hwnd = nullptr;
 	WNDPROC old_proc = nullptr;
+	bool button_pressed = false;
 	static std::unordered_map<HWND, Impl*> wnd_map;
+
+	bool over_button(int client_x, int client_y) const
+	{
+		return client_x >= button_x && client_x <= button_x + button_w &&
+			client_y >= button_y && client_y <= button_y + button_h;
+	}
+
+	void toggle_locked()
+	{
+		locked = !locked;
+		force_render = true;
+	}
 
 	static LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg,
 		WPARAM wparam, LPARAM lparam)
@@ -238,6 +306,35 @@ struct DesktopLyrics::Impl {
 		}
 		if (self && msg == WM_MOUSEACTIVATE)
 			return MA_NOACTIVATE;
+		// 解锁后文字区域是 HTCAPTION，系统默认会在双击时最大化无边框窗口。
+		// 浮层尺寸固定，吞掉双击避免它被撑满整块屏幕。
+		if (self && msg == WM_NCLBUTTONDBLCLK)
+			return 0;
+
+		// 锁按钮是唯一的客户端区域；按下/抬起都只在这个小矩形内处理。
+		if (self && msg == WM_LBUTTONDOWN &&
+			self->over_button(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)))
+		{
+			self->button_pressed = true;
+			SetCapture(hwnd);
+			return 0;
+		}
+		if (self && msg == WM_LBUTTONUP && self->button_pressed)
+		{
+			self->button_pressed = false;
+			ReleaseCapture();
+			if (self->over_button(GET_X_LPARAM(lparam),
+				GET_Y_LPARAM(lparam)))
+				self->toggle_locked();
+			return 0;
+		}
+		if (self && msg == WM_SETCURSOR &&
+			LOWORD(lparam) == HTCLIENT)
+		{
+			// 只有锁按钮会返回 HTCLIENT，这里用小手提示可点击。
+			SetCursor(LoadCursorA(nullptr, IDC_HAND));
+			return TRUE;
+		}
 
 		WNDPROC old = self ? self->old_proc : nullptr;
 		if (msg == WM_NCDESTROY && self)
@@ -275,18 +372,77 @@ struct DesktopLyrics::Impl {
 
 	~Impl() { destroy(); }
 
+#ifdef _WIN32
+	void release_dib()
+	{
+		if (dib_dc && dib_old)
+			SelectObject(dib_dc, dib_old);
+		if (dib)
+			DeleteObject(dib);
+		if (dib_dc)
+			DeleteDC(dib_dc);
+		dib_dc = nullptr;
+		dib = nullptr;
+		dib_old = nullptr;
+		dib_bits = nullptr;
+		dib_w = 0;
+		dib_h = 0;
+	}
+
+	bool create_dib(int width, int height)
+	{
+		release_dib();
+		if (width <= 0 || height <= 0)
+			return false;
+		BITMAPINFO bmi{};
+		bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+		bmi.bmiHeader.biWidth = width;
+		bmi.bmiHeader.biHeight = -height;   // 自上而下，和 vgui 坐标一致
+		bmi.bmiHeader.biPlanes = 1;
+		bmi.bmiHeader.biBitCount = 32;
+		bmi.bmiHeader.biCompression = BI_RGB;
+		HDC screen = GetDC(nullptr);
+		if (!screen)
+			return false;
+		dib_dc = CreateCompatibleDC(screen);
+		dib = CreateDIBSection(screen, &bmi, DIB_RGB_COLORS,
+			&dib_bits, nullptr, 0);
+		ReleaseDC(nullptr, screen);
+		if (!dib_dc || !dib || !dib_bits)
+		{
+			release_dib();
+			return false;
+		}
+		dib_old = static_cast<HBITMAP>(SelectObject(dib_dc, dib));
+		dib_w = width;
+		dib_h = height;
+		return true;
+	}
+
+	void present_layered()
+	{
+		if (!hwnd || !dib_dc || !dib_bits)
+			return;
+		HDC screen = GetDC(nullptr);
+		if (!screen)
+			return;
+		POINT src{ 0, 0 };
+		SIZE size{ dib_w, dib_h };
+		BLENDFUNCTION blend{};
+		blend.BlendOp = AC_SRC_OVER;
+		blend.SourceConstantAlpha = 255;
+		blend.AlphaFormat = AC_SRC_ALPHA;
+		UpdateLayeredWindow(hwnd, screen, nullptr, &size, dib_dc, &src,
+			0, &blend, ULW_ALPHA);
+		ReleaseDC(nullptr, screen);
+	}
+#endif
+
 	void destroy()
 	{
-		if (!app && !ui && !canvas)
-			return;
+		awaiting_present = false;
+		needs_render = false;
 
-		if (window && window->viewport && window->viewport->ui == ui)
-			window->viewport->ui = nullptr;
-		if (ui)
-		{
-			vgui_destroy(ui);
-			ui = nullptr;
-		}
 #ifdef _WIN32
 		if (hwnd)
 		{
@@ -297,15 +453,31 @@ struct DesktopLyrics::Impl {
 			hwnd = nullptr;
 			old_proc = nullptr;
 		}
+		release_dib();
 #endif
+		if (ui)
+		{
+			vgui_destroy(ui);
+			ui = nullptr;
+		}
 		if (commands && canvas)
 		{
 			commands->destroy_rvg(canvas);
 			canvas = nullptr;
 		}
-		if (app && window)
+		if (app && app->device)
+			SDL_WaitForGPUIdle(app->device);
+		vgpu_destroy_fbo(&fbo);
+		gpu_ctx = nullptr;
+		if (app && app->device && readback)
 		{
-			app->destroy(window->id);
+			SDL_ReleaseGPUTransferBuffer(app->device, readback);
+			readback = nullptr;
+			readback_bytes = 0;
+		}
+		if (window)
+		{
+			SDL_DestroyWindow(window);
 			window = nullptr;
 		}
 		custom = nullptr;
@@ -323,35 +495,277 @@ struct DesktopLyrics::Impl {
 		button_y = margin;
 	}
 
+	bool rebuild_target(int width, int height)
+	{
+		if (!gpu_ctx || width <= 0 || height <= 0)
+			return false;
+		if (app && app->device)
+			SDL_WaitForGPUIdle(app->device);
+		vgpu_destroy_fbo(&fbo);
+		fbo = vgpu_create_fbo(gpu_ctx, width, height);
+		// 同一张纹理每帧重写时，cycle 让 SDL 轮换内部资源，避免和上一帧
+		// 尚未完成的绘制产生写-写依赖。
+		fbo.cycle_target = true;
+		awaiting_present = false;
+		if (!fbo.color_tex)
+		{
+			std::fprintf(stderr, "[desktop-lyrics] create fbo failed: %s\n",
+				SDL_GetError());
+			return false;
+		}
+		return true;
+	}
+
+	bool ensure_readback_buffer(int width, int height)
+	{
+		if (!app || !app->device)
+			return false;
+		const int need = width * height * 4;
+		if (readback && readback_bytes >= need)
+			return true;
+		if (readback)
+			SDL_ReleaseGPUTransferBuffer(app->device, readback);
+		readback = nullptr;
+		readback_bytes = 0;
+		SDL_GPUTransferBufferCreateInfo info{};
+		info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
+		info.size = static_cast<Uint32>(need);
+		readback = SDL_CreateGPUTransferBuffer(app->device, &info);
+		if (!readback)
+		{
+			std::fprintf(stderr,
+				"[desktop-lyrics] create readback buffer failed: %s\n",
+				SDL_GetError());
+			return false;
+		}
+		readback_bytes = need;
+		return true;
+	}
+
+	// 把离屏纹理的上一帧内容下载到分层窗口位图。调用点在本帧渲染之前，
+	// 所以下载的确定是“已经画完、还没被新帧覆盖”的内容。
+	void present_pending()
+	{
+		if (!enabled || !awaiting_present)
+			return;
+		awaiting_present = false;
+		if (!window || !app || !app->device)
+			return;
+		if (gpu_ctx != app->vgctx)
+		{
+			// 主上下文被 MSAA 切换等操作替换：下一帧重建目标。
+			force_render = true;
+			return;
+		}
+#ifdef _WIN32
+		if (!hwnd || !dib_dc || !dib_bits)
+		{
+			force_render = true;
+			return;
+		}
+#endif
+		const int w = last_width;
+		const int h = last_height;
+		if (w <= 0 || h <= 0 || !ensure_readback_buffer(w, h))
+		{
+			force_render = true;
+			return;
+		}
+		SDL_GPUTexture* texture = vgpu_fbo_color_texture(&fbo);
+		if (!texture)
+		{
+			force_render = true;
+			return;
+		}
+
+		const SDL_GPUTextureFormat format = vgpu_color_format(gpu_ctx);
+		const bool bgra = format_is_bgra(format);
+		const bool rgba = format_is_rgba(format);
+		if (!bgra && !rgba)
+		{
+			if (!readback_error_logged)
+			{
+				readback_error_logged = true;
+				std::fprintf(stderr,
+					"[desktop-lyrics] unsupported color format %d\n",
+					static_cast<int>(format));
+			}
+			force_render = true;
+			return;
+		}
+
+		SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(app->device);
+		if (!cmd)
+		{
+			force_render = true;
+			return;
+		}
+		SDL_GPUCopyPass* pass = SDL_BeginGPUCopyPass(cmd);
+		if (!pass)
+		{
+			SDL_CancelGPUCommandBuffer(cmd);
+			force_render = true;
+			return;
+		}
+		SDL_GPUTextureRegion source{};
+		source.texture = texture;
+		source.w = static_cast<Uint32>(w);
+		source.h = static_cast<Uint32>(h);
+		source.d = 1;
+		SDL_GPUTextureTransferInfo destination{};
+		destination.transfer_buffer = readback;
+		SDL_DownloadFromGPUTexture(pass, &source, &destination);
+		SDL_EndGPUCopyPass(pass);
+
+		SDL_GPUFence* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
+		if (!fence)
+		{
+			force_render = true;
+			return;
+		}
+		SDL_WaitForGPUFences(app->device, true, &fence, 1);
+		SDL_ReleaseGPUFence(app->device, fence);
+
+		void* mapped = SDL_MapGPUTransferBuffer(app->device, readback, false);
+		if (!mapped)
+		{
+			force_render = true;
+			return;
+		}
+
+#ifdef _WIN32
+		const std::size_t pixels =
+			static_cast<std::size_t>(w) * static_cast<std::size_t>(h);
+		if (dib_w == w && dib_h == h && dib_bits)
+		{
+			std::uint8_t* dst = static_cast<std::uint8_t*>(dib_bits);
+			const std::uint8_t* src = static_cast<const std::uint8_t*>(mapped);
+			if (bgra)
+			{
+				std::memcpy(dst, src, pixels * 4);
+			}
+			else
+			{
+				for (std::size_t i = 0; i < pixels; ++i)
+				{
+					dst[i * 4 + 0] = src[i * 4 + 2];
+					dst[i * 4 + 1] = src[i * 4 + 1];
+					dst[i * 4 + 2] = src[i * 4 + 0];
+					dst[i * 4 + 3] = src[i * 4 + 3];
+				}
+			}
+			present_layered();
+		}
+#else
+		(void)bgra;
+		(void)rgba;
+#endif
+		SDL_UnmapGPUTransferBuffer(app->device, readback);
+	}
+
+	void ensure_target_size()
+	{
+		if (!window || !ui || !app || !app->vgctx)
+			return;
+		int w = 0, h = 0;
+		if (!SDL_GetWindowSizeInPixels(window, &w, &h) || w <= 0 || h <= 0)
+			return;
+
+		// 文本图元用 rvg_t::width/height 构建正交投影（见 ovg 的
+		// submit_draw_list）；不更新会让文字被变换到屏幕外。
+		if (canvas)
+		{
+			canvas->width = w;
+			canvas->height = h;
+		}
+
+		float scale = SDL_GetWindowDisplayScale(window);
+		if (!std::isfinite(scale) || scale <= 0.0f)
+			scale = 1.0f;
+		if (std::fabs(scale - ui_scale) > 1e-4f)
+		{
+			ui_scale = scale;
+			vgui_context_set_ui_scale(ui, scale);
+			force_render = true;
+		}
+
+		if (gpu_ctx != app->vgctx)
+		{
+			gpu_ctx = app->vgctx;
+			if (!rebuild_target(w, h))
+				return;
+			vgui_context_set_size(ui, w, h);
+			last_width = w;
+			last_height = h;
+#ifdef _WIN32
+			create_dib(w, h);
+#endif
+			force_render = true;
+			return;
+		}
+
+		if (w != last_width || h != last_height)
+		{
+			if (!rebuild_target(w, h))
+				return;
+			vgui_context_set_size(ui, w, h);
+			last_width = w;
+			last_height = h;
+#ifdef _WIN32
+			create_dib(w, h);
+#endif
+			force_render = true;
+		}
+	}
+
 	bool create()
 	{
-		if (!app || !fonts || !commands)
+		if (!app || !app->device || !app->vgctx || !fonts || !commands)
 			return false;
 
-		window = app->create2("桌面歌词", 0, 0, kWindowWidth, kWindowHeight,
-			ef_borderless | ef_transparent | ef_utility | ef_vulkan, nullptr);
-		if (!window || !window->window)
+		// 分层窗口自己管理像素，不参与 SDL GPU 的窗口/交换链。
+		SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, "0");
+		SDL_SetHint("SDL_BORDERLESS_WINDOWED_STYLE", "0");
+		window = SDL_CreateWindow("桌面歌词", kWindowWidth, kWindowHeight,
+			SDL_WINDOW_BORDERLESS | SDL_WINDOW_UTILITY |
+			SDL_WINDOW_NOT_FOCUSABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY |
+			SDL_WINDOW_HIDDEN);
+		SDL_ResetHint("SDL_BORDERLESS_WINDOWED_STYLE");
+		SDL_ResetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN);
+		if (!window)
 		{
 			std::fprintf(stderr, "[desktop-lyrics] create window failed: %s\n",
 				SDL_GetError());
 			return false;
 		}
 
-		SDL_SetWindowAlwaysOnTop(window->window, true);
-		SDL_SetWindowFocusable(window->window, false);
-		SDL_SetWindowResizable(window->window, false);
+		SDL_SetWindowAlwaysOnTop(window, true);
+		SDL_SetWindowResizable(window, false);
 
 #ifdef _WIN32
 		hwnd = static_cast<HWND>(SDL_GetPointerProperty(
-			SDL_GetWindowProperties(window->window),
+			SDL_GetWindowProperties(window),
 			SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
-		if (hwnd)
+		if (!hwnd)
 		{
-			wnd_map[hwnd] = this;
-			old_proc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(hwnd,
-				GWLP_WNDPROC,
-				reinterpret_cast<LONG_PTR>(&Impl::overlay_wnd_proc)));
+			std::fprintf(stderr, "[desktop-lyrics] no HWND\n");
+			destroy();
+			return false;
 		}
+		const LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+		SetWindowLongPtrW(hwnd, GWL_EXSTYLE,
+			ex | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE);
+		SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+			SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+		wnd_map[hwnd] = this;
+		old_proc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(hwnd,
+			GWLP_WNDPROC,
+			reinterpret_cast<LONG_PTR>(&Impl::overlay_wnd_proc)));
+#else
+		// 非 Windows 平台暂时没有分层窗口实现。
+		std::fprintf(stderr, "[desktop-lyrics] unsupported platform\n");
+		destroy();
+		return false;
 #endif
 
 		ui = vgui_create(fonts, 26.0f);
@@ -383,63 +797,106 @@ struct DesktopLyrics::Impl {
 		vgui_widget_set_background(custom, 0x00000000);
 		vgui_widget_set_border(custom, 0x00000000, 0.0f);
 		vgui_custom_set_draw(custom, &Impl::on_draw, this);
-		vgui_custom_set_event(custom, &Impl::on_event, this);
 		vgui_custom_set_clip_content(custom, 1);
 		vgui_widget_set_cursor(custom, VGUI_CURSOR_HAND);
 
-		window->viewport->ui = ui;
-		last_width = 0;
-		last_height = 0;
-		SDL_HideWindow(window->window);
+		int px_w = kWindowWidth, px_h = kWindowHeight;
+		SDL_GetWindowSizeInPixels(window, &px_w, &px_h);
+		if (px_w <= 0 || px_h <= 0)
+		{
+			px_w = kWindowWidth;
+			px_h = kWindowHeight;
+		}
+		float scale = SDL_GetWindowDisplayScale(window);
+		if (!std::isfinite(scale) || scale <= 0.0f)
+			scale = 1.0f;
+		ui_scale = scale;
+		vgui_context_set_ui_scale(ui, scale);
+		vgui_context_set_size(ui, px_w, px_h);
+		if (canvas)
+		{
+			canvas->width = px_w;
+			canvas->height = px_h;
+		}
+
+		gpu_ctx = app->vgctx;
+		if (!rebuild_target(px_w, px_h))
+		{
+			destroy();
+			return false;
+		}
+		last_width = px_w;
+		last_height = px_h;
+
+		const SDL_GPUTextureFormat format = vgpu_color_format(gpu_ctx);
+		if (!format_is_bgra(format) && !format_is_rgba(format))
+		{
+			std::fprintf(stderr,
+				"[desktop-lyrics] unsupported color format %d\n",
+				static_cast<int>(format));
+			destroy();
+			return false;
+		}
+
+#ifdef _WIN32
+		if (!create_dib(px_w, px_h))
+		{
+			std::fprintf(stderr, "[desktop-lyrics] create DIB failed\n");
+			destroy();
+			return false;
+		}
+#endif
+
+		SDL_HideWindow(window);
 		return true;
 	}
 
 	void apply_default_position()
 	{
-		if (!window || !window->window)
+		if (!window)
 			return;
 		SDL_Rect bounds{};
 		if (!SDL_GetDisplayUsableBounds(SDL_GetPrimaryDisplay(), &bounds))
 		{
 			int w = kWindowWidth, h = kWindowHeight;
-			SDL_GetWindowSize(window->window, &w, &h);
-			SDL_SetWindowPosition(window->window,
+			SDL_GetWindowSize(window, &w, &h);
+			SDL_SetWindowPosition(window,
 				(1920 - w) / 2, 1080 - h - 80);
 			return;
 		}
 		int w = kWindowWidth, h = kWindowHeight;
-		SDL_GetWindowSize(window->window, &w, &h);
+		SDL_GetWindowSize(window, &w, &h);
 		int x = bounds.x + (bounds.w - w) / 2;
 		int y = bounds.y + bounds.h - h - 80;
 		if (y < bounds.y)
 			y = bounds.y;
-		SDL_SetWindowPosition(window->window, x, y);
+		SDL_SetWindowPosition(window, x, y);
 	}
 
 	void apply_saved_position()
 	{
-		if (!window || !window->window)
+		if (!window)
 			return;
 		int w = kWindowWidth, h = kWindowHeight;
-		SDL_GetWindowSize(window->window, &w, &h);
+		SDL_GetWindowSize(window, &w, &h);
 		if (saved_x > -30000 && saved_y > -30000 &&
 			point_on_display(saved_x + w / 2, saved_y + h / 2))
-			SDL_SetWindowPosition(window->window, saved_x, saved_y);
+			SDL_SetWindowPosition(window, saved_x, saved_y);
 		else
 			apply_default_position();
 		int x = 0, y = 0;
-		SDL_GetWindowPosition(window->window, &x, &y);
+		SDL_GetWindowPosition(window, &x, &y);
 		saved_x = x;
 		saved_y = y;
 	}
 
 	void ensure_on_screen()
 	{
-		if (!window || !window->window)
+		if (!window)
 			return;
 		int x = 0, y = 0, w = kWindowWidth, h = kWindowHeight;
-		SDL_GetWindowPosition(window->window, &x, &y);
-		SDL_GetWindowSize(window->window, &w, &h);
+		SDL_GetWindowPosition(window, &x, &y);
+		SDL_GetWindowSize(window, &w, &h);
 		if (!point_on_display(x + w / 2, y + h / 2))
 			apply_default_position();
 	}
@@ -447,17 +904,21 @@ struct DesktopLyrics::Impl {
 	void set_enabled(bool on)
 	{
 		enabled = on;
-		if (!window || !window->window)
+		if (!window)
 			return;
 		if (on)
 		{
 			ensure_on_screen();
-			SDL_ShowWindow(window->window);
-			SDL_SetWindowAlwaysOnTop(window->window, true);
+			SDL_ShowWindow(window);
+			SDL_SetWindowAlwaysOnTop(window, true);
+			force_render = true;
+			last_render_ms = 0;
 		}
 		else
 		{
-			SDL_HideWindow(window->window);
+			awaiting_present = false;
+			needs_render = false;
+			SDL_HideWindow(window);
 		}
 	}
 
@@ -469,6 +930,7 @@ struct DesktopLyrics::Impl {
 		normalize_lines(lyrics, lines);
 		active = 0;
 		progress = 0.0f;
+		force_render = true;
 	}
 
 	void update_content(const std::string& path, const std::string& title,
@@ -504,28 +966,33 @@ struct DesktopLyrics::Impl {
 
 	void update(float delta)
 	{
-		if (!enabled || !window || !window->window || !ui || !canvas)
+		if (!enabled || !window || !ui || !canvas)
 			return;
 
-		int w = 0, h = 0;
-		if (!SDL_GetWindowSizeInPixels(window->window, &w, &h) ||
-			w <= 0 || h <= 0)
+		ensure_target_size();
+		if (!gpu_ctx || !app || gpu_ctx != app->vgctx || !fbo.color_tex)
 			return;
-		window->sync_ui_scale();
-		ui_scale = vgui_context_get_ui_scale(ui);
-		if (ui_scale <= 0.0f)
-			ui_scale = 1.0f;
 
-		if (w != last_width || h != last_height)
+		const bool empty = lines.empty();
+		const bool structural = force_render ||
+			empty != drawn_lines_empty ||
+			track_title != drawn_title ||
+			active != drawn_active ||
+			locked != drawn_locked ||
+			accent != drawn_accent;
+		const bool progress_moved =
+			std::fabs(progress - drawn_progress) >= 0.0015f;
+		const Uint64 now = SDL_GetTicks();
+		const bool interval_elapsed =
+			now - last_render_ms >= kMinRenderIntervalMs;
+
+		// 只有进度推进时可以节流；切行、锁状态、曲名等变化立即重绘。
+		if (structural || (progress_moved && interval_elapsed))
 		{
-			last_width = w;
-			last_height = h;
-			vgui_context_set_size(ui, w, h);
-			canvas->width = w;
-			canvas->height = h;
+			vgui_update(ui, delta);
+			needs_render = true;
+			force_render = false;
 		}
-		compute_button_rect(static_cast<float>(w), ui_scale);
-		vgui_update(ui, delta);
 	}
 
 	void draw(vgui_widget* widget, ovg_ctx_cb* cb, rvg_t* vg,
@@ -649,39 +1116,26 @@ struct DesktopLyrics::Impl {
 				abs_x, abs_y, abs_w, abs_h);
 	}
 
-	int on_event(vgui_widget* widget, const vgui_event* event)
-	{
-		if (!event || event->type != VGUI_EVENT_CLICK ||
-			event->button != 1)
-			return 0;
-		float w = 0.0f, h = 0.0f;
-		vgui_widget_get_rect(widget, nullptr, nullptr, &w, &h);
-		const float scale = ui_scale > 0.0f ? ui_scale : 1.0f;
-		compute_button_rect(w, scale);
-		if (event->x >= button_x && event->x <= button_x + button_w &&
-			event->y >= button_y && event->y <= button_y + button_h)
-		{
-			locked = !locked;
-			return 1;
-		}
-		return 0;
-	}
-
-	static int on_event(vgui_widget* widget, const vgui_event* event,
-		void* user)
-	{
-		return user ? static_cast<Impl*>(user)->on_event(widget, event) : 0;
-	}
-
 	void append_draw_data(draw_datas_cx& out)
 	{
-		if (!enabled || !window || !ui || !canvas || !commands)
+		if (!enabled || !needs_render || awaiting_present ||
+			!window || !ui || !canvas || !commands || !fbo.color_tex)
 			return;
 		commands->clear(canvas);
 		commands->reset_clip(canvas, 1);
 		vgui_draw(ui, commands, canvas);
-		out.set(&window->fbo);
+		out.set(&fbo);
 		out.add(canvas);
+
+		needs_render = false;
+		awaiting_present = true;
+		last_render_ms = SDL_GetTicks();
+		drawn_title = track_title;
+		drawn_lines_empty = lines.empty();
+		drawn_active = active;
+		drawn_progress = progress;
+		drawn_locked = locked;
+		drawn_accent = accent;
 	}
 };
 
@@ -717,7 +1171,8 @@ void DesktopLyrics::destroy()
 
 bool DesktopLyrics::valid() const
 {
-	return impl_ && impl_->window && impl_->ui && impl_->canvas;
+	return impl_ && impl_->window && impl_->ui && impl_->canvas &&
+		impl_->fbo.color_tex;
 }
 
 bool DesktopLyrics::enabled() const
@@ -738,8 +1193,11 @@ void DesktopLyrics::set_enabled(bool on)
 
 void DesktopLyrics::set_locked(bool locked)
 {
-	if (impl_)
+	if (impl_ && impl_->locked != locked)
+	{
 		impl_->locked = locked;
+		impl_->force_render = true;
+	}
 }
 
 void DesktopLyrics::restore_position(int x, int y)
@@ -759,9 +1217,9 @@ void DesktopLyrics::position(int* x, int* y) const
 		if (y) *y = -32000;
 		return;
 	}
-	if (impl_->window && impl_->window->window)
+	if (impl_->window)
 	{
-		SDL_GetWindowPosition(impl_->window->window, x, y);
+		SDL_GetWindowPosition(impl_->window, x, y);
 		return;
 	}
 	if (x) *x = impl_->saved_x;
@@ -777,6 +1235,12 @@ void DesktopLyrics::update(float delta, const std::string& track_path,
 	impl_->update_content(track_path, track_title, position_ms,
 		duration_ms, accent_color);
 	impl_->update(delta);
+}
+
+void DesktopLyrics::present_pending()
+{
+	if (impl_)
+		impl_->present_pending();
 }
 
 void DesktopLyrics::append_draw_data(draw_datas_cx& out)

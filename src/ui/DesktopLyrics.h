@@ -1,8 +1,9 @@
 // DesktopLyrics.h: 桌面歌词浮层。
 //
 // 独立的置顶透明窗口，与主窗口共用同一个 GPU 设备，但拥有自己的
-// vgui_context / rvg_t。歌词按播放进度做卡拉 OK 填充；锁定状态下文字区域
-// 对鼠标完全透明，只有右上角的锁按钮可点击；解锁后整窗可拖动。
+// vgui_context / rvg_t。歌词先渲染到离屏纹理，再回读给分层窗口显示；
+// 锁定状态下文字区域对鼠标完全透明，只有右上角的锁按钮可点击；解锁后
+// 整窗可拖动。
 #pragma once
 
 #include <cstdint>
@@ -46,7 +47,12 @@ public:
 		const std::string& track_title, double position_ms,
 		double duration_ms, std::uint32_t accent_color);
 
-	// 录制本帧绘制（clear + vgui_draw）并把绘制列表追加到 out。未显示时不做任何事。
+	// 把上一帧离屏渲染的结果回读并提交给分层窗口。应在开始新一帧前调用；
+	// 没有待提交内容时立即返回。
+	void present_pending();
+
+	// 录制本帧绘制（clear + vgui_draw）并把离屏 FBO 的绘制列表追加到 out。
+	// 只有内容变化且达到重绘间隔时才真正追加；未显示时不做任何事。
 	void append_draw_data(draw_datas_cx& out);
 
 	struct Impl;
