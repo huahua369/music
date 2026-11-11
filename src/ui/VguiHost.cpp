@@ -6553,10 +6553,10 @@ void rebuild_lyrics_rows(Shell& shell)
 	shell.lyrics_scroll_current = 0.0f;
 }
 
-// 当前行：白色底字 + 已播放部分用主题色覆盖（卡拉 OK）；已播放行整行
-// 用进度色并按距离淡出；未播放行按距离逐级降亮度/透明度，形成酷我那种
-// 上下渐隐。只在「当前行索引变化」时整列重刷（约每 2~4 秒一次），
-// 逐字进度由 update_lyrics 每帧写入 LyricRow，不触发重排。
+// 当前行：白色底字 + 已播放部分用主题色覆盖（卡拉 OK）；其余行不分
+// 已播放/未播放，都按与当前行的距离逐级淡出，保持原有配色不变。只在
+// 「当前行索引变化」时整列重刷（约每 2~4 秒一次），逐字进度由
+// update_lyrics 每帧写入 LyricRow，不触发重排。
 void style_lyric_lines(Shell& shell, std::size_t active, bool leading)
 {
 	for (std::size_t i = 0; i < shell.lyrics_labels.size(); ++i)
@@ -6566,7 +6566,6 @@ void style_lyric_lines(Shell& shell, std::size_t active, bool leading)
 			? shell.lyrics_rows[i].get() : nullptr;
 		const int d = std::abs(static_cast<int>(i) - static_cast<int>(active));
 		const bool current = d == 0;
-		const bool played = i < active;
 		float size = 15.0f;
 		vgui_color color = kMuted;
 		float opacity = 0.22f;
@@ -6575,25 +6574,6 @@ void style_lyric_lines(Shell& shell, std::size_t active, bool leading)
 			size = 21.0f;
 			color = kText;   // 底字；已播放部分由进度色覆盖
 			opacity = 1.0f;
-		}
-		else if (played)
-		{
-			// 播放过的歌词统一换成进度色，越远越淡，但仍保留颜色。
-			color = kAccent;
-			if (d == 1)
-			{
-				size = 18.0f;
-				opacity = 0.92f;
-			}
-			else if (d == 2)
-			{
-				size = 16.0f;
-				opacity = 0.72f;
-			}
-			else
-			{
-				opacity = std::max(0.30f, 0.58f - (d - 3) * 0.05f);
-			}
 		}
 		else if (d == 1)
 		{
