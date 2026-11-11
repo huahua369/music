@@ -6451,6 +6451,16 @@ void draw_lyric_row(vgui_widget* widget, ovg_ctx_cb* cb, rvg_t* vg,
 	if (!row || !cb || !vg || !widget || row->text.empty() ||
 		w <= 1.0f || h <= 1.0f)
 		return;
+	// 滚动容器把视口外的行裁成 0 尺寸 scissor。这里必须提前返回：
+	// vgui_custom_draw_text_sized 遇到空裁剪会退回按行矩形绘制，让上下
+	// 不可见的歌词重新漏出来。
+	int view[4] = { 0, 0, 0, 0 };
+	if (cb->get_clip_rect)
+	{
+		cb->get_clip_rect(vg, view);
+		if (view[2] == 0 || view[3] == 0)
+			return;
+	}
 	// vgui_custom_draw_text 会把行透明度乘进颜色，与原来的 label 一致。
 	vgui_custom_draw_text_sized(widget, cb, vg, row->text.c_str(),
 		x, y, w, h, row->base_color, 0.5f, 0.5f, 0.0f);
@@ -6527,6 +6537,8 @@ void rebuild_lyrics_rows(Shell& shell)
 		// 行文字用 VGUI_CUSTOM 自绘：底字 + 按进度裁切的进度色，
 		// 实现逐字染色的卡拉 OK 效果（label 只能整行单色）。
 		vgui_widget* label = vgui_widget_add(row, VGUI_CUSTOM, nullptr);
+		// VGUI_CUSTOM 默认继承面板底色和 1px 边框，会显示成行线框。
+		make_flat(label);
 		vgui_widget_set_grow(label, 1.0f);
 		vgui_widget_set_size(label, 0.0f, kLyricRowH);
 		vgui_widget_set_font_size(label, 16.0f);
