@@ -140,19 +140,6 @@ add_executable(music_icon_tool EXCLUDE_FROM_ALL "tools/make_icon.cpp")
 target_compile_features(music_icon_tool PRIVATE cxx_std_23)
 target_include_directories(music_icon_tool PRIVATE "${MUSIC_SOURCE_DIR}/src")
 
-# vcpkg 的 fontconfig 在 Windows 上没有编译默认配置路径；把它复制到可执行
-# 文件旁，VguiHost 会在启动时通过 FONTCONFIG_FILE 指向该配置。
-if(WIN32 AND VCPKG_INSTALLED_DIR AND VCPKG_TARGET_TRIPLET)
-    set(MUSIC_FONTCONFIG_DIR "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/etc/fonts")
-    if(EXISTS "${MUSIC_FONTCONFIG_DIR}")
-        add_custom_command(TARGET music POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_directory
-                "${MUSIC_FONTCONFIG_DIR}"
-                "$<TARGET_FILE_DIR:music>/fonts"
-            COMMENT "Copying fontconfig configuration")
-    endif()
-endif()
-
 if(MSVC)
     target_compile_options(music PRIVATE /W4 /permissive-)
 
@@ -178,14 +165,9 @@ if(MUSIC_BUILD_TESTS)
 endif()
 
 # ---- 打包（M7）：便携 ZIP（CPack）----
-# 内容：music.exe + fontconfig 配置 + 文档与许可证（存在才打包）。
+# 内容：music.exe + 文档与许可证（存在才打包）。
 # 产物：构建目录下 music-<version>-win-x64.zip，命令：cpack -G ZIP -B <目录>。
 install(TARGETS music RUNTIME DESTINATION .)
-if(WIN32 AND VCPKG_INSTALLED_DIR AND VCPKG_TARGET_TRIPLET
-    AND EXISTS "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/etc/fonts")
-    install(DIRECTORY "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/etc/fonts"
-        DESTINATION .)
-endif()
 install(FILES README.md LICENSE.txt DESTINATION . OPTIONAL)
 if(EXISTS "${MUSIC_SOURCE_DIR}/dist/LICENSES")
     install(DIRECTORY "${MUSIC_SOURCE_DIR}/dist/LICENSES" DESTINATION .)

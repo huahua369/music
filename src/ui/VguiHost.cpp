@@ -643,24 +643,6 @@ void build_lyrics_layout(vgui_context* ui, Shell& shell);
 void update_lyrics(Shell& shell, const music::audio::Snapshot& snap);
 constexpr float kLyricRowH = 46.0f;
 
-void configure_fontconfig()
-{
-#if defined(_WIN32)
-	const char* base = SDL_GetBasePath();
-	if (!base)
-		return;
-
-	std::error_code error;
-	const std::filesystem::path conf =
-		std::filesystem::path(base) / "fonts" / "fonts.conf";
-	if (!std::filesystem::is_regular_file(conf, error))
-		return;
-
-	const std::string path = conf.string();
-	_putenv_s("FONTCONFIG_FILE", path.c_str());
-#endif
-}
-
 void apply_theme(vgui_context* ui)
 {
 	vgui_theme theme = {};
@@ -7783,8 +7765,6 @@ bool VguiHost::create(const char* title, int width, int height)
 		return false;
 
 	Impl& self = *impl_;
-
-	configure_fontconfig();
 
 	self.app = new app_mgr();
 	self.app->set_msaa_samples(8);
