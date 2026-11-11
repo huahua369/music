@@ -754,6 +754,68 @@ vgui_widget* add_section_label(vgui_widget* parent, const char* text)
 	return label;
 }
 
+// 设置行右侧的当前值。字体里的句点在 12–16px 只落下一个覆盖不足的
+// 像素，读起来像空格；这里自绘文字并沿基线补一个矢量圆点，同时用
+// 正文色提高对比度，滑杆拖动时数字位置也不随字宽跳动。
+// text 指向 Shell 的 shown_* 缓存：回调每帧读取，缓存寿命长于设置页。
+constexpr float kValueFontSize = 14.0f;
+
+void draw_value_readout(vgui_widget* widget, ovg_ctx_cb* cb, rvg_t* vg,
+	float x, float y, float w, float h, float dt, void* user)
+{
+	(void)dt;
+	const auto* text = static_cast<const std::string*>(user);
+	if (!cb || !vg || !widget || !text || text->empty() || w <= 1.0f)
+		return;
+	// 滚动容器把视口外的行裁成 0 尺寸 scissor；这组数值在设置页底部，
+	// 不提前返回时文字会漏到卡片外面。
+	int view[4] = { 0, 0, 0, 0 };
+	if (cb->get_clip_rect)
+	{
+		cb->get_clip_rect(vg, view);
+		if (view[2] == 0 || view[3] == 0)
+			return;
+	}
+	vgui_custom_draw_text_sized(widget, cb, vg, text->c_str(),
+		x, y, w, h, kText, 1.0f, 0.5f, kValueFontSize);
+	const std::size_t dot = text->find('.');
+	if (dot == std::string::npos)
+		return;
+	// 去掉句点再量一次，差值是句点字宽；前缀宽度定位它在行内的位置。
+	std::string without = *text;
+	without.erase(dot, 1);
+	const float full_w = vgui_widget_measure_text_sized(widget,
+		text->c_str(), kValueFontSize);
+	const float without_w = vgui_widget_measure_text_sized(widget,
+		without.c_str(), kValueFontSize);
+	const float prefix_w = vgui_widget_measure_text_sized(widget,
+		text->substr(0, dot).c_str(), kValueFontSize);
+	const float line_h = vgui_widget_get_line_height_sized(widget,
+		kValueFontSize);
+	const float left = x + w - full_w;
+	const float cx = left + prefix_w + (full_w - without_w) * 0.5f;
+	// 句点贴基线：圆心 = 基线 - 半径。0.755 是 YaHei 的字形上升比例。
+	const float radius = 1.3f;
+	const float baseline = y + (h - line_h) * 0.5f + line_h * 0.755f;
+	cb->new_path(vg);
+	cb->circle(vg, cx, baseline - radius, radius);
+	cb->set_source_color(vg, kText);
+	cb->fill(vg);
+}
+
+vgui_widget* add_value_label(vgui_widget* parent, std::string* text, float width)
+{
+	vgui_widget* label = vgui_widget_add(parent, VGUI_CUSTOM, nullptr);
+	make_flat(label);
+	vgui_widget_set_font_size(label, kValueFontSize);
+	vgui_widget_set_size(label, width, 20.0f);
+	vgui_widget_set_input_enabled(label, 0);
+	vgui_widget_set_a11y_role(label, VGUI_A11Y_ROLE_LABEL);
+	vgui_widget_set_text(label, text->c_str());
+	vgui_custom_set_draw(label, draw_value_readout, text);
+	return label;
+}
+
 // 一行导航 = PANEL(行布局) + 图标 + 文本。
 // 子控件关闭输入，让点击直接命中 PANEL（否则 hit-test 会停在 LABEL 上）。
 NavRow add_nav_row(vgui_widget* parent, const char* text, const char* glyph,
@@ -5279,7 +5341,8 @@ void on_desktop_lyrics_value(vgui_widget* widget, float value, void* user)
 // 一行数值设置：标题 + 滑杆 + 当前值。用于描边宽度和阴影偏移。
 vgui_widget* add_desktop_lyrics_slider_row(vgui_widget* card,
 	const char* title, float min_value, float max_value, float step,
-	float value, vgui_value_fn fn, void* user, vgui_widget** out_label)
+	float value, vgui_value_fn fn, void* user, std::string* shown,
+	vgui_widget** out_label)
 {
 	add_hairline(card);
 	vgui_widget* row = vgui_widget_add(card, VGUI_PANEL, nullptr);
@@ -5296,10 +5359,8 @@ vgui_widget* add_desktop_lyrics_slider_row(vgui_widget* card,
 	vgui_widget_set_value(slider, value);
 	vgui_widget_set_accent(slider, kAccent);
 	vgui_widget_on_value(slider, fn, user);
-	vgui_widget* value_label = add_label(row,
-		format_desktop_lyrics_px(value).c_str(), 12.0f, kMuted);
-	vgui_widget_set_size(value_label, 64.0f, 0.0f);
-	vgui_widget_set_text_align(value_label, 1.0f, 0.5f);
+	*shown = format_desktop_lyrics_px(value);
+	vgui_widget* value_label = add_value_label(row, shown, 72.0f);
 	if (out_label)
 		*out_label = value_label;
 	return slider;
@@ -5809,20 +5870,17 @@ void build_settings(Shell& shell)
 	add_desktop_lyrics_color_row(dl, shell, 1, "描边颜色");
 	add_desktop_lyrics_slider_row(dl, "描边宽度", 0.0f, 4.0f, 0.1f,
 		shell.desktop_lyrics_stroke_width, on_desktop_lyrics_stroke_width,
-		&shell, &shell.desktop_lyrics_stroke_width_label);
-	shell.shown_desktop_lyrics_stroke_width =
-		format_desktop_lyrics_px(shell.desktop_lyrics_stroke_width);
+		&shell, &shell.shown_desktop_lyrics_stroke_width,
+		&shell.desktop_lyrics_stroke_width_label);
 	add_desktop_lyrics_color_row(dl, shell, 3, "阴影颜色");
 	add_desktop_lyrics_slider_row(dl, "阴影水平偏移", -6.0f, 6.0f, 0.2f,
 		shell.desktop_lyrics_shadow_x, on_desktop_lyrics_shadow_x, &shell,
+		&shell.shown_desktop_lyrics_shadow_x,
 		&shell.desktop_lyrics_shadow_x_label);
-	shell.shown_desktop_lyrics_shadow_x =
-		format_desktop_lyrics_px(shell.desktop_lyrics_shadow_x);
 	add_desktop_lyrics_slider_row(dl, "阴影垂直偏移", -6.0f, 6.0f, 0.2f,
 		shell.desktop_lyrics_shadow_y, on_desktop_lyrics_shadow_y, &shell,
+		&shell.shown_desktop_lyrics_shadow_y,
 		&shell.desktop_lyrics_shadow_y_label);
-	shell.shown_desktop_lyrics_shadow_y =
-		format_desktop_lyrics_px(shell.desktop_lyrics_shadow_y);
 	add_desktop_lyrics_color_row(dl, shell, 2, "文本底色（未播放部分）");
 	add_label(dl, "描边与阴影即时生效，并随播放现场一起保存",
 		12.0f, kMuted);
@@ -5859,9 +5917,10 @@ void build_settings(Shell& shell)
 		vgui_widget_set_accent(shell.crossfade_sec_slider, kAccent);
 		vgui_widget_on_value(shell.crossfade_sec_slider,
 			on_crossfade_seconds, &shell);
-		shell.crossfade_sec_label = add_label(row,
-			format_crossfade_sec(shell.crossfade.seconds).c_str(), 12.0f, kMuted);
-		shell.shown_crossfade_sec.clear();
+		shell.shown_crossfade_sec =
+			format_crossfade_sec(shell.crossfade.seconds);
+		shell.crossfade_sec_label = add_value_label(row,
+			&shell.shown_crossfade_sec, 64.0f);
 	}
 	// 睡眠定时：真开关 + 剩余时间行内标签 + 时长预设。到点前 10 秒淡出、
 	// 到点暂停；定时随会话有效，重启后默认关闭。
@@ -5926,9 +5985,9 @@ void build_settings(Shell& shell)
 		static_cast<float>(shell.eq.preamp_db));
 	vgui_widget_set_accent(shell.eq_preamp_slider, kAccent);
 	vgui_widget_on_value(shell.eq_preamp_slider, on_eq_preamp_value, &shell);
-	shell.eq_preamp_label = add_label(pre_row,
-		format_eq_db(shell.eq.preamp_db).c_str(), 12.0f, kMuted);
-	shell.shown_eq_preamp.clear();
+	shell.shown_eq_preamp = format_eq_db(shell.eq.preamp_db);
+	shell.eq_preamp_label = add_value_label(pre_row,
+		&shell.shown_eq_preamp, 72.0f);
 
 	// 十段：每行「频点 — 滑杆 — 增益」。频点标签定宽对齐，增益标签
 	// 同步显示当前值。
@@ -5955,10 +6014,10 @@ void build_settings(Shell& shell)
 		vgui_widget_set_accent(slider, kAccent);
 		vgui_widget_on_value(slider, on_eq_band_value, &shell);
 		shell.eq_band_sliders[static_cast<std::size_t>(i)] = slider;
-		shell.eq_gain_labels[static_cast<std::size_t>(i)] = add_label(row,
-			format_eq_db(shell.eq.gains_db[static_cast<std::size_t>(i)]).c_str(),
-			12.0f, kMuted);
-		shell.shown_eq_gain[static_cast<std::size_t>(i)].clear();
+		std::string& shown_gain = shell.shown_eq_gain[static_cast<std::size_t>(i)];
+		shown_gain = format_eq_db(shell.eq.gains_db[static_cast<std::size_t>(i)]);
+		shell.eq_gain_labels[static_cast<std::size_t>(i)] =
+			add_value_label(row, &shown_gain, 72.0f);
 	}
 
 	vgui_widget* about = add_section_card(c, "关于");
