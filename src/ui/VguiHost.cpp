@@ -1080,12 +1080,23 @@ struct Shell {
 	vgui_widget* lyrics_album = nullptr;
 	vgui_widget* lyrics_source = nullptr;
 	std::vector<vgui_widget*> lyrics_labels;
+	// 每行的卡拉 OK 绘制状态：底字颜色 + 已播放比例。行控件是
+	// VGUI_CUSTOM，draw_lyric_row 按 progress 裁切覆盖进度色。
+	struct LyricRow {
+		std::string text;
+		vgui_color base_color = 0xFFFFFFFF;
+		vgui_color karaoke_color = 0xFFFFFFFF;
+		float progress = 0.0f;
+		bool karaoke = false;
+	};
+	std::vector<std::unique_ptr<LyricRow>> lyrics_rows;
 	// 每行点击载荷（跳转到对应时间），随歌词行重建回收。
 	struct LyricTarget { Shell* shell; std::size_t index; };
 	std::vector<std::unique_ptr<LyricTarget>> lyrics_targets;
 	music::library::Lyrics lyrics;
 	std::string lyrics_path;
 	std::size_t lyrics_active = music::library::Lyrics::npos;
+	bool lyrics_leading = true;   // 当前位置在第一行时间戳之前
 	bool lyrics_rows_dirty = true;
 	float lyrics_view_h = 0.0f;
 	float lyrics_scroll_current = 0.0f;
@@ -6430,6 +6441,56 @@ vgui_widget* add_lyrics_pad(Shell& shell)
 	return pad;
 }
 
+// 卡拉 OK 行绘制：先画底字，再把进度色文字裁切到已播放宽度后覆盖。
+// 进度由 update_lyrics 每帧写入 LyricRow，行重排只发生在当前行变化时。
+void draw_lyric_row(vgui_widget* widget, ovg_ctx_cb* cb, rvg_t* vg,
+	float x, float y, float w, float h, float dt, void* user)
+{
+	(void)dt;
+	auto* row = static_cast<Shell::LyricRow*>(user);
+	if (!row || !cb || !vg || !widget || row->text.empty() ||
+		w <= 1.0f || h <= 1.0f)
+		return;
+	// vgui_custom_draw_text 会把行透明度乘进颜色，与原来的 label 一致。
+	vgui_custom_draw_text_sized(widget, cb, vg, row->text.c_str(),
+		x, y, w, h, row->base_color, 0.5f, 0.5f, 0.0f);
+	if (!row->karaoke || row->progress <= 0.0f)
+		return;
+	const float progress = std::clamp(row->progress, 0.0f, 1.0f);
+	const float text_w = vgui_widget_measure_text(widget, row->text.c_str());
+	if (text_w <= 0.5f)
+		return;
+	const float left = x + (w - text_w) * 0.5f;
+	// 与当前 scissor 取交集，滚动时不会把进度色画到可视区外。
+	int saved[4] = { 0, 0, 0, 0 };
+	int has_saved = 0;
+	if (cb->get_clip_rect)
+	{
+		cb->get_clip_rect(vg, saved);
+		has_saved = saved[2] > 0 && saved[3] > 0;
+	}
+	int x0 = static_cast<int>(std::floor(left));
+	int y0 = static_cast<int>(std::floor(y));
+	int x1 = static_cast<int>(std::ceil(left + text_w * progress));
+	int y1 = static_cast<int>(std::ceil(y + h));
+	if (has_saved)
+	{
+		x0 = std::max(x0, saved[0]);
+		y0 = std::max(y0, saved[1]);
+		x1 = std::min(x1, saved[0] + saved[2]);
+		y1 = std::min(y1, saved[1] + saved[3]);
+	}
+	if (cb->clip_rect)
+		cb->clip_rect(vg, x0, y0, std::max(0, x1 - x0),
+			std::max(0, y1 - y0));
+	vgui_custom_draw_text_sized(widget, cb, vg, row->text.c_str(),
+		x, y, w, h, row->karaoke_color, 0.5f, 0.5f, 0.0f);
+	if (has_saved && cb->set_clip_rect)
+		cb->set_clip_rect(vg, saved);
+	else if (cb->clip_rect)
+		cb->clip_rect(vg, 0, 0, -1, -1);
+}
+
 void rebuild_lyrics_rows(Shell& shell)
 {
 	shell.lyrics_labels.clear();
@@ -6441,6 +6502,7 @@ void rebuild_lyrics_rows(Shell& shell)
 	// LyricTarget*，反过来会留下悬垂指针。
 	vgui_widget_clear(shell.lyrics_scroll);
 	shell.lyrics_targets.clear();
+	shell.lyrics_rows.clear();
 	const bool empty = shell.lyrics.empty();
 	if (shell.lyrics_hint)
 		vgui_widget_set_visible(shell.lyrics_hint, empty ? 1 : 0);
@@ -6462,14 +6524,24 @@ void rebuild_lyrics_rows(Shell& shell)
 		vgui_widget_set_size(row, 0.0f, kLyricRowH);
 		make_flat(row);
 		vgui_widget_set_cursor(row, VGUI_CURSOR_HAND);
-		vgui_widget* label = add_label(row,
-			text.empty() ? "· · ·" : text.c_str(), 16.0f, kMuted);
+		// 行文字用 VGUI_CUSTOM 自绘：底字 + 按进度裁切的进度色，
+		// 实现逐字染色的卡拉 OK 效果（label 只能整行单色）。
+		vgui_widget* label = vgui_widget_add(row, VGUI_CUSTOM, nullptr);
 		vgui_widget_set_grow(label, 1.0f);
 		vgui_widget_set_size(label, 0.0f, kLyricRowH);
-		vgui_widget_set_text_align(label, 0.5f, 0.5f);
+		vgui_widget_set_font_size(label, 16.0f);
+		vgui_widget_set_opacity(label, 0.22f);
 		// 子标签吃掉点击就没法 seek，输入必须关掉。
 		vgui_widget_set_input_enabled(label, 0);
+		auto line = std::make_unique<Shell::LyricRow>();
+		line->text = text.empty() ? "· · ·" : text;
+		line->base_color = kMuted;
+		line->karaoke_color = kAccent;
+		vgui_widget_set_text(label, line->text.c_str());
+		vgui_custom_set_draw(label, draw_lyric_row, line.get());
+		vgui_custom_set_clip_content(label, 1);
 		shell.lyrics_labels.push_back(label);
+		shell.lyrics_rows.push_back(std::move(line));
 		auto target = std::make_unique<Shell::LyricTarget>(
 			Shell::LyricTarget{ &shell, i });
 		vgui_widget_on_event(row, on_lyric_line_click, target.get());
@@ -6481,22 +6553,47 @@ void rebuild_lyrics_rows(Shell& shell)
 	shell.lyrics_scroll_current = 0.0f;
 }
 
-// 当前行放大变蓝，邻行按距离逐级降亮度/透明度，形成酷我那种上下渐隐。
-// 只在「当前行索引变化」时整列重刷（约每 2~4 秒一次），不是逐帧开销。
+// 当前行：白色底字 + 已播放部分用主题色覆盖（卡拉 OK）；已播放行整行
+// 用进度色并按距离淡出；未播放行按距离逐级降亮度/透明度，形成酷我那种
+// 上下渐隐。只在「当前行索引变化」时整列重刷（约每 2~4 秒一次），
+// 逐字进度由 update_lyrics 每帧写入 LyricRow，不触发重排。
 void style_lyric_lines(Shell& shell, std::size_t active, bool leading)
 {
 	for (std::size_t i = 0; i < shell.lyrics_labels.size(); ++i)
 	{
 		vgui_widget* label = shell.lyrics_labels[i];
+		Shell::LyricRow* row = i < shell.lyrics_rows.size()
+			? shell.lyrics_rows[i].get() : nullptr;
 		const int d = std::abs(static_cast<int>(i) - static_cast<int>(active));
+		const bool current = d == 0;
+		const bool played = i < active;
 		float size = 15.0f;
 		vgui_color color = kMuted;
 		float opacity = 0.22f;
-		if (d == 0)
+		if (current)
 		{
 			size = 21.0f;
-			color = leading ? kText : kAccent;
+			color = kText;   // 底字；已播放部分由进度色覆盖
 			opacity = 1.0f;
+		}
+		else if (played)
+		{
+			// 播放过的歌词统一换成进度色，越远越淡，但仍保留颜色。
+			color = kAccent;
+			if (d == 1)
+			{
+				size = 18.0f;
+				opacity = 0.92f;
+			}
+			else if (d == 2)
+			{
+				size = 16.0f;
+				opacity = 0.72f;
+			}
+			else
+			{
+				opacity = std::max(0.30f, 0.58f - (d - 3) * 0.05f);
+			}
 		}
 		else if (d == 1)
 		{
@@ -6514,8 +6611,15 @@ void style_lyric_lines(Shell& shell, std::size_t active, bool leading)
 			opacity = std::max(0.12f, 0.38f - (d - 3) * 0.06f);
 		}
 		vgui_widget_set_font_size(label, size);
-		vgui_widget_set_text_color(label, color);
 		vgui_widget_set_opacity(label, opacity);
+		if (row)
+		{
+			row->base_color = color;
+			row->karaoke_color = kAccent;
+			row->karaoke = current && !leading;
+			if (!row->karaoke)
+				row->progress = 0.0f;
+		}
 	}
 }
 
@@ -6537,6 +6641,7 @@ void update_lyrics(Shell& shell, const music::audio::Snapshot& snap)
 			: music::library::load_lyrics(path);
 		shell.lyrics_rows_dirty = true;
 		shell.lyrics_active = music::library::Lyrics::npos;
+		shell.lyrics_leading = true;
 		shell.lyrics_follow_at = 0;
 	}
 	if (shell.lyrics_rows_dirty && shell.lyrics_scroll)
@@ -6607,10 +6712,29 @@ void update_lyrics(Shell& shell, const music::audio::Snapshot& snap)
 	const std::size_t at = shell.lyrics.line_at(snap.position_ms);
 	const bool leading = at == music::library::Lyrics::npos;
 	const std::size_t shown = leading ? 0 : at;
-	if (shown != shell.lyrics_active)
+	if (shown != shell.lyrics_active || leading != shell.lyrics_leading)
 	{
 		shell.lyrics_active = shown;
+		shell.lyrics_leading = leading;
 		style_lyric_lines(shell, shown, leading);
+	}
+
+	// 卡拉 OK 进度：当前行已播放的比例，逐帧写入行状态（不重排）。
+	if (leading)
+	{
+		if (!shell.lyrics_rows.empty())
+			shell.lyrics_rows[0]->progress = 0.0f;
+	}
+	else if (shown < shell.lyrics_rows.size())
+	{
+		const auto& line = shell.lyrics.lines[shown];
+		double end_ms = shown + 1 < shell.lyrics.lines.size()
+			? shell.lyrics.lines[shown + 1].time_ms : snap.duration_ms;
+		if (!(end_ms > line.time_ms))
+			end_ms = line.time_ms + 6000.0;
+		shell.lyrics_rows[shown]->progress = static_cast<float>(
+			std::clamp((snap.position_ms - line.time_ms) /
+				(end_ms - line.time_ms), 0.0, 1.0));
 	}
 	if (SDL_GetTicks() < shell.lyrics_follow_at)
 		return;
@@ -7045,9 +7169,11 @@ void reset_ui_refs(Shell& shell)
 	shell.lyrics_album = nullptr;
 	shell.lyrics_source = nullptr;
 	shell.lyrics_labels.clear();
+	shell.lyrics_rows.clear();
 	shell.lyrics_targets.clear();
 	shell.lyrics_rows_dirty = true;
 	shell.lyrics_active = music::library::Lyrics::npos;
+	shell.lyrics_leading = true;
 	shell.lyrics_view_h = 0.0f;
 	shell.lyrics_scroll_current = 0.0f;
 	shell.lyrics_follow_at = 0;
