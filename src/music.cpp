@@ -1939,7 +1939,7 @@ int run_player(const std::vector<std::string>& args)
 	if (already_running)
 	{
 		const HWND existing = ::FindWindowW(nullptr,
-			L"music —" " 本地音乐播放器");
+			L"音乐 — 本地音乐播放器");
 		if (existing)
 		{
 			ShowWindow(existing, SW_RESTORE);
@@ -1963,7 +1963,7 @@ int run_player(const std::vector<std::string>& args)
 	}
 
 	music::ui::VguiHost host;
-	if (!host.create("music — 本地音乐播放器", 1120, 760))
+	if (!host.create("音乐 — 本地音乐播放器", 1120, 760))
 	{
 		std::fprintf(stderr, "无法创建 vgui 窗口\n");
 		return 1;

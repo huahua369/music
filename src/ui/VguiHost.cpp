@@ -5136,7 +5136,7 @@ void on_desktop_lyrics_color_change(void* user, const char* hex)
 std::string format_desktop_lyrics_px(float value)
 {
 	char text[32];
-	std::snprintf(text, sizeof(text), "%.1f px", value);
+	std::snprintf(text, sizeof(text), "%.1f 像素", value);
 	return text;
 }
 
@@ -5388,8 +5388,8 @@ void on_rg_enabled_value(vgui_widget* widget, float value, void* user)
 	}
 	if (shell->audio)
 		shell->audio->set_track_gain(gain);
-	show_notice(*shell, shell->rg_enabled ? "ReplayGain 已开启"
-		: "ReplayGain 已关闭", 2000);
+	show_notice(*shell, shell->rg_enabled ? "响度归一已开启"
+		: "响度归一已关闭", 2000);
 }
 
 // 设置页「扫描包含子文件夹」开关：切换后立即重扫，扫描结果页会直接展示
@@ -5589,7 +5589,7 @@ void build_scan_results(Shell& shell)
 		" · 未变化 " + std::to_string(stats.unchanged);
 	add_label(card, summary.c_str(), 14.0f, kText);
 	const std::string elapsed = stats.elapsed_ms < 1000.0
-		? std::to_string(static_cast<int>(stats.elapsed_ms)) + " ms"
+		? std::to_string(static_cast<int>(stats.elapsed_ms)) + " 毫秒"
 		: std::to_string(stats.elapsed_ms / 1000.0).substr(0, 4) + " 秒";
 	add_label(card, ("耗时 " + elapsed + " · 已监视 " +
 		std::to_string(shell.library.folders().size()) + " 个目录").c_str(),
@@ -5866,7 +5866,7 @@ void build_settings(Shell& shell)
 	// 睡眠定时：真开关 + 剩余时间行内标签 + 时长预设。到点前 10 秒淡出、
 	// 到点暂停；定时随会话有效，重启后默认关闭。
 	// ReplayGain（P1）：按 RG 标签归一响度。切换立即作用于当前曲目。
-	add_switch_row(playback, "ReplayGain（按曲目响度归一）", shell.rg_enabled,
+	add_switch_row(playback, "按曲目响度归一", shell.rg_enabled,
 		on_rg_enabled_value, &shell, false);
 	add_switch_row(playback, "睡眠定时（到点淡出并暂停）", shell.sleep_timer_on,
 		on_sleep_timer_value, &shell, false);
@@ -5888,7 +5888,7 @@ void build_settings(Shell& shell)
 	// 均衡器：启用开关 + 预设 + 前级 + 十段滑杆。滑杆拖动只改内存与
 	// 引擎系数，落盘走 5 秒节流。
 	vgui_widget* eqc = add_section_card(c, "均衡器");
-	add_switch_row(eqc, "启用均衡器（十段图形 EQ）", shell.eq.enabled,
+	add_switch_row(eqc, "启用均衡器（十段图形均衡）", shell.eq.enabled,
 		on_eq_enable_value, &shell, false);
 	add_label(eqc, shell.eq.enabled
 		? "当前生效：输出先过前级增益，再逐段滤波"
@@ -5962,7 +5962,7 @@ void build_settings(Shell& shell)
 	}
 
 	vgui_widget* about = add_section_card(c, "关于");
-	add_label(about, "music — 本地音乐播放器", 14.0f, kText);
+	add_label(about, "音乐 — 本地音乐播放器", 14.0f, kText);
 	add_label(about, "基于 SDL3 · vgui · C++23", 12.0f, kMuted);
 	add_label(about, "设计稿：主页 / 全屏播放 / 设置（2026-11-05）", 12.0f, kMuted);
 
@@ -6060,7 +6060,7 @@ void build_top_bar(vgui_context* ui, Shell& shell)
 	vgui_widget_set_gap(top, 10.0f);
 	vgui_widget_set_background(top, kTopBar);
 
-	add_label(top, "music", 20.0f, kText);
+	add_label(top, "音乐", 20.0f, kText);
 	// 品牌标签 grow 撑满中段：右侧按钮组（歌词/打开音频/扫描曲库）保持
 	// 靠右——搜索框移走前由它的 grow 1.0f 顶开，现在由这里接管。
 	vgui_widget* brand = add_label(top, "本地音乐库", 13.0f, kMuted);
@@ -7950,7 +7950,7 @@ bool VguiHost::create(const char* title, int width, int height)
 		SDL_Surface* icon = SDL_CreateSurfaceFrom(64, 64,
 			SDL_PIXELFORMAT_RGBA32,
 			const_cast<std::uint8_t*>(rgba.data()), 64 * 4);
-		self.tray = SDL_CreateTray(icon, "music — 本地音乐播放器");
+		self.tray = SDL_CreateTray(icon, "音乐 — 本地音乐播放器");
 		SDL_DestroySurface(icon);
 		if (self.tray)
 		{
