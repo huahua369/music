@@ -974,7 +974,10 @@ struct Shell {
 
 	vgui_widget* content = nullptr;
 	vgui_widget* search_edit = nullptr;
-	bool search_focused = false;          // 重建前搜索框是否持有焦点（ songs 页内重建保持输入）
+	vgui_widget* search_hint = nullptr;
+	vgui_widget* search_list = nullptr;
+	bool pending_search_refresh = false;
+	bool search_focused = false;          // 整页重建时恢复搜索框焦点
 	bool focus_search_after_build = false; // Ctrl+F 从其它页跳转后聚焦
 	std::string search_query;
 	std::string search_raw;      // 用户原始输入（保留大小写，用于「搜索 X」提示）
@@ -2883,7 +2886,11 @@ void apply_search(Shell& shell)
 		return;
 	shell.search_query = shell.search_pending;
 	shell.search_raw = shell.search_pending_raw;
-	if (shell.current_page == Page::Songs || shell.current_page == Page::Albums)
+	if (shell.current_page == Page::Songs)
+	{
+		shell.pending_search_refresh = true;
+	}
+	else if (shell.current_page == Page::Albums)
 	{
 		// 专辑页也吃搜索词过滤；换了搜索条件后原来打开的专辑详情不再对应，
 		// 一并退回网格第一批。
@@ -2904,6 +2911,16 @@ void on_search_text(vgui_widget* widget, const char* text, void* user)
 	shell->search_pending_at = SDL_GetTicks();
 	if (shell->search_pending.empty())
 		apply_search(*shell);   // 清空立即生效，不必等防抖
+}
+
+void on_search_event(vgui_widget*, const vgui_event* event, void* user)
+{
+	auto& shell = *static_cast<Shell*>(user);
+	// 编辑框消费回车和 Esc，不会再交给窗口快捷键。
+	if (event->type == VGUI_EVENT_SUBMIT)
+		apply_search(shell);
+	else if (event->type == VGUI_EVENT_CANCEL)
+		clear_search_or_selection(shell);
 }
 
 void on_demo_activate(vgui_widget* widget, vgui_item_id item, void* user)
@@ -3407,20 +3424,19 @@ void clear_search_or_selection(Shell& shell)
 		!shell.search_pending_raw.empty())
 	{
 		shell.search_query.clear();
+		shell.search_raw.clear();
 		shell.search_pending.clear();
 		shell.search_pending_raw.clear();
 		shell.search_pending_at = 0;
 		if (shell.search_edit)
 		{
-			vgui_widget_set_text(shell.search_edit, "");
 			vgui_set_focus(shell.ui, nullptr);
+			vgui_edit_set_text(shell.search_edit, "");
 		}
 		if (shell.current_page == Page::Songs)
 		{
-			// 推迟到下一帧重建：本函数也可能从按钮回调里调用，此刻销毁
-			// 内容区控件会打断正在派发的点击事件。
-			shell.search_raw.clear();
-			shell.pending_content_rebuild = true;
+			// 等输入或点击事件分发结束再销毁旧结果。
+			shell.pending_search_refresh = true;
 		}
 		return;
 	}
@@ -3985,10 +4001,16 @@ void on_song_select(vgui_widget* list, vgui_item_id item, int selected, void* us
 	vgui_list_select(list, item, 0);
 }
 
+void refresh_search_results(Shell& shell);
+
 void build_songs(Shell& shell)
 {
 	vgui_widget* c = shell.content;
 	add_label(c, "歌曲", 24.0f, kText);
+
+	const bool focus_search = shell.search_focused || shell.focus_search_after_build;
+	shell.search_focused = false;
+	shell.focus_search_after_build = false;
 
 	const auto& all = shell.library.tracks();
 	if (all.empty())
@@ -4001,9 +4023,7 @@ void build_songs(Shell& shell)
 		return;
 	}
 
-	// 搜索行（原顶栏控件移入）：输入 + 清除。编辑框每次内容重建都会新建，
-	// 文本从 Shell 恢复（search_pending_raw 是最近一次键入的原文），焦点
-	// 同步恢复——否则 150ms 防抖一触发，用户打字就「掉进」新控件。
+	// 筛选只重建下方结果区，保留编辑框、焦点及其输入状态。
 	{
 		vgui_widget* row = vgui_widget_add(c, VGUI_PANEL, nullptr);
 		vgui_widget_set_layout(row, VGUI_LAYOUT_ROW);
@@ -4026,18 +4046,28 @@ void build_songs(Shell& shell)
 		if (!restore.empty())
 			vgui_edit_set_text(search, restore.c_str());
 		vgui_widget_on_text(search, on_search_text, &shell);
+		vgui_widget_on_event(search, on_search_event, &shell);
 		shell.search_edit = search;
-		// 搜索框有输入时给一个显式的清除入口：Esc 在输入框里会被控件自己
-		// 吃掉，只靠快捷键容易让人觉得「清不掉」。
 		add_outlined_button(row, "清除", on_clear_search_click, &shell);
 
-		if (shell.search_focused || shell.focus_search_after_build)
-		{
-			shell.search_focused = false;
-			shell.focus_search_after_build = false;
+		if (focus_search)
 			vgui_set_focus(shell.ui, search);
-		}
 	}
+
+	refresh_search_results(shell);
+}
+
+void refresh_search_results(Shell& shell)
+{
+	shell.pending_search_refresh = false;
+	if (!shell.search_edit)
+		return;
+	// 提示和列表保留为内容区的直接子控件，窗口过矮时仍由外层处理滚动。
+	vgui_widget* c = shell.content;
+	vgui_widget_destroy(shell.search_hint);
+	vgui_widget_destroy(shell.search_list);
+	shell.search_hint = nullptr;
+	shell.song_view.clear();
 
 	// 先算出结果并给出提示，再建列表：列表 grow=1 会吃掉剩余高度，
 	// 提示标签放在它后面就跑到窗口底部去了。
@@ -4066,10 +4096,10 @@ void build_songs(Shell& shell)
 			std::to_string(hits.size()) + " 首" +
 			(grouping.grouped ? " · 按专辑分组，精确匹配置顶" : "") +
 			" · 回车立即应用，Esc 清除";
-		add_label(c, hint.c_str(), 12.0f, kMuted);
+		shell.search_hint = add_label(c, hint.c_str(), 12.0f, kMuted);
 	}
 
-	vgui_widget* list = vgui_widget_add(c, VGUI_LIST, nullptr);
+	vgui_widget* list = shell.search_list = vgui_widget_add(c, VGUI_LIST, nullptr);
 	// 列表默认宽度来自 style.list.req_width(220)，只设 grow 不会横向拉伸。
 	// 显式清零宽高需求，才能让父级 COLUMN + ALIGN_STRETCH 把它撑满内容区。
 	vgui_widget_set_size(list, 0.0f, 0.0f);
@@ -4077,7 +4107,6 @@ void build_songs(Shell& shell)
 	vgui_list_set_selection_mode(list, VGUI_SELECTION_SINGLE);
 	vgui_list_set_empty_text(list, "没有匹配的歌曲");
 
-	shell.song_view.clear();
 	fill_search_hits(list, shell, hits, grouping);
 	vgui_list_on_select(list, on_song_select, &shell);
 	vgui_list_on_activate(list, on_library_song_activate, &shell);
@@ -6034,8 +6063,22 @@ void build_settings(Shell& shell)
 	}
 }
 
+void reset_search_refs(Shell& shell)
+{
+	if (shell.search_edit)
+	{
+		shell.search_focused = shell.current_page == Page::Songs && shell.ui &&
+			vgui_get_focus(shell.ui) == shell.search_edit;
+	}
+	shell.search_edit = nullptr;
+	shell.search_hint = nullptr;
+	shell.search_list = nullptr;
+	shell.pending_search_refresh = false;
+}
+
 void rebuild_content(Shell& shell)
 {
+	reset_search_refs(shell);
 	// 离开队列页时置空引用，避免 refresh_player 访问已销毁控件。
 	// 同时重置队列视图修订号：content 被清空后控件已销毁，回到队列页时必须
 	// 重新填充列表，否则 update_queue_view 会因 revision 未变而跳过重填。
@@ -7162,11 +7205,7 @@ void reset_ui_refs(Shell& shell)
 	shell.repeat_button = nullptr;
 	shell.repeat_badge = nullptr;
 	shell.content = nullptr;
-	// 重建前记住搜索框焦点（歌曲页内防抖重建不打断输入）。
-	shell.search_focused = shell.current_page == Page::Songs &&
-		shell.search_edit && shell.ui &&
-		vgui_get_focus(shell.ui) == shell.search_edit;
-	shell.search_edit = nullptr;
+	reset_search_refs(shell);
 	shell.player_cover = nullptr;
 	shell.player_note = nullptr;
 	shell.desktop_lyrics_button = nullptr;
@@ -7785,6 +7824,8 @@ struct VguiHost::Impl {
 			if (shell.content)
 				rebuild_content(shell);
 		}
+		if (shell.pending_search_refresh)
+			refresh_search_results(shell);
 		refresh_player(shell);
 		smtc_tick();
 		// 睡眠定时：到点前淡出、到点暂停；设置页可见时刷新剩余时间标签。
