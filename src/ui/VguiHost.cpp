@@ -1078,7 +1078,11 @@ struct Shell {
 	// 序号，变化即代表引擎已无缝切到下一首。
 	music::playback::CrossfadeSettings crossfade;
 	std::string engine_next_path;
+	std::uint64_t engine_next_target_id = 0;
 	std::uint64_t last_advance_seq = 0;
+	std::uint64_t last_play_request_id = 0;
+	std::uint64_t pending_priority_start = 0;
+	std::string pending_priority_path;
 	vgui_widget* crossfade_sec_slider = nullptr;
 	vgui_widget* crossfade_sec_label = nullptr;
 	std::string shown_crossfade_sec;
@@ -1210,11 +1214,13 @@ struct Shell {
 	bool seeking = false;
 	double pending_seek_ms = -1.0;
 	Uint64 pending_seek_at = 0;
+	std::uint64_t pending_seek_playback_id = 0;
+	std::uint64_t seek_playback_id = 0;
 	Uint64 seek_hold_until = 0;
 	double slider_duration_ms = -1.0;
 	std::uint64_t shown_queue_revision = static_cast<std::uint64_t>(-1);
 	std::size_t shown_current = music::playback::PlayQueue::npos;
-	music::audio::PlayerState last_state = music::audio::PlayerState::Stopped;
+	std::uint64_t last_ended_playback_id = 0;
 
 	bool shuffle_on = false;
 	music::playback::RepeatMode repeat_mode = music::playback::RepeatMode::Off;
@@ -1516,14 +1522,17 @@ void mark_missing_row(vgui_widget* list, vgui_item_id item,
 	vgui_list_set_item_tooltip(list, item, tip.c_str());
 }
 
-// 队列页「下一首」预览；随机模式不预告具体曲目。
+// 有优先项时先显示队首和待播数；普通随机播放不预告具体曲目。
 void update_next_up(Shell& shell)
 {
 	if (!shell.next_up)
 		return;   // 不在队列页，没必要每帧拼字符串
 	const std::size_t size = shell.queue.size();
 	std::string next;
-	if (shell.repeat_mode == music::playback::RepeatMode::One && size > 0)
+	if (const auto* pending = shell.queue.priority_next())
+		next = "下一首队列（" + std::to_string(shell.queue.priority_size()) +
+			" 首）：" + display_title(shell, pending->path);
+	else if (shell.repeat_mode == music::playback::RepeatMode::One && size > 0)
 	{
 		const std::size_t cur = shell.queue.current_index();
 		next = cur == music::playback::PlayQueue::npos
@@ -1555,42 +1564,30 @@ void push_next_to_engine(Shell& shell)
 	if (!shell.audio)
 		return;
 	std::string next;
+	std::uint64_t target_id = 0;
 	// 真 gapless（M5）：无论交叉淡化开关，都把下一首路径告诉引擎——
 	// 开淡化走淡入流；关淡化走无缝拼接（同采样率）或自然结束。
-	if (!shell.queue.empty())
+	const auto repeat = shell.repeat_mode;
+	if (const auto* t = shell.queue.peek_next(shell.shuffle_on,
+		repeat == music::playback::RepeatMode::All,
+		repeat == music::playback::RepeatMode::One))
 	{
-		const auto repeat = shell.repeat_mode;
-		const std::size_t cur = shell.queue.current_index();
-		if (repeat == music::playback::RepeatMode::One &&
-			cur != music::playback::PlayQueue::npos)
-		{
-			// 单曲循环：下一首就是自己（淡出后从开头淡入）。
-			next = shell.queue.at(cur).path;
-		}
-		else if (shell.shuffle_on)
-		{
-			if (const auto* t = shell.queue.peek_next(
-					true, repeat == music::playback::RepeatMode::All))
-				next = t->path;
-		}
-		else if (const auto* t = shell.queue.peek_next(
-				false, repeat == music::playback::RepeatMode::All))
-		{
-			next = t->path;
-		}
+		next = t->path;
+		target_id = t->id;
 	}
-	if (next != shell.engine_next_path)
+	if (next != shell.engine_next_path || target_id != shell.engine_next_target_id)
 	{
-		shell.engine_next_path = next;
-		shell.audio->set_next_file(next);
-		// 淡入流的 ReplayGain 系数同步预载（转正时无缝接管）。
 		float next_gain = 0.0f;
 		if (shell.rg_enabled)
 		{
 			if (const auto* t = shell.library.find_by_path(next))
 				next_gain = t->rg_track_gain;
 		}
-		shell.audio->set_next_gain(next_gain);
+		if (shell.audio->set_next_file(next, shell.last_advance_seq, next_gain, target_id))
+		{
+			shell.engine_next_path = std::move(next);
+			shell.engine_next_target_id = target_id;
+		}
 	}
 }
 
@@ -1606,8 +1603,13 @@ void capture_session(Shell& shell, const music::audio::Snapshot& snap)
 		? -1 : static_cast<std::int64_t>(cur);
 	// 结束态保存的是「上一首的结尾」，留着它会导致下次「继续播放」直接
 	// 跳到结尾再切歌，这里按 0 处理。
-	s.position_ms = snap.state == music::audio::PlayerState::Ended
-		? 0.0 : snap.position_ms;
+	const bool is_main_position = cur != music::playback::PlayQueue::npos &&
+		!shell.queue.playing_priority() &&
+		(snap.advance_seq == shell.last_advance_seq ||
+			snap.advance_target_id == shell.queue.at(cur).id) &&
+		snap.advance_path == shell.queue.at(cur).path &&
+		snap.state != music::audio::PlayerState::Ended;
+	s.position_ms = is_main_position ? snap.position_ms : 0.0;
 	s.volume = snap.volume;
 	s.shuffle = shell.shuffle_on;
 	s.repeat = shell.repeat_mode;
@@ -1660,43 +1662,107 @@ void persist_now(Shell& shell)
 void adopt_engine_advance(Shell& shell, const music::audio::Snapshot& snap)
 {
 	shell.last_advance_seq = snap.advance_seq;
-	const std::string promoted = snap.advance_path;
+	// 引擎已经消费这条指令；新队首即使是同一路径也要重新提交。
+	shell.engine_next_path.clear();
+	shell.engine_next_target_id = 0;
+	const auto& promoted = snap.advance_path;
 	if (promoted.empty())
 		return;
-	const std::string prev_path = shell.queue.current()
-		? shell.queue.current()->path : std::string();
-	bool adopted = shell.queue.adopt_peeked();
-	if (!adopted)
-		adopted = shell.queue.adopt_path(promoted, shell.shuffle_on);
-	if (!adopted)
+	const auto* previous = shell.queue.current();
+	const auto previous_id = previous ? previous->id : 0;
+	if (!shell.queue.adopt_next(snap.advance_target_id, shell.shuffle_on,
+		shell.repeat_mode == music::playback::RepeatMode::One))
 		return;
 	// 单曲循环的原地重播不重复记历史（与自然结束时的语义一致）。
-	if (promoted != prev_path)
+	if (snap.advance_target_id != previous_id)
 		shell.store.record_play(promoted, display_title(shell, promoted));
 	persist_now(shell);
+}
+
+bool can_play_path(Shell& shell, const std::string& path)
+{
+	// 已知缺失的文件不进入解码器。
+	if (const auto* t = shell.library.find_by_path(path); t && t->missing)
+	{
+		show_notice(shell, "文件缺失，无法播放：" + t->title, 2600);
+		return false;
+	}
+	return true;
+}
+
+void accept_track_start(Shell& shell, const std::string& path,
+	music::audio::AudioEngine::PlayRequest request, bool record, bool priority)
+{
+	// 只有「按播放键继续上次聆听」才继承恢复位置；手动切歌一律从头播放。
+	if (!shell.resume_seek_armed)
+		shell.resume_seek_ms = -1.0;
+	shell.resume_seek_armed = false;
+
+	shell.last_advance_seq = request.advance_seq;
+	shell.last_play_request_id = request.playback_id;
+	shell.engine_next_path.clear();
+	shell.engine_next_target_id = 0;
+	push_next_to_engine(shell);
+	shell.pending_priority_start = priority ? request.playback_id : 0;
+	shell.pending_priority_path = priority ? path : std::string{};
+	if (record && !priority)
+	{
+		shell.store.record_play(path, display_title(shell, path));
+		persist_now(shell);
+	}
 }
 
 void play_queue_index(Shell& shell, std::size_t index)
 {
 	if (!shell.audio || index >= shell.queue.size())
 		return;
-	// 只有「按播放键继续上次聆听」才继承恢复位置；手动切歌一律从头播放。
-	if (!shell.resume_seek_armed)
-		shell.resume_seek_ms = -1.0;
-	shell.resume_seek_armed = false;
+	const auto& path = shell.queue.at(index).path;
+	if (!can_play_path(shell, path))
+		return;
+	shell.queue.set_current(index);
+	accept_track_start(shell, path, shell.audio->play_file(path), true, false);
+}
 
-	const std::string path = shell.queue.at(index).path;
-	// 缺失记录不真去开解码器（只会变成 Error 状态），直接给一句明确提示；
-	// 当前项也不改，播放栏继续显示上一首，避免「显示在放却没声音」。
-	if (const auto* t = shell.library.find_by_path(path); t && t->missing)
+void play_next(Shell& shell, bool manual)
+{
+	using music::playback::RepeatMode;
+	const bool repeat_one = !manual && shell.repeat_mode == RepeatMode::One;
+	const bool repeat_all = shell.repeat_mode == RepeatMode::All ||
+		(manual && shell.repeat_mode == RepeatMode::One);
+	std::size_t attempts = shell.queue.size() + shell.queue.priority_size();
+	while (attempts > 0)
 	{
-		show_notice(shell, "文件缺失，无法播放：" + t->title, 2600);
+		const auto* candidate = shell.queue.peek_next(shell.shuffle_on, repeat_all, repeat_one);
+		if (!candidate)
+			return;
+		const auto id = candidate->id;
+		const bool priority = candidate == shell.queue.priority_next();
+		const std::string path = candidate->path;
+		if (!can_play_path(shell, path))
+		{
+			--attempts;
+			if (priority)
+				shell.queue.discard_priority_next();
+			else if (repeat_one)
+				return;
+			else
+				shell.queue.adopt_next(id, shell.shuffle_on);
+			continue;
+		}
+		const auto request = shell.audio->play_file(path, shell.last_advance_seq);
+		if (!request.playback_id)
+		{
+			const auto snap = shell.audio->snapshot();
+			adopt_engine_advance(shell, snap);
+			if (snap.advance_target_id == id)
+				return; // 目标刚好已由引擎转正，不重播它。
+			continue;
+		}
+		const bool record = !repeat_one || shell.queue.playing_priority();
+		shell.queue.adopt_next(id, shell.shuffle_on, repeat_one);
+		accept_track_start(shell, path, request, record, priority);
 		return;
 	}
-	shell.queue.set_current(index);
-	shell.audio->play_file(path);
-	shell.store.record_play(path, display_title(shell, path));
-	persist_now(shell);
 }
 
 void enqueue_paths(Shell& shell, std::vector<std::string> paths)
@@ -1742,15 +1808,17 @@ void update_queue_view(Shell& shell)
 				shell.library.find_by_path(tracks[i].path));
 		}
 
-		const bool has_tracks = !tracks.empty();
-		vgui_widget_set_visible(shell.empty_card, has_tracks ? 0 : 1);
-		vgui_widget_set_visible(shell.queue_panel, has_tracks ? 1 : 0);
 		set_text(shell.queue_count, shell.shown_queue_count,
 			std::to_string(tracks.size()) + " 首");
 		shell.shown_current = music::playback::PlayQueue::npos;
 	}
 
-	const std::size_t current = shell.queue.current_index();
+	const bool has_tracks = !shell.queue.empty() || shell.queue.priority_next() ||
+		shell.queue.playing_priority();
+	vgui_widget_set_visible(shell.empty_card, !has_tracks);
+	vgui_widget_set_visible(shell.queue_panel, has_tracks);
+	const std::size_t current = shell.queue.playing_priority()
+		? music::playback::PlayQueue::npos : shell.queue.current_index();
 	if (current != shell.shown_current)
 	{
 		shell.shown_current = current;
@@ -2148,11 +2216,37 @@ void refresh_player(Shell& shell)
 	{
 		const double target = shell.pending_seek_ms;
 		shell.pending_seek_ms = -1.0;
-		shell.seek_hold_until = SDL_GetTicks() + 250;
-		shell.audio->seek(target);
+		if (shell.audio->seek(target, shell.pending_seek_playback_id))
+			shell.seek_hold_until = SDL_GetTicks() + 250;
 	}
 
 	const music::audio::Snapshot snap = shell.audio->snapshot();
+
+	bool priority_failed = false;
+	if (shell.pending_priority_start && snap.playback_id >= shell.pending_priority_start &&
+		snap.state != music::audio::PlayerState::Loading)
+	{
+		const bool exact = snap.playback_id == shell.pending_priority_start;
+		priority_failed = exact && snap.state == music::audio::PlayerState::Error;
+		if ((exact && (snap.state == music::audio::PlayerState::Playing ||
+			snap.state == music::audio::PlayerState::Paused ||
+			snap.state == music::audio::PlayerState::Ended)) ||
+			(!exact && snap.advance_seq != shell.last_advance_seq))
+		{
+			const auto& path = shell.pending_priority_path;
+			shell.store.record_play(path, display_title(shell, path));
+			persist_now(shell);
+		}
+		if (priority_failed)
+			show_notice(shell, "已跳过无法播放的下一首：" +
+				display_title(shell, shell.pending_priority_path), 2600);
+		shell.pending_priority_start = 0;
+		shell.pending_priority_path.clear();
+	}
+
+	// 无缝转正不经过 Ended，先对齐实际曲目，再刷新标题和处理自然结束。
+	if (snap.advance_seq != shell.last_advance_seq)
+		adopt_engine_advance(shell, snap);
 
 	// 恢复上次播放位置：等解码器真正进入 Playing、拿到时长后再 seek，
 	// 否则 Loading 阶段发出的 seek 会被解码器打开流程冲掉。
@@ -2163,8 +2257,8 @@ void refresh_player(Shell& shell)
 		const double target = std::min(shell.resume_seek_ms, snap.duration_ms);
 		shell.resume_seek_ms = -1.0;
 		shell.seek_hold_until = SDL_GetTicks() + 300;
-		shell.audio->seek(target);
-		show_notice(shell, "已从上次位置继续", 2200);
+		if (shell.audio->seek(target, snap.playback_id))
+			show_notice(shell, "已从上次位置继续", 2200);
 	}
 
 	// 播放栏标题与封面都按当前队列项的真实路径回曲库取：解码器的标签
@@ -2261,51 +2355,15 @@ void refresh_player(Shell& shell)
 	set_text(shell.time_cur, shell.shown_time_cur, format_time(shown_position));
 	set_text(shell.time_total, shell.shown_time_total, format_time(snap.duration_ms));
 
-	// 交叉淡化：引擎已无缝切到下一首，把队列与历史对齐过去。
-	// 放在 Ended 处理之前——淡化切歌不经过 Ended 状态。
-	if (snap.advance_seq != shell.last_advance_seq)
-		adopt_engine_advance(shell, snap);
-
-	if (snap.state == music::audio::PlayerState::Ended &&
-		shell.last_state != music::audio::PlayerState::Ended)
+	if (priority_failed)
+		play_next(shell, false);
+	else if (snap.state == music::audio::PlayerState::Ended &&
+		snap.playback_id >= shell.last_play_request_id &&
+		snap.playback_id != shell.last_ended_playback_id)
 	{
-		const auto repeat = shell.repeat_mode;
-		bool advanced = false;
-		bool already_started = false;
-		if (repeat == music::playback::RepeatMode::One)
-		{
-			// 单曲循环：原地重播。不走 play_queue_index，避免每循环一遍
-			// 就记一次播放历史（挂机循环会把播放次数刷到离谱）。
-			const std::size_t cur = shell.queue.current_index();
-			if (cur != music::playback::PlayQueue::npos)
-			{
-				shell.resume_seek_ms = -1.0;
-				shell.resume_seek_armed = false;
-				shell.audio->play_file(shell.queue.at(cur).path);
-				advanced = true;
-				already_started = true;
-			}
-		}
-		else if (shell.shuffle_on)
-		{
-			// 随机：一轮内不重复；开启循环时播完自动开始新一轮。
-			advanced = shell.queue.next_shuffle(
-				repeat == music::playback::RepeatMode::All);
-		}
-		else if (shell.queue.next())
-		{
-			advanced = true;
-		}
-		else if (repeat == music::playback::RepeatMode::All && !shell.queue.empty())
-		{
-			// 列表循环：回到队首。
-			shell.queue.set_current(0);
-			advanced = true;
-		}
-		if (advanced && !already_started)
-			play_queue_index(shell, shell.queue.current_index());
+		shell.last_ended_playback_id = snap.playback_id;
+		play_next(shell, false);
 	}
-	shell.last_state = snap.state;
 	// 交叉淡化：放在最后——前面的 Ended 处理与引擎转正对齐都可能刚改过
 	// 队列/当前曲目，这里推给引擎的必须是最终状态（无变化时零开销）。
 	push_next_to_engine(shell);
@@ -2432,9 +2490,20 @@ void toggle_playback(Shell& shell)
 	if (!shell.audio)
 		return;
 	const music::audio::PlayerState state = shell.audio->snapshot().state;
+	if (state == music::audio::PlayerState::Ended && shell.queue.priority_next())
+	{
+		play_next(shell, true);
+		return;
+	}
 	if (state == music::audio::PlayerState::Stopped ||
 		state == music::audio::PlayerState::Error)
 	{
+		if (shell.queue.current_index() == music::playback::PlayQueue::npos &&
+			shell.queue.priority_next())
+		{
+			play_next(shell, true);
+			return;
+		}
 		// 没有在播：从队列当前位置起播；队列为空则让用户选文件。
 		if (!shell.queue.empty())
 		{
@@ -2461,7 +2530,8 @@ void seek_relative(Shell& shell, double delta_ms)
 	if (snap.duration_ms <= 0.0)
 		return;
 	const double target = std::clamp(snap.position_ms + delta_ms, 0.0, snap.duration_ms);
-	shell.audio->seek(target);
+	if (!shell.audio->seek(target, snap.playback_id))
+		return;
 	if (shell.seek)
 		vgui_widget_set_value(shell.seek, static_cast<float>(target));
 	const int seconds = static_cast<int>(std::lround(std::fabs(delta_ms) / 1000.0));
@@ -2567,21 +2637,10 @@ void on_next_click(vgui_widget* widget, const vgui_event* event, void* user)
 	auto* shell = static_cast<Shell*>(user);
 	if (!shell || !shell->audio || event->type != VGUI_EVENT_CLICK)
 		return;
-	bool advanced = false;
-	if (shell->shuffle_on)
-		advanced = shell->queue.next_shuffle(
-			shell->repeat_mode != music::playback::RepeatMode::Off);
-	else if (shell->queue.next())
-		advanced = true;
-	else if (shell->repeat_mode != music::playback::RepeatMode::Off &&
-		!shell->queue.empty())
-	{
-		shell->queue.set_current(0);
-		advanced = true;
-	}
-	if (!advanced)
-		return;
-	play_queue_index(*shell, shell->queue.current_index());
+	const auto snap = shell->audio->snapshot();
+	if (snap.advance_seq != shell->last_advance_seq)
+		adopt_engine_advance(*shell, snap);
+	play_next(*shell, true);
 }
 
 void on_song_activate(vgui_widget* widget, vgui_item_id item, void* user)
@@ -2639,23 +2698,25 @@ void on_seek_event(vgui_widget* widget, const vgui_event* event, void* user)
 	{
 		shell->seeking = true;
 		shell->pending_seek_ms = -1.0;
+		shell->seek_playback_id = shell->audio->snapshot().playback_id;
 	}
 	else if (event->type == VGUI_EVENT_MOUSE_UP && shell->seeking)
 	{
 		shell->seeking = false;
 		shell->pending_seek_ms = -1.0;
-		shell->seek_hold_until = SDL_GetTicks() + 250;
-		shell->audio->seek(vgui_widget_get_value(widget));
+		if (shell->audio->seek(vgui_widget_get_value(widget), shell->seek_playback_id))
+			shell->seek_hold_until = SDL_GetTicks() + 250;
 	}
 	else if (event->type == VGUI_EVENT_VALUE_CHANGED)
 	{
 		const double value = vgui_widget_get_value(widget);
+		const music::audio::Snapshot snap = shell->audio->snapshot();
 		if (!shell->seeking)
 		{
 			shell->pending_seek_ms = value;
 			shell->pending_seek_at = SDL_GetTicks() + 120;
+			shell->pending_seek_playback_id = snap.playback_id;
 		}
-		const music::audio::Snapshot snap = shell->audio->snapshot();
 		set_text(shell->time_cur, shell->shown_time_cur, format_time(value));
 		set_text(shell->time_total, shell->shown_time_total,
 			format_time(snap.duration_ms));
@@ -3072,11 +3133,15 @@ void on_track_menu_activate(vgui_widget* menu, vgui_item_id item, void* user)
 	case kMenuPlayNext:
 		if (!t.path.empty())
 		{
-			const std::size_t cur = shell->queue.current_index();
-			const std::size_t at = (cur == music::playback::PlayQueue::npos)
-				? 0 : cur + 1;
-			shell->queue.insert(at, t.path);
-			show_notice(*shell, "已设为下一首：" + t.title, 2000);
+			if (shell->audio)
+			{
+				const auto snap = shell->audio->snapshot();
+				if (snap.advance_seq != shell->last_advance_seq)
+					adopt_engine_advance(*shell, snap);
+			}
+			shell->queue.enqueue_next(t.path);
+			push_next_to_engine(*shell);
+			show_notice(*shell, "已加入下一首队列：" + t.title, 2000);
 		}
 		break;
 
@@ -3091,10 +3156,11 @@ void on_track_menu_activate(vgui_widget* menu, vgui_item_id item, void* user)
 	case kMenuRemoveQueue:
 		if (t.queue_index != music::playback::PlayQueue::npos)
 		{
-			const bool was_current = t.queue_index == shell->queue.current_index();
+			const bool was_current = !shell->queue.playing_priority() &&
+				t.queue_index == shell->queue.current_index();
 			remember_queue_removal(*shell, t.queue_index);
 			shell->queue.remove(t.queue_index);
-			if (shell->queue.empty())
+			if (shell->queue.empty() && !shell->queue.playing_priority())
 			{
 				if (shell->audio)
 					shell->audio->stop();
@@ -3326,7 +3392,7 @@ void open_track_menu(Shell& shell, vgui_widget* anchor, float local_x, float loc
 	};
 
 	add("播放", kMenuPlay, has_file);
-	add("下一首播放", kMenuPlayNext, has_file);
+	add("加入下一首队列", kMenuPlayNext, has_file);
 	add("添加到队列", kMenuAddQueue, has_file);
 	vgui_menu_add_separator(menu);
 	const bool favorite = has_file && shell.store.is_favorite(shell.menu_target.path);
@@ -6492,11 +6558,12 @@ void on_lyric_line_click(vgui_widget* widget, const vgui_event* event, void* use
 	if (!target || !target->shell)
 		return;
 	Shell& shell = *target->shell;
-	if (target->index >= shell.lyrics.lines.size())
+	if (!shell.audio || target->index >= shell.lyrics.lines.size())
 		return;
 	const double at = std::max(0.0, shell.lyrics.lines[target->index].time_ms);
-	if (shell.audio)
-		shell.audio->seek(at);
+	const auto snap = shell.audio->snapshot();
+	if (snap.advance_path != shell.lyrics_path || !shell.audio->seek(at, snap.playback_id))
+		return;
 	shell.lyrics_follow_at = 0;   // 立即恢复自动跟随
 	show_notice(shell, "已跳转到所选歌词", 1400);
 }

@@ -1,7 +1,9 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace music::audio {
@@ -29,6 +31,10 @@ struct Snapshot {
 	// 交叉淡化自动切歌计数：每次「淡入的下一首转正」+1。UI 对比自己
 	// 记住的序号即可感知引擎已无缝切到下一首（不走 Ended 状态）。
 	std::uint64_t advance_seq = 0;
+	// 自动转正所消费的队列项编号，与路径无关。
+	std::uint64_t advance_target_id = 0;
+	// 每次打开或重新开始一首曲目分配新编号，与播放状态一起读取。
+	std::uint64_t playback_id = 0;
 	// 引擎当前实际播放的文件（UTF-8 路径）：自然播放时与 UI 传入的
 	// 一致；交叉淡化转正后是引擎自行淡入的那首，UI 据此对齐队列。
 	std::string advance_path;
@@ -37,6 +43,11 @@ struct Snapshot {
 // 后台解码 + SDL3 输出。所有命令线程安全，UI 每帧读取 snapshot()。
 class AudioEngine {
 public:
+	struct PlayRequest {
+		std::uint64_t playback_id = 0;
+		std::uint64_t advance_seq = 0;
+	};
+
 	AudioEngine();
 	~AudioEngine();
 
@@ -46,21 +57,22 @@ public:
 	bool initialize();
 	void shutdown();
 
-	void play_file(std::string path);
+	// 显式播放作废旧预读。若按旧自动切歌序号提交，返回 0 playback_id。
+	PlayRequest play_file(std::string path,
+		std::optional<std::uint64_t> expected_advance = std::nullopt);
 	void pause();
 	void resume();
 	void toggle_pause();
 	void stop();
-	void seek(double position_ms);
+	bool seek(double position_ms, std::uint64_t playback_id);
 	void set_volume(float volume);
 	// 设备热插拔（M6）：输出设备被移除后重建设备与流，尽量保持当前
 	// 曲目与位置。线程安全（内部经 worker 线程执行重建）。
 	void recover_device();
 	// ReplayGain（P1）：当前曲目的增益（dB，来自 RG 标签）；worker 在
-	// EQ 之后按系数缩放。交叉淡化的淡入流经 set_next_gain 单独设置，
+	// EQ 之后按系数缩放。交叉淡化的淡入流经 set_next_file 单独设置，
 	// 转正时无缝接管。
 	void set_track_gain(float gain_db);
-	void set_next_gain(float gain_db);
 	// 当前输出设备 id（热插拔比对用；0 = 未打开）。
 	unsigned int output_device() const;
 	// 均衡器设置（十段 peaking + 前级增益）。线程安全；应用到的是其后
@@ -71,9 +83,10 @@ public:
 	// 下一首提前淡入（双流混音，两首采样率不同也可用），淡出完成后
 	// 无缝转正并递增 snapshot 的 advance_seq。
 	void set_crossfade(bool enabled, double seconds);
-	// 告诉引擎「下一首是哪首」（交叉淡化用）。传空串清除。引擎只在
-	// 淡化真正开始时才打开该文件；打开失败则退回自然结束流程。
-	void set_next_file(std::string path);
+	// 设置交叉淡化/无缝拼接目标与对应增益。传空串清除；已转正且 UI
+	// 尚未同步时拒绝这条过时指令。
+	bool set_next_file(std::string path, std::uint64_t expected_advance,
+		float gain_db = 0.0f, std::uint64_t target_id = 0);
 
 	Snapshot snapshot() const;
 	std::string last_error() const;

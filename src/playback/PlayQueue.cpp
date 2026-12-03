@@ -20,6 +20,7 @@ void PlayQueue::add(std::string path)
 	Track track;
 	track.title = title_from_path(path);
 	track.path = std::move(path);
+	track.id = ++next_track_id_;
 	tracks_.push_back(std::move(track));
 	++revision_;
 	reset_shuffle();
@@ -30,6 +31,7 @@ void PlayQueue::insert(std::size_t index, std::string path)
 	Track track;
 	track.title = title_from_path(path);
 	track.path = std::move(path);
+	track.id = ++next_track_id_;
 	if (index > tracks_.size())
 		index = tracks_.size();
 	tracks_.insert(tracks_.begin() + static_cast<std::ptrdiff_t>(index), std::move(track));
@@ -90,32 +92,58 @@ void PlayQueue::replace_path(const std::string& old_path,
 	if (old_path.empty() || new_path.empty() || old_path == new_path)
 		return;
 	const std::string title = title_from_path(new_path);
-	for (Track& track : tracks_)
+	auto replace = [&](Track& track)
 	{
 		if (track.path != old_path)
-			continue;
+			return;
 		track.path = new_path;
 		track.title = title;
-	}
+	};
+	for (Track& track : tracks_)
+		replace(track);
+	for (Track& track : priority_)
+		replace(track);
+	if (priority_current_)
+		replace(*priority_current_);
 }
 
 void PlayQueue::clear()
 {
-	if (tracks_.empty() && current_ == npos)
-		return;
+	priority_.clear();
+	priority_current_.reset();
+	if (!tracks_.empty())
+		++revision_;
 	tracks_.clear();
 	current_ = npos;
-	++revision_;
 	reset_shuffle();
+}
+
+void PlayQueue::enqueue_next(std::string path)
+{
+	auto title = title_from_path(path);
+	priority_.push_back({ std::move(path), std::move(title), ++next_track_id_ });
+}
+
+const Track* PlayQueue::priority_next() const
+{
+	return priority_.empty() ? nullptr : &priority_.front();
+}
+
+void PlayQueue::discard_priority_next()
+{
+	priority_.pop_front();
 }
 
 const Track* PlayQueue::current() const
 {
+	if (priority_current_)
+		return &*priority_current_;
 	return current_ < tracks_.size() ? &tracks_[current_] : nullptr;
 }
 
 void PlayQueue::set_current(std::size_t index)
 {
+	priority_current_.reset();
 	current_ = index < tracks_.size() ? index : npos;
 	peeked_ = npos;
 	reset_shuffle();
@@ -221,23 +249,32 @@ bool PlayQueue::previous_shuffle()
 
 // ---- 交叉淡化预取 ----
 
-const Track* PlayQueue::peek_next(bool shuffle, bool repeat_all)
+const Track* PlayQueue::peek_next(bool shuffle, bool repeat_all, bool repeat_one)
 {
+	if (const auto* next = priority_next())
+		return next;
+	if (repeat_one)
+		return current_ < tracks_.size() ? &tracks_[current_] : nullptr;
 	if (tracks_.empty())
 		return nullptr;
 
 	if (!shuffle)
 	{
-		// 顺序模式：下一首是确定性的，不需要缓存。
 		std::size_t at = current_ == npos ? 0 : current_ + 1;
 		if (at >= tracks_.size())
 			at = repeat_all ? 0 : npos;
+		peeked_ = at;
+		peeked_shuffle_ = false;
+		peeked_new_round_ = false;
 		return at == npos ? nullptr : &tracks_[at];
 	}
 
 	// 随机模式：缓存一次抽选，重复询问不换目标。
-	if (peeked_ != npos && peeked_ < tracks_.size() && peeked_shuffle_)
+	if (peeked_ < tracks_.size() && peeked_shuffle_ &&
+		(!peeked_new_round_ || repeat_all))
 		return &tracks_[peeked_];
+	peeked_ = npos;
+	peeked_new_round_ = false;
 
 	if (shuffle_played_.size() != tracks_.size())
 	{
@@ -256,16 +293,13 @@ const Track* PlayQueue::peek_next(bool shuffle, bool repeat_all)
 	{
 		if (!repeat_all)
 			return nullptr;   // 一轮放完，不重复
-		// 新一轮：与 next_shuffle 相同的语义——重新允许所有曲目，
-		// 仅排除当前这首避免两轮撞车。
-		shuffle_played_.assign(tracks_.size(), 0);
-		if (current_ != npos && current_ < tracks_.size())
-			shuffle_played_[current_] = 1;
+		// 预读不启动新一轮；等这首确实播了再重置已播标记。
 		for (std::size_t i = 0; i < tracks_.size(); ++i)
-			if (!shuffle_played_[i])
+			if (i != current_)
 				candidates.push_back(i);
 		if (candidates.empty())
 			return nullptr;   // 队列只有一首
+		peeked_new_round_ = true;
 	}
 
 	std::uniform_int_distribution<std::size_t> dist(0, candidates.size() - 1);
@@ -276,8 +310,15 @@ const Track* PlayQueue::peek_next(bool shuffle, bool repeat_all)
 
 void PlayQueue::adopt_index(std::size_t index, bool shuffle)
 {
+	priority_current_.reset();
 	if (shuffle && index < shuffle_played_.size())
 	{
+		if (peeked_ == index && peeked_new_round_)
+		{
+			std::fill(shuffle_played_.begin(), shuffle_played_.end(), 0);
+			if (current_ < tracks_.size())
+				shuffle_played_[current_] = 1;
+		}
 		if (current_ != npos && current_ < tracks_.size())
 			shuffle_history_.push_back(current_);
 		shuffle_played_[index] = 1;
@@ -286,27 +327,27 @@ void PlayQueue::adopt_index(std::size_t index, bool shuffle)
 	peeked_ = npos;
 }
 
-bool PlayQueue::adopt_peeked()
+bool PlayQueue::adopt_next(std::uint64_t id, bool shuffle, bool repeat_one)
 {
-	if (peeked_ == npos || peeked_ >= tracks_.size())
+	if (const auto* next = priority_next(); next && next->id == id)
 	{
-		peeked_ = npos;
-		return false;
+		priority_current_ = std::move(priority_.front());
+		discard_priority_next();
+		return true;
 	}
-	// 采纳的是预取结果：按预取时的模式标记。
-	const bool shuffle = peeked_shuffle_;
-	const std::size_t pick = peeked_;
-	peeked_ = npos;
-	adopt_index(pick, shuffle);
-	return true;
-}
-
-bool PlayQueue::adopt_path(const std::string& path, bool shuffle)
-{
-	if (path.empty())
-		return false;
+	if (repeat_one && current_ < tracks_.size() && tracks_[current_].id == id)
+	{
+		priority_current_.reset();
+		return true;
+	}
+	if (peeked_ < tracks_.size() && tracks_[peeked_].id == id)
+	{
+		adopt_index(peeked_, peeked_shuffle_);
+		return true;
+	}
+	// 重排会使预取下标失效，按入队编号对齐实际转正的那一行。
 	for (std::size_t i = 0; i < tracks_.size(); ++i)
-		if (tracks_[i].path == path)
+		if (tracks_[i].id == id)
 		{
 			adopt_index(i, shuffle);
 			return true;

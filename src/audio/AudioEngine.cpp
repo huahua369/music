@@ -74,6 +74,7 @@ struct AudioEngine::Impl {
 	// 命令（受 mutex 保护）
 	bool play_requested = false;
 	std::string play_path;
+	std::uint64_t requested_playback_id = 0;
 	bool stop_requested = false;
 	bool pause_requested = false;
 	bool restart_requested = false;
@@ -99,11 +100,15 @@ struct AudioEngine::Impl {
 	std::string active_path;
 	// 交叉淡化自动切歌计数（snapshot 可见）。
 	std::uint64_t advance_seq = 0;
+	std::uint64_t advance_target_id = 0;
+	std::uint64_t playback_id = 0;
+	std::uint64_t last_playback_id = 0;
 
 	// 交叉淡化命令（受 mutex 保护）
 	bool crossfade_enabled = false;
 	double crossfade_seconds = 4.0;
 	std::string next_path;              // UI 指定的下一首；空 = 无
+	std::uint64_t next_target_id = 0;
 
 	// 仅解码线程访问
 	Decoder decoder;
@@ -219,8 +224,6 @@ void AudioEngine::Impl::cancel_fade()
 		fade_stream = nullptr;
 	}
 	next_decoder.close();
-	next_gain_db = 0.0f;
-	next_gain_factor = 1.0f;
 	next_rate = 0;
 	next_duration_ms = 0.0;
 	next_title.clear();
@@ -292,6 +295,7 @@ void AudioEngine::Impl::apply_seek(double target_ms)
 	if (state == PlayerState::Ended)
 	{
 		state = PlayerState::Paused;
+		playback_id = ++last_playback_id;
 		SDL_PauseAudioStreamDevice(stream);
 	}
 	position_ms = seek_base_ms;
@@ -540,6 +544,8 @@ void AudioEngine::Impl::promote_fade()
 	// 刚转正的这首再淡入一遍。
 	next_path.clear();
 	++advance_seq;
+	advance_target_id = next_target_id;
+	playback_id = ++last_playback_id;
 	// 新曲从自己的 0 时刻重新计时，旧曲的频谱帧必须全部作废。
 	spectrum.reset();
 	update_position();
@@ -553,6 +559,7 @@ void AudioEngine::Impl::run()
 		if (play_requested)
 		{
 			const std::string path = std::move(play_path);
+			playback_id = requested_playback_id;
 			play_requested = false;
 			pause_requested = false;
 			restart_requested = false;
@@ -660,6 +667,9 @@ void AudioEngine::Impl::run()
 			cv.wait_for(lock, std::chrono::milliseconds(50));
 			continue;
 		}
+		// 换了目标时，不能继续播已经打开的旧淡入流或无缝预读。
+		if (next_decoder.is_open() && next_promote_path != next_path)
+			cancel_fade();
 		if (seek_request_ms >= 0.0)
 		{
 			const double target = seek_request_ms;
@@ -685,6 +695,7 @@ void AudioEngine::Impl::run()
 				eq.reset();
 				spectrum.reset();
 				state = PlayerState::Playing;
+				playback_id = ++last_playback_id;
 				SDL_ResumeAudioStreamDevice(stream);
 				update_position();
 			}
@@ -909,7 +920,7 @@ void AudioEngine::Impl::run()
 					next_title = display_name(gapless_target);
 					next_promote_path = gapless_target;
 					stereo_next.resize(static_cast<std::size_t>(kChunkFrames) * 2);
-					// RG 系数由 UI 经 set_next_gain 预载（next_gain_factor）。
+					// RG 系数随目标由 set_next_file 一并预载。
 				}
 				else
 				{
@@ -950,6 +961,8 @@ void AudioEngine::Impl::run()
 					next_fed_frames = 0;
 					// 通知 UI 对齐队列/历史（与交叉淡化转正同一机制）。
 					++advance_seq;
+					advance_target_id = next_target_id;
+					playback_id = ++last_playback_id;
 					// 消费掉拼接目标：否则下一首播到头会把同一文件再拼
 					// 一次，无限循环。UI 会在队列对齐后重新推送。
 					next_path.clear();
@@ -1163,17 +1176,23 @@ void AudioEngine::shutdown()
 	}
 }
 
-void AudioEngine::play_file(std::string path)
+AudioEngine::PlayRequest AudioEngine::play_file(std::string path,
+	std::optional<std::uint64_t> expected_advance)
 {
 	Impl& self = *impl_;
 	std::lock_guard lock(self.mutex);
+	if (expected_advance && *expected_advance != self.advance_seq)
+		return { 0, self.advance_seq };
 	self.play_path = std::move(path);
+	self.next_path.clear();
+	self.requested_playback_id = ++self.last_playback_id;
 	self.play_requested = true;
 	self.stop_requested = false;
 	self.pause_requested = false;
 	self.restart_requested = false;
 	self.seek_request_ms = -1.0;
 	self.cv.notify_all();
+	return { self.requested_playback_id, self.advance_seq };
 }
 
 void AudioEngine::pause()
@@ -1238,30 +1257,25 @@ void AudioEngine::set_track_gain(float gain_db)
 	self.cv.notify_all();
 }
 
-void AudioEngine::set_next_gain(float gain_db)
-{
-	Impl& self = *impl_;
-	std::lock_guard lock(self.mutex);
-	self.next_gain_db = gain_db;
-	self.next_gain_factor = std::pow(10.0f, gain_db / 20.0f);
-	self.cv.notify_all();
-}
-
 void AudioEngine::stop()
 {
 	Impl& self = *impl_;
 	std::lock_guard lock(self.mutex);
 	self.stop_requested = true;
 	self.play_requested = false;
+	self.next_path.clear();
 	self.cv.notify_all();
 }
 
-void AudioEngine::seek(double position_ms)
+bool AudioEngine::seek(double position_ms, std::uint64_t playback_id)
 {
 	Impl& self = *impl_;
 	std::lock_guard lock(self.mutex);
+	if (self.play_requested || self.playback_id != playback_id)
+		return false;
 	self.seek_request_ms = position_ms;
 	self.cv.notify_all();
+	return true;
 }
 
 void AudioEngine::set_volume(float volume)
@@ -1290,12 +1304,19 @@ void AudioEngine::set_crossfade(bool enabled, double seconds)
 	self.cv.notify_all();
 }
 
-void AudioEngine::set_next_file(std::string path)
+bool AudioEngine::set_next_file(std::string path,
+	std::uint64_t expected_advance, float gain_db, std::uint64_t target_id)
 {
 	Impl& self = *impl_;
 	std::lock_guard lock(self.mutex);
+	if (expected_advance != self.advance_seq)
+		return false;
 	self.next_path = std::move(path);
+	self.next_target_id = target_id;
+	self.next_gain_db = gain_db;
+	self.next_gain_factor = std::pow(10.0f, gain_db / 20.0f);
 	self.cv.notify_all();
+	return true;
 }
 
 void AudioEngine::set_equalizer(const EqSettings& settings)
@@ -1319,6 +1340,8 @@ Snapshot AudioEngine::snapshot() const
 	result.title = self.title;
 	result.error = self.error;
 	result.advance_seq = self.advance_seq;
+	result.advance_target_id = self.advance_target_id;
+	result.playback_id = self.playback_id;
 	result.advance_path = self.active_path;
 	return result;
 }

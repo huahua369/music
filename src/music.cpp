@@ -124,7 +124,7 @@ int run_audio_test(const std::string& path)
 	engine.resume();
 	std::this_thread::sleep_for(150ms);
 	const double target = snap.duration_ms * 0.5;
-	engine.seek(target);
+	engine.seek(target, snap.playback_id);
 	std::this_thread::sleep_for(600ms);
 	snap = engine.snapshot();
 	std::printf("[audio-test] seek %.0f ms -> 当前位置 %.0f ms\n",
@@ -227,8 +227,9 @@ int run_crossfade_test()
 	}
 	engine.set_volume(0.3f);
 	engine.set_crossfade(true, 1.5);
-	engine.set_next_file(b_u8);
-	engine.play_file(a_u8);
+	const auto start_seq = engine.play_file(a_u8).advance_seq;
+	// 先让原目标进入淡入，再在转正前改成新目标。
+	engine.set_next_file(a_u8, start_seq);
 
 	auto wait_state = [&engine](music::audio::PlayerState want, int timeout_ms)
 	{
@@ -262,6 +263,7 @@ int run_crossfade_test()
 	// 等淡化触发并转正（3 秒曲 + 1.5 秒淡化 → 约 3 秒处转正）。
 	music::audio::Snapshot promoted;
 	bool advanced = false;
+	bool replaced = false;
 	const auto deadline = std::chrono::steady_clock::now() +
 		std::chrono::milliseconds(12000);
 	while (std::chrono::steady_clock::now() < deadline)
@@ -278,6 +280,8 @@ int run_crossfade_test()
 			advanced = true;
 			break;
 		}
+		if (!replaced && promoted.position_ms >= 1900.0)
+			replaced = engine.set_next_file(b_u8, start_seq);
 		std::this_thread::sleep_for(10ms);
 	}
 	if (!advanced)
@@ -296,7 +300,7 @@ int run_crossfade_test()
 			music::audio::to_string(promoted.state));
 		return 1;
 	}
-	if (promoted.title != "crossfade-b" || promoted.advance_path != b_u8)
+	if (!replaced || promoted.title != "crossfade-b" || promoted.advance_path != b_u8)
 	{
 		std::fprintf(stderr, "[crossfade-test] 转正后曲目不对: title=%s path=%s\n",
 			promoted.title.c_str(), promoted.advance_path.c_str());
@@ -362,8 +366,10 @@ int run_gapless_test()
 		return 1;
 	}
 	engine.set_volume(0.3f);   // 交叉淡化保持默认关闭
-	engine.set_next_file(b_u8);
-	engine.play_file(a_u8);
+	const auto start = engine.play_file(a_u8);
+	const auto start_seq = start.advance_seq;
+	// 同采样率的旧目标已打开但尚未拼接时，用指定的下一首替换。
+	engine.set_next_file(a_u8, start_seq);
 
 	auto wait_state = [&engine](music::audio::PlayerState want, int timeout_ms)
 	{
@@ -393,6 +399,7 @@ int run_gapless_test()
 	// 以 advance_seq >= 1 判定无缝转正发生。
 	bool saw_ended = false;
 	bool advanced = false;
+	bool replaced = false;
 	music::audio::Snapshot promoted;
 	const auto deadline = std::chrono::steady_clock::now() + 4500ms;
 	while (std::chrono::steady_clock::now() < deadline)
@@ -411,6 +418,8 @@ int run_gapless_test()
 			advanced = true;
 			break;
 		}
+		if (!replaced && snap.position_ms >= 2200.0)
+			replaced = engine.set_next_file(b_u8, start_seq, 0.0f, 42);
 		std::this_thread::sleep_for(10ms);
 	}
 	if (saw_ended)
@@ -430,12 +439,27 @@ int run_gapless_test()
 		return 1;
 	}
 
+	if (!replaced || promoted.advance_path != b_u8 || promoted.advance_target_id != 42 ||
+		engine.set_next_file(a_u8, start_seq) || engine.seek(0.0, start.playback_id) ||
+		engine.play_file(a_u8, start_seq).playback_id != 0)
+	{
+		std::fprintf(stderr, "[gapless-test] FAIL: 旧目标未被替换或过时指令被接受: %s\n",
+			promoted.advance_path.c_str());
+		return 1;
+	}
+
 	// 第二首应继续正常播放直到自然结束（不带下一首 → Ended）。
 	promoted = wait_state(music::audio::PlayerState::Ended, 7000);
 	if (promoted.state != music::audio::PlayerState::Ended)
 	{
 		std::fprintf(stderr, "[gapless-test] FAIL: 第二首未自然结束: %s\n",
 			music::audio::to_string(promoted.state));
+		return 1;
+	}
+	if (!engine.seek(100.0, promoted.playback_id) ||
+		wait_state(music::audio::PlayerState::Paused, 1000).playback_id == promoted.playback_id)
+	{
+		std::fprintf(stderr, "[gapless-test] FAIL: 从曲末回拖未开启新的播放周期\n");
 		return 1;
 	}
 	std::printf("[gapless-test] ok\n");
@@ -1289,6 +1313,73 @@ int run_store_test()
 	check(q.next_shuffle(true), "shuffle: repeat_all starts a new round");
 	q.add("extra.mp3");
 	check(q.next_shuffle(false), "shuffle: queue change resets state");
+
+	// 优先队列压过已预选的随机/顺序目标，出队后仍从原游标继续。
+	for (bool shuffle : { false, true })
+	{
+		mp::PlayQueue fifo;
+		fifo.add("a.wav");
+		fifo.add("b.wav");
+		fifo.add("c.wav");
+		fifo.set_current(0);
+		auto next_path = [&](bool repeat_one = false) -> std::string
+		{
+			const auto* t = fifo.peek_next(shuffle, false, repeat_one);
+			return t ? t->path : std::string{};
+		};
+		const std::string original_next = next_path();
+		fifo.enqueue_next("x.wav");
+		fifo.enqueue_next("x.wav");
+		fifo.enqueue_next("y.wav");
+		for (const char* expected : { "x.wav", "x.wav", "y.wav" })
+		{
+			check(next_path(true) == expected && next_path() == expected,
+				"play next: FIFO wins over repeat-one and preselected track");
+			const auto id = fifo.priority_next() ? fifo.priority_next()->id : 0;
+			check(id && fifo.adopt_next(id, shuffle) &&
+				fifo.current()->path == expected && fifo.current_index() == 0,
+				"play next: consume exactly one item without moving main cursor");
+		}
+		check(fifo.priority_size() == 0 && fifo.size() == 3 &&
+			next_path(true) == "a.wav" && next_path() == original_next,
+			"play next: resume original repeat rule and selected track");
+		const auto* main = fifo.peek_next(shuffle, false);
+		check(main && fifo.adopt_next(main->id, shuffle) && !fifo.playing_priority(),
+			"play next: return to main queue");
+		if (shuffle)
+		{
+			const auto remaining = next_path();
+			check(remaining != "a.wav" && remaining != original_next &&
+				!remaining.empty() && fifo.adopt_next(fifo.peek_next(true, false)->id, true) &&
+				next_path().empty(),
+				"play next: original shuffle round does not repeat");
+			check(fifo.peek_next(true, true) && !fifo.peek_next(true, false),
+				"play next: disabling repeat discards an uncommitted shuffle rollover");
+		}
+	}
+	{
+		mp::PlayQueue fifo;
+		fifo.add("b.wav");
+		fifo.add("a.wav");
+		fifo.add("b.wav");
+		fifo.add("c.wav");
+		fifo.set_current(1);
+		const auto main_id = fifo.peek_next(false, false)->id;
+		fifo.enqueue_next("b.wav");
+		fifo.remove(3);
+		check(fifo.adopt_next(main_id, false) && fifo.current_index() == 2 &&
+			fifo.priority_size() == 1 && fifo.priority_next()->path == "b.wav",
+			"play next: main promotion cannot consume same-path FIFO item");
+		fifo.replace_path("b.wav", "moved.wav");
+		check(fifo.priority_next()->path == "moved.wav", "play next: file relocation");
+		fifo.clear();
+		fifo.enqueue_next("solo.wav");
+		const auto* solo = fifo.peek_next(true, false);
+		check(solo && fifo.adopt_next(solo->id, true) &&
+			!fifo.peek_next(true, false), "play next: works without a main queue");
+		fifo.clear();
+		check(!fifo.current() && !fifo.peek_next(true, false), "play next: clear all");
+	}
 
 	// 均衡器设置往返：保存 → 新 store 读取 → 字段一致（含越界钳制）。
 	{
