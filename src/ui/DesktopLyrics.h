@@ -15,6 +15,8 @@
 class app_mgr;
 class draw_datas_cx;
 
+namespace music::library { struct Lyrics; }
+
 namespace music::ui {
 
 // 桌面歌词外观。颜色统一为 0xAARRGGBB：歌词色只使用 RGB（亮度由绘制端
@@ -59,8 +61,9 @@ public:
 	// 读取当前窗口位置（窗口不存在时返回最后记录值）。
 	void position(int* x, int* y) const;
 
-	// 每帧调用。track_path 变化时重新加载同名 .lrc；position_ms 驱动高亮与填充。
+	// 每帧调用。lyrics 由主界面加载，nullptr 表示未准备好；position_ms 驱动高亮与填充。
 	void update(float delta, const std::string& track_path,
+		const music::library::Lyrics* lyrics, std::uint64_t lyrics_revision,
 		const std::string& track_title, double position_ms,
 		double duration_ms, std::uint32_t accent_color);
 

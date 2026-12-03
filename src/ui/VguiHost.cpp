@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cctype>
 #include <ctime>
@@ -32,10 +33,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <future>
 #include <iterator>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -1130,6 +1133,7 @@ struct Shell {
 	vgui_widget* lyrics_artist = nullptr;
 	vgui_widget* lyrics_album = nullptr;
 	vgui_widget* lyrics_source = nullptr;
+	vgui_widget* lyrics_action = nullptr;
 	std::vector<vgui_widget*> lyrics_labels;
 	// 每行的卡拉 OK 绘制状态：底字颜色 + 已播放比例。行控件是
 	// VGUI_CUSTOM，draw_lyric_row 按 progress 裁切覆盖进度色。
@@ -1142,15 +1146,21 @@ struct Shell {
 	};
 	std::vector<std::unique_ptr<LyricRow>> lyrics_rows;
 	// 每行点击载荷（跳转到对应时间），随歌词行重建回收。
-	struct LyricTarget { Shell* shell; std::size_t index; };
+	struct LyricTarget { Shell* shell; std::size_t index; std::uint64_t revision; };
 	std::vector<std::unique_ptr<LyricTarget>> lyrics_targets;
 	music::library::Lyrics lyrics;
+	std::future<music::library::Lyrics> lyrics_job;
+	std::uint64_t lyrics_job_revision = 0;
+	bool lyrics_ready = false;
+	std::uint64_t lyrics_revision = 0;
 	std::string lyrics_path;
 	std::size_t lyrics_active = music::library::Lyrics::npos;
 	bool lyrics_leading = true;   // 当前位置在第一行时间戳之前
 	bool lyrics_rows_dirty = true;
 	float lyrics_view_h = 0.0f;
 	float lyrics_scroll_current = 0.0f;
+	float lyrics_plain_scroll_x = 0.0f;
+	float lyrics_plain_scroll_y = 0.0f;
 	bool lyrics_scroll_programmatic = false;
 	Uint64 lyrics_follow_at = 0;      // 用户手动滚动后的「恢复跟随」时刻
 	std::string shown_lyrics_title;
@@ -6528,6 +6538,7 @@ void leave_lyrics(Shell& shell)
 {
 	if (shell.current_page != Page::Lyrics)
 		return;
+	shell.lyrics_plain_scroll_x = shell.lyrics_plain_scroll_y = 0.0f;
 	shell.current_page = shell.lyrics_return_page == Page::Lyrics
 		? Page::Home : shell.lyrics_return_page;
 	shell.pending_ui_rebuild = true;
@@ -6558,7 +6569,8 @@ void on_lyric_line_click(vgui_widget* widget, const vgui_event* event, void* use
 	if (!target || !target->shell)
 		return;
 	Shell& shell = *target->shell;
-	if (!shell.audio || target->index >= shell.lyrics.lines.size())
+	if (!shell.audio || target->revision != shell.lyrics_revision ||
+		target->index >= shell.lyrics.lines.size())
 		return;
 	const double at = std::max(0.0, shell.lyrics.lines[target->index].time_ms);
 	const auto snap = shell.audio->snapshot();
@@ -6572,10 +6584,15 @@ void on_lyric_line_click(vgui_widget* widget, const vgui_event* event, void* use
 void on_lyrics_scroll(vgui_widget* panel, float x, float y, void* user)
 {
 	(void)panel;
-	(void)x;
 	auto* shell = static_cast<Shell*>(user);
 	if (!shell || shell->lyrics_scroll_programmatic)
 		return;
+	if (!shell->lyrics.plain_lines.empty())
+	{
+		shell->lyrics_plain_scroll_x = x;
+		shell->lyrics_plain_scroll_y = y;
+		return;
+	}
 	shell->lyrics_follow_at = SDL_GetTicks() + 3000;
 	shell->lyrics_scroll_current = y;
 }
@@ -6665,11 +6682,31 @@ void rebuild_lyrics_rows(Shell& shell)
 	shell.lyrics_targets.clear();
 	shell.lyrics_rows.clear();
 	const bool empty = shell.lyrics.empty();
+	const bool plain = !shell.lyrics.plain_lines.empty();
 	if (shell.lyrics_hint)
-		vgui_widget_set_visible(shell.lyrics_hint, empty ? 1 : 0);
+		vgui_widget_set_visible(shell.lyrics_hint,
+			empty && (shell.lyrics_path.empty() || shell.lyrics_ready) ? 1 : 0);
+	vgui_widget_set_text(shell.lyrics_action, empty ? "" : plain
+		? "手动滚动查看歌词" : "点击歌词行可跳转到对应时间");
 	vgui_widget_set_visible(shell.lyrics_scroll, empty ? 0 : 1);
 	if (empty)
 		return;
+
+	vgui_panel_set_scrollable(shell.lyrics_scroll, plain ? 1 : 0, 1);
+	if (plain)
+	{
+		for (const auto& text : shell.lyrics.plain_lines)
+		{
+			auto* label = add_label(shell.lyrics_scroll, text.c_str(), 18.0f, kText);
+			vgui_widget_set_size(label, 0.0f, 32.0f);
+			// 保留自然宽度，超宽行可横向滚动，不裁掉两端。
+			vgui_widget_set_align_self(label, VGUI_ALIGN_START);
+			vgui_widget_set_input_enabled(label, 0);
+		}
+		vgui_panel_set_scroll(shell.lyrics_scroll,
+			shell.lyrics_plain_scroll_x, shell.lyrics_plain_scroll_y);
+		return;
+	}
 
 	shell.lyrics_top_pad = add_lyrics_pad(shell);
 	const std::size_t count = shell.lyrics.lines.size();
@@ -6706,7 +6743,7 @@ void rebuild_lyrics_rows(Shell& shell)
 		shell.lyrics_labels.push_back(label);
 		shell.lyrics_rows.push_back(std::move(line));
 		auto target = std::make_unique<Shell::LyricTarget>(
-			Shell::LyricTarget{ &shell, i });
+			Shell::LyricTarget{ &shell, i, shell.lyrics_revision });
 		vgui_widget_on_event(row, on_lyric_line_click, target.get());
 		shell.lyrics_targets.push_back(std::move(target));
 	}
@@ -6766,27 +6803,69 @@ void style_lyric_lines(Shell& shell, std::size_t active, bool leading)
 	}
 }
 
-void update_lyrics(Shell& shell, const music::audio::Snapshot& snap)
+std::string current_lyrics_path(const Shell& shell, const music::audio::Snapshot& snap)
 {
-	if (shell.current_page != Page::Lyrics)
-		return;
-
 	// 引擎的 advance_path 是「实际在播的文件」，交叉淡化转正后也会更新，
 	// 比只看 UI 队列更早反映切歌。
-	std::string path = snap.advance_path;
-	if (path.empty())
-		if (const auto* cur = shell.queue.current())
-			path = cur->path;
+	if (!snap.advance_path.empty())
+		return snap.advance_path;
+	if (const auto* cur = shell.queue.current())
+		return cur->path;
+	return {};
+}
+
+void refresh_lyrics_data(Shell& shell, const std::string& path)
+{
 	if (path != shell.lyrics_path)
 	{
 		shell.lyrics_path = path;
-		shell.lyrics = path.empty() ? music::library::Lyrics{}
-			: music::library::load_lyrics(path);
+		shell.lyrics = {};
+		shell.lyrics_ready = false;
+		++shell.lyrics_revision;
+		shell.lyrics_plain_scroll_x = shell.lyrics_plain_scroll_y = 0.0f;
 		shell.lyrics_rows_dirty = true;
 		shell.lyrics_active = music::library::Lyrics::npos;
 		shell.lyrics_leading = true;
 		shell.lyrics_follow_at = 0;
 	}
+	if (shell.lyrics_job.valid() &&
+		shell.lyrics_job.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready)
+	{
+		music::library::Lyrics loaded;
+		try { loaded = shell.lyrics_job.get(); }
+		catch (const std::exception& e) { std::fprintf(stderr, "[lyrics] %s\n", e.what()); }
+		if (shell.lyrics_job_revision == shell.lyrics_revision)
+		{
+			shell.lyrics = std::move(loaded);
+			shell.lyrics_ready = true;
+			++shell.lyrics_revision;
+			shell.lyrics_rows_dirty = true;
+		}
+	}
+	if (!path.empty() && !shell.lyrics_ready && !shell.lyrics_job.valid())
+	{
+		// 只留一个读任务。切歌不等待磁盘；旧结果完成后不提交，再读最新曲目。
+		shell.lyrics_job_revision = shell.lyrics_revision;
+		try
+		{
+			shell.lyrics_job = std::async(std::launch::async, music::library::load_lyrics, path);
+		}
+		catch (const std::system_error& e)
+		{
+			std::fprintf(stderr, "[lyrics] %s\n", e.what());
+			shell.lyrics_ready = true;
+			++shell.lyrics_revision;
+			shell.lyrics_rows_dirty = true;
+		}
+	}
+}
+
+void update_lyrics(Shell& shell, const music::audio::Snapshot& snap)
+{
+	if (shell.current_page != Page::Lyrics)
+		return;
+	const std::string path = current_lyrics_path(shell, snap);
+	refresh_lyrics_data(shell, path);
 	if (shell.lyrics_rows_dirty && shell.lyrics_scroll)
 	{
 		shell.lyrics_scroll_programmatic = true;
@@ -6814,8 +6893,10 @@ void update_lyrics(Shell& shell, const music::audio::Snapshot& snap)
 	if (!shell.lyrics.source.empty())
 		source = "歌词：" + music::library::path_to_utf8(
 			music::library::path_from_utf8(shell.lyrics.source).filename());
+	else if (shell.lyrics.embedded)
+		source = shell.lyrics.lines.empty() ? "内嵌歌词 · 无时间轴" : "内嵌歌词";
 	else if (!path.empty())
-		source = "未找到同名 .lrc 歌词文件";
+		source = shell.lyrics_ready ? "未找到可用歌词" : "正在读取歌词…";
 	set_text(shell.lyrics_title, shell.shown_lyrics_title, title);
 	set_text(shell.lyrics_artist, shell.shown_lyrics_artist,
 		artist.empty() ? "未知艺术家" : artist);
@@ -6849,7 +6930,7 @@ void update_lyrics(Shell& shell, const music::audio::Snapshot& snap)
 		if (shell.lyrics_bottom_pad)
 			vgui_widget_set_size(shell.lyrics_bottom_pad, 0.0f, pad);
 	}
-	if (shell.lyrics.empty())
+	if (shell.lyrics.lines.empty())
 		return;
 
 	const std::size_t at = shell.lyrics.line_at(snap.position_ms);
@@ -7088,7 +7169,7 @@ void build_lyrics_layout(vgui_context* ui, Shell& shell)
 	vgui_widget_set_grow(spacer, 1.0f);
 	make_flat(spacer);
 	vgui_widget_set_input_enabled(spacer, 0);
-	add_label(header, "Esc / L 返回 · 点击歌词可跳转", 12.0f, kMuted);
+	add_label(header, "Esc / L 返回", 12.0f, kMuted);
 
 	vgui_widget* stage = vgui_widget_add(root, VGUI_PANEL, nullptr);
 	vgui_widget_set_layout(stage, VGUI_LAYOUT_ROW);
@@ -7145,7 +7226,7 @@ void build_lyrics_layout(vgui_context* ui, Shell& shell)
 	shell.lyrics_source = add_label(left, "", 12.0f, kMuted);
 	vgui_widget_set_max_size(shell.lyrics_source, 300.0f, 0.0f);
 	vgui_widget_set_text_align(shell.lyrics_source, 0.5f, 0.5f);
-	add_label(left, "点击歌词行可跳转到对应时间", 12.0f, kMuted);
+	shell.lyrics_action = add_label(left, "", 12.0f, kMuted);
 	vgui_widget* bottom_flex = vgui_widget_add(left, VGUI_PANEL, nullptr);
 	vgui_widget_set_grow(bottom_flex, 1.0f);
 	make_flat(bottom_flex);
@@ -7307,6 +7388,7 @@ void reset_ui_refs(Shell& shell)
 	shell.lyrics_artist = nullptr;
 	shell.lyrics_album = nullptr;
 	shell.lyrics_source = nullptr;
+	shell.lyrics_action = nullptr;
 	shell.lyrics_labels.clear();
 	shell.lyrics_rows.clear();
 	shell.lyrics_targets.clear();
@@ -7684,16 +7766,15 @@ struct VguiHost::Impl {
 			!desktop_lyrics->valid())
 			return;
 		const music::audio::Snapshot snap = audio.snapshot();
-		std::string path = snap.advance_path;
-		if (path.empty())
-			if (const auto* cur = shell.queue.current())
-				path = cur->path;
+		const auto path = current_lyrics_path(shell, snap);
+		refresh_lyrics_data(shell, path);
 		const music::library::Track* track = path.empty()
 			? nullptr : shell.library.find_by_path(path);
-		// 曲库标签优先，其次解码器标题；浮层在无 LRC 时用标题占位。
+		// 曲库标签优先，其次解码器标题；浮层无时间轴时用标题占位。
 		const std::string title = track && !track->title.empty()
 			? track->title : snap.title;
-		desktop_lyrics->update(delta, path, title, snap.position_ms,
+		desktop_lyrics->update(delta, path, shell.lyrics_ready ? &shell.lyrics : nullptr,
+			shell.lyrics_revision, title, snap.position_ms,
 			snap.duration_ms, kAccent);
 		shell.desktop_lyrics_locked = desktop_lyrics->locked();
 	}

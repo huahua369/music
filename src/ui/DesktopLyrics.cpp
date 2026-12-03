@@ -320,7 +320,8 @@ struct DesktopLyrics::Impl {
 
 	std::string track_path;
 	std::string track_title;
-	music::library::Lyrics lyrics;
+	bool lyrics_ready = false;
+	std::uint64_t lyrics_revision = 0;
 	std::vector<DisplayLine> lines;
 	std::size_t active = 0;
 	float progress = 0.0f;
@@ -1007,22 +1008,28 @@ struct DesktopLyrics::Impl {
 		}
 	}
 
-	void reload_lines(const std::string& path)
+	void reload_lines(const std::string& path, const music::library::Lyrics* lyrics)
 	{
 		track_path = path;
-		lyrics = path.empty() ? music::library::Lyrics{}
-			: music::library::load_lyrics(path);
-		normalize_lines(lyrics, lines);
+		lyrics_ready = lyrics != nullptr;
+		if (lyrics)
+			normalize_lines(*lyrics, lines);
+		else
+			lines.clear();
 		active = 0;
 		progress = 0.0f;
 		force_render = true;
 	}
 
-	void update_content(const std::string& path, const std::string& title,
+	void update_content(const std::string& path, const music::library::Lyrics* lyrics,
+		std::uint64_t revision, const std::string& title,
 		double position_ms, double duration_ms, std::uint32_t accent_color)
 	{
-		if (path != track_path)
-			reload_lines(path);
+		if (lyrics_revision != revision)
+		{
+			lyrics_revision = revision;
+			reload_lines(path, lyrics);
+		}
 		track_title = title;
 		accent = accent_color;
 
@@ -1096,7 +1103,8 @@ struct DesktopLyrics::Impl {
 		if (lines.empty())
 		{
 			current = track_title.empty() ? "桌面歌词" : track_title;
-			next = track_path.empty() ? "播放歌曲后显示歌词" : "未找到同名 .lrc 歌词";
+			next = track_path.empty() ? "播放歌曲后显示歌词"
+				: lyrics_ready ? "没有带时间轴的歌词" : "正在读取歌词…";
 			p = 0.0f;
 		}
 		else
@@ -1349,12 +1357,13 @@ void DesktopLyrics::position(int* x, int* y) const
 }
 
 void DesktopLyrics::update(float delta, const std::string& track_path,
+	const music::library::Lyrics* lyrics, std::uint64_t lyrics_revision,
 	const std::string& track_title, double position_ms,
 	double duration_ms, std::uint32_t accent_color)
 {
 	if (!impl_)
 		return;
-	impl_->update_content(track_path, track_title, position_ms,
+	impl_->update_content(track_path, lyrics, lyrics_revision, track_title, position_ms,
 		duration_ms, accent_color);
 	impl_->update(delta);
 }

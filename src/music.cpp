@@ -22,6 +22,9 @@
 #include "ui/CrashDump.h"
 
 #include <SDL3/SDL.h>
+#include <taglib/id3v2tag.h>
+#include <taglib/unsynchronizedlyricsframe.h>
+#include <taglib/wavfile.h>
 #include <vgui/vgui.h>
 
 #if defined(_WIN32)
@@ -1605,9 +1608,7 @@ int run_dsp_test()
 	return ok ? 0 : 1;
 }
 
-// 无头 M4 自测：LRC 多时间标签 / offset / 乱序 / 逐字标签 / 三种编码 /
-// 同目录 .lrc 查找。自测媒体文件必须删掉，否则 --library-test out 会扫到
-// 内容只有 "x" 的假音频而 FAILED。
+// 无头歌词自测：LRC 编码与时间轴、同名 .lrc 优先、内嵌时间轴 / 纯文本。
 int run_lyrics_test()
 {
 	namespace ml = music::library;
@@ -1691,24 +1692,86 @@ int run_lyrics_test()
 	{
 		std::error_code e;
 		fs::create_directories(media, e);
-		const fs::path audio = media / fs::path(u8"测试曲目.mp3");
+		const fs::path audio = media / fs::path(u8"测试曲目.wav");
 		const fs::path sidecar = media / fs::path(u8"测试曲目.lrc");
+		const auto write_tagged_wav = [](const fs::path& path,
+			const char* text, const char* description)
 		{
-			std::ofstream dummy(audio, std::ios::binary);
-			dummy << 'x';
-		}
+			if (!write_pcm16_wav(path, 440.0, 0.2, 44100))
+				return false;
+			TagLib::RIFF::WAV::File wav(path.c_str(), false);
+			if (!wav.isValid())
+				return false;
+			auto* frame = new TagLib::ID3v2::UnsynchronizedLyricsFrame(TagLib::String::UTF8);
+			frame->setDescription(TagLib::String(description, TagLib::String::UTF8));
+			frame->setText(TagLib::String(text, TagLib::String::UTF8));
+			wav.ID3v2Tag()->addFrame(frame);
+			return wav.save();
+		};
+		check(write_tagged_wav(audio, "[offset:+100]\n[00:03.50]内嵌第一行\r\n"
+			"[00:06.00]内嵌第二行", ""), "write timed USLT fixture");
 		{
 			std::ofstream out(sidecar, std::ios::binary);
 			out << "\xEF\xBB\xBF[00:01.00]第一行\n[00:02.00]第二行\n";
 		}
 		const std::string audio_utf8 = ml::path_to_utf8(audio);
-		const std::string found = ml::find_lyrics_file(audio_utf8);
-		check(!found.empty() && found == ml::path_to_utf8(sidecar),
-			"sidecar .lrc found beside audio (UTF-8 path)");
 		const ml::Lyrics loaded = ml::load_lyrics(audio_utf8);
 		check(loaded.lines.size() == 2 && loaded.lines[0].text == "第一行" &&
-			loaded.lines[1].text == "第二行" && !loaded.source.empty(),
-			"load_lyrics parses sidecar");
+			loaded.lines[1].text == "第二行" && loaded.source == ml::path_to_utf8(sidecar) &&
+			!loaded.embedded, "valid UTF-8 path sidecar wins over embedded lyrics");
+		const auto check_embedded = [&](const char* what)
+		{
+			const auto lyrics = ml::load_lyrics(audio_utf8);
+			check(lyrics.embedded && lyrics.source.empty() && lyrics.plain_lines.empty() &&
+				lyrics.lines.size() == 2 && lyrics.lines[0].text == "内嵌第一行" &&
+				lyrics.lines[1].text == "内嵌第二行" && lyrics.lines[0].time_ms == 3400.0 &&
+				lyrics.line_at(3500.0) == 0, what);
+		};
+		{
+			std::ofstream out(sidecar, std::ios::binary);
+			out << "[ti:没有正文]\n[00:03.00]\n";
+		}
+		const auto alternative = media / "Lyrics" / sidecar.filename();
+		fs::create_directory(alternative.parent_path(), e);
+		{
+			std::ofstream out(alternative, std::ios::binary);
+			out << "[00:01.00]子目录备用歌词\n";
+		}
+		const auto backup = ml::load_lyrics(audio_utf8);
+		check(backup.source == ml::path_to_utf8(alternative) && backup.lines.size() == 1 &&
+			backup.lines[0].text == "子目录备用歌词", "unusable sidecar does not hide usable alternative");
+		fs::remove(alternative, e);
+		check_embedded("sidecar with no timed text falls back to timed USLT");
+		{
+			std::ofstream out(sidecar, std::ios::binary);
+			for (int i = 0; i < 1100; ++i)
+				out << "[00:01.00]";
+			out << std::string(1024, 'a');
+		}
+		check_embedded("oversized timed expansion falls back to the tag");
+		fs::remove(sidecar, e);
+		check_embedded("missing sidecar falls back to timed USLT");
+
+		const fs::path plain = media / fs::path(u8"纯文本曲目.wav");
+		check(write_tagged_wav(plain, "开头\r\n\r\n第二段\r收尾\n", "verse"),
+			"write described USLT fixture");
+		const auto words = ml::load_lyrics(ml::path_to_utf8(plain));
+		check(words.embedded && !words.empty() && words.lines.empty() &&
+			words.plain_lines == std::vector<std::string>{ "开头", "", "第二段", "收尾" } &&
+			words.line_at(60'000.0) == ml::Lyrics::npos,
+			"described USLT preserves verse breaks without a timeline");
+
+		const fs::path mixed = media / "mixed.wav";
+		check(write_tagged_wav(mixed, "[00:00.00]有时间的行\n没有时间的行", ""),
+			"write partially timed USLT fixture");
+		const auto mixed_words = ml::load_lyrics(ml::path_to_utf8(mixed));
+		check(mixed_words.embedded && mixed_words.lines.empty() &&
+			mixed_words.plain_lines == std::vector<std::string>{ "有时间的行", "没有时间的行" },
+			"partially timed tag keeps all words without guessing timings");
+		const fs::path untagged = media / "untagged.wav";
+		check(write_pcm16_wav(untagged, 440.0, 0.2, 44100) &&
+			ml::load_lyrics(ml::path_to_utf8(untagged)).empty(),
+			"untagged audio returns empty");
 		check(ml::load_lyrics("E:/不存在/无歌词.mp3").empty(),
 			"missing lyrics returns empty");
 	}

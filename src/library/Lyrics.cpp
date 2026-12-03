@@ -1,4 +1,4 @@
-// Lyrics.cpp: LRC 时间轴歌词解析与同目录歌词文件查找。
+// Lyrics.cpp: LRC 时间轴解析、同名歌词文件及音频歌词标签读取。
 //
 // 设计取舍：
 // - 整篇先解码成 UTF-8 再逐行解析。GBK 的双字节第二字节可能落在 '['、':'、']'
@@ -10,13 +10,20 @@
 
 #include "library/Track.h"
 
+#include <taglib/fileref.h>
+#include <taglib/flacfile.h>
+#include <taglib/id3v2tag.h>
+#include <taglib/tfilestream.h>
+#include <taglib/tpropertymap.h>
+
 #include <algorithm>
 #include <charconv>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
-#include <iterator>
+#include <optional>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -33,6 +40,10 @@ namespace {
 
 namespace fs = std::filesystem;
 
+// 多个时间标签会复制同一句；分别限制输入、行数与展开后的正文。
+constexpr std::size_t kLyricTextLimit = 1024 * 1024;
+constexpr std::size_t kLyricRowLimit = 4096;
+
 bool is_digit(char c) { return c >= '0' && c <= '9'; }
 
 std::string_view trim_view(std::string_view s)
@@ -44,6 +55,17 @@ std::string_view trim_view(std::string_view s)
 		s.back() == '\r'))
 		s.remove_suffix(1);
 	return s;
+}
+
+std::string_view take_line(std::string_view& text)
+{
+	const auto end = text.find_first_of("\r\n");
+	const auto line = text.substr(0, end);
+	if (end == std::string_view::npos)
+		text = {};
+	else
+		text.remove_prefix(end + (text.substr(end, 2) == "\r\n" ? 2 : 1));
+	return line;
 }
 
 // 只接受非负十进制（可带小数点），拒绝科学计数法与杂字符。
@@ -104,7 +126,7 @@ bool parse_time_tag(std::string_view tag, double* out_ms)
 	if (!parse_decimal(seconds, &secs))
 		return false;
 	*out_ms = (minutes * 60.0 + secs) * 1000.0;
-	return true;
+	return std::isfinite(*out_ms);
 }
 
 std::string lower_ascii(std::string_view s)
@@ -334,19 +356,19 @@ std::string decode_lyrics_bytes(std::string_view raw)
 	return std::string(raw);
 }
 
-Lyrics parse_lrc(std::string_view text)
+namespace {
+
+std::optional<Lyrics> parse_lrc_bounded(std::string_view text, bool* untimed_text = nullptr)
 {
+	if (text.size() > kLyricTextLimit || text.find('\0') != std::string_view::npos)
+		return std::nullopt;
 	Lyrics lyrics;
 	double offset_ms = 0.0;
-	std::vector<LyricLine> collected;
+	std::size_t body_bytes = 0;
 
-	std::size_t line_start = 0;
-	while (line_start <= text.size())
+	while (!text.empty())
 	{
-		const std::size_t newline = text.find('\n', line_start);
-		const std::size_t line_end = newline == std::string_view::npos
-			? text.size() : newline;
-		const std::string_view line = text.substr(line_start, line_end - line_start);
+		const auto line = take_line(text);
 
 		std::vector<double> times;
 		std::size_t pos = 0;
@@ -358,25 +380,29 @@ Lyrics parse_lrc(std::string_view text)
 			const std::string_view tag = line.substr(pos + 1, close - pos - 1);
 			double ms = 0.0;
 			if (parse_time_tag(tag, &ms))
+			{
+				if (times.size() == kLyricRowLimit - lyrics.lines.size())
+					return std::nullopt;
 				times.push_back(ms);
+			}
 			else
 				parse_metadata(tag, lyrics, &offset_ms);
 			pos = close + 1;
 		}
 		if (!times.empty())
 		{
-			std::string body = strip_word_tags(line.substr(pos));
-			body = std::string(trim_view(body));
+			const std::string body = strip_word_tags(line.substr(pos));
+			const auto trimmed = trim_view(body);
+			if (trimmed.size() > (kLyricTextLimit - body_bytes) / times.size())
+				return std::nullopt;
+			body_bytes += trimmed.size() * times.size();
 			for (const double t : times)
-				collected.push_back(LyricLine{ t, body });
+				lyrics.lines.push_back(LyricLine{ t, std::string(trimmed) });
 		}
-
-		if (newline == std::string_view::npos)
-			break;
-		line_start = newline + 1;
+		else if (untimed_text && !trim_view(line.substr(pos)).empty())
+			*untimed_text = true;
 	}
 
-	lyrics.lines = std::move(collected);
 	if (offset_ms != 0.0)
 		for (LyricLine& line : lyrics.lines)
 			line.time_ms -= offset_ms;
@@ -391,16 +417,121 @@ Lyrics parse_lrc(std::string_view text)
 	return lyrics;
 }
 
-std::string find_lyrics_file(const std::string& audio_path_utf8)
+bool has_timed_text(const Lyrics& lyrics)
 {
-	if (audio_path_utf8.empty())
+	return std::any_of(lyrics.lines.begin(), lyrics.lines.end(),
+		[](const LyricLine& line) { return !line.text.empty(); });
+}
+
+Lyrics parse_embedded_text(std::string_view text)
+{
+	if (text.starts_with("\xEF\xBB\xBF"))
+		text.remove_prefix(3);
+	text = trim_view(text);
+	if (text.empty())
+		return {};
+	bool untimed_text = false;
+	auto timed = parse_lrc_bounded(text, &untimed_text);
+	if (!timed)
+		return {};
+	if (!untimed_text && has_timed_text(*timed))
+	{
+		timed->embedded = true;
+		return std::move(*timed);
+	}
+	if (!untimed_text && !timed->lines.empty())
+		return {};
+
+	Lyrics plain;
+	while (!text.empty())
+	{
+		if (plain.plain_lines.size() == kLyricRowLimit)
+			return {};
+		auto line = trim_view(take_line(text));
+		// 混合文本按原顺序显示，去掉可识别的时间标签而不为无时间的行造时间。
+		while (!timed->lines.empty() && line.starts_with("["))
+		{
+			const auto end = line.find(']');
+			double ignored = 0.0;
+			if (end == std::string_view::npos || !parse_time_tag(line.substr(1, end - 1), &ignored))
+				break;
+			line.remove_prefix(end + 1);
+		}
+		plain.plain_lines.emplace_back(trim_view(line));
+	}
+	plain.embedded = true;
+	return plain;
+}
+
+Lyrics read_sidecar(const fs::path& path)
+{
+	std::ifstream input(path, std::ios::binary | std::ios::ate);
+	const auto size = input.tellg();
+	if (size <= 0 || size > static_cast<std::streamoff>(kLyricTextLimit))
+		return {};
+	std::string raw(static_cast<std::size_t>(size), '\0');
+	if (!input.seekg(0) || !input.read(raw.data(), static_cast<std::streamsize>(raw.size())))
+		return {};
+	auto lyrics = parse_lrc(decode_lyrics_bytes(raw));
+	if (!has_timed_text(lyrics))
+		return {};
+	lyrics.source = path_to_utf8(path);
+	return lyrics;
+}
+
+Lyrics lyrics_from_properties(const TagLib::PropertyMap& properties)
+{
+	const auto read_values = [](const TagLib::StringList& values) -> Lyrics
+	{
+		for (const auto& value : values)
+		{
+			// UTF-8 不会比 TagLib 的 UTF-16 代码单元数更少。
+			if (value.size() > kLyricTextLimit)
+				continue;
+			auto lyrics = parse_embedded_text(value.to8Bit(true));
+			if (!lyrics.empty())
+				return lyrics;
+		}
+		return {};
+	};
+	for (const auto* key : { "LYRICS", "UNSYNCEDLYRICS" })
+	{
+		const auto it = properties.find(key);
+		if (it != properties.end())
+			if (auto lyrics = read_values(it->second); !lyrics.empty())
+				return lyrics;
+	}
+	// 带描述的 ID3 USLT 经 TagLib 映射为 LYRICS:<描述>。
+	for (const auto& [key, values] : properties)
+		if (key.startsWith("LYRICS:"))
+			if (auto lyrics = read_values(values); !lyrics.empty())
+				return lyrics;
+	return {};
+}
+
+Lyrics load_embedded_lyrics(const fs::path& audio)
+{
+	// FileRef(path, false) 仍会先尝试以可写方式打开，可能和解码器争用文件。
+	TagLib::FileStream stream(audio.c_str(), /*openReadOnly=*/true);
+	const TagLib::FileRef ref(&stream, /*readAudioProperties=*/false);
+	if (ref.isNull())
+		return {};
+	if (auto lyrics = lyrics_from_properties(ref.file()->properties()); !lyrics.empty())
+		return lyrics;
+	// FLAC 的主属性表优先使用 Vorbis Comment，不会合并历史遗留的 ID3v2。
+	if (auto* flac = dynamic_cast<TagLib::FLAC::File*>(ref.file()))
+		if (const auto* id3 = flac->ID3v2Tag())
+			return lyrics_from_properties(id3->properties());
+	return {};
+}
+
+Lyrics load_sidecar_lyrics(const fs::path& audio)
+{
+	const auto dir = audio.parent_path();
+	const auto stem = audio.stem();
+	if (stem.empty())
 		return {};
 	std::error_code ec;
-	const fs::path audio = path_from_utf8(audio_path_utf8);
-	const fs::path dir = audio.parent_path();
-	fs::path stem = audio.stem();
-	if (dir.empty() || stem.empty())
-		return {};
 	static constexpr const char* kExts[] = { ".lrc", ".LRC", ".Lrc" };
 	for (const char* ext : kExts)
 	{
@@ -413,27 +544,27 @@ std::string find_lyrics_file(const std::string& audio_path_utf8)
 		};
 		for (const fs::path& candidate : candidates)
 			if (fs::is_regular_file(candidate, ec) && !ec)
-				return path_to_utf8(candidate);
+				if (auto lyrics = read_sidecar(candidate); !lyrics.empty())
+					return lyrics;
 	}
 	return {};
 }
 
+} // namespace
+
+Lyrics parse_lrc(std::string_view text)
+{
+	return parse_lrc_bounded(text).value_or(Lyrics{});
+}
+
 Lyrics load_lyrics(const std::string& audio_path_utf8)
 {
-	const std::string file = find_lyrics_file(audio_path_utf8);
-	if (file.empty())
+	if (audio_path_utf8.empty())
 		return {};
-	std::ifstream input(path_from_utf8(file), std::ios::binary);
-	if (!input)
-		return {};
-	const std::string raw((std::istreambuf_iterator<char>(input)),
-		std::istreambuf_iterator<char>());
-	if (raw.empty())
-		return {};
-	Lyrics lyrics = parse_lrc(decode_lyrics_bytes(raw));
-	if (!lyrics.lines.empty())
-		lyrics.source = file;
-	return lyrics;
+	const auto audio = path_from_utf8(audio_path_utf8);
+	if (auto sidecar = load_sidecar_lyrics(audio); !sidecar.empty())
+		return sidecar;
+	return load_embedded_lyrics(audio);
 }
 
 } // namespace music::library
