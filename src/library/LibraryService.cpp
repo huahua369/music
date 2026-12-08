@@ -19,6 +19,7 @@
 
 #include "library/MetadataReader.h"
 #include "library/Track.h"
+#include "storage/StagedJsonBackup.h"
 
 namespace music::library {
 namespace fs = std::filesystem;
@@ -163,38 +164,143 @@ Track track_from_json(const json& o)
 	return t;
 }
 
-bool read_json_file(const fs::path& path, json& out)
+enum class JsonRead { Invalid, Object, Unavailable };
+
+JsonRead read_json_file(const fs::path& path, json& out)
 {
 	std::error_code ec;
-	if (!fs::exists(path, ec) || ec)
-		return false;
+	const auto status = fs::status(path, ec);
+	if (status.type() == fs::file_type::not_found)
+		return JsonRead::Invalid;
+	if (ec || !fs::is_regular_file(status))
+		return JsonRead::Unavailable;
 	std::ifstream f(path, std::ios::binary);
 	if (!f)
-		return false;
+		return JsonRead::Unavailable;
 	try
 	{
-		// 整块读入再解析：operator>> 要逐字符穿过流缓冲区的哨兵与状态位，
-		// 在几十 MB 的曲库上比 nlohmann 直接解析一段连续内存慢一个量级。
-		// 用 c_str() 版本而不是迭代器版本：Debug 构建的迭代器带调试检查，
-		// 逐字符递增的开销比解析本身还大。
+		// 仍用整块读取和 c_str() 快速路径（Debug 的迭代器开销较大）。
 		std::string text;
 		f.seekg(0, std::ios::end);
 		const std::streamoff size = f.tellg();
-		if (size > 0)
-		{
-			text.resize(static_cast<std::size_t>(size));
-			f.seekg(0, std::ios::beg);
-			f.read(text.data(), static_cast<std::streamsize>(text.size()));
-			text.resize(static_cast<std::size_t>(f.gcount()));
-		}
+		if (size < 0 || std::cmp_greater(size, text.max_size()))
+			return JsonRead::Unavailable;
+		text.resize(static_cast<std::size_t>(size));
+		f.seekg(0, std::ios::beg);
+		if (!f.read(text.data(), size) || f.peek() != std::char_traits<char>::eof() ||
+			!f.eof() || f.bad())
+			return JsonRead::Unavailable; // 不能把短读当成已确认的坏文件
+		if (text.find('\0') != std::string::npos)
+			return JsonRead::Invalid; // 解析器会把原始 NUL 当作 EOF
 		out = json::parse(text.c_str());
+	}
+	catch (const json::parse_error&)
+	{
+		return JsonRead::Invalid;
 	}
 	catch (...)
 	{
+		return JsonRead::Unavailable;
+	}
+	return out.is_object() ? JsonRead::Object : JsonRead::Invalid;
+}
+
+bool is_future_library(const json& data)
+{
+	const auto version = data.find("schema_version");
+	if (version == data.end())
+		return false;
+	if (version->is_number_unsigned())
+		return version->get<std::uint64_t>() > kSchemaVersion;
+	if (version->is_number_integer())
+		return version->get<std::int64_t>() > kSchemaVersion;
+	// 兼容旧读取器对 2.0 / 2e0 等版本的拒读，避免先窄化到 int。
+	return version->is_number_float() && version->get<double>() >= kSchemaVersion + 1;
+}
+
+using storage::BackupCandidate;
+
+BackupCandidate read_backup_candidate(const fs::path& path)
+{
+	json data;
+	const auto result = read_json_file(path, data);
+	if (result != JsonRead::Object)
+		return result == JsonRead::Invalid ? BackupCandidate::Unusable : BackupCandidate::Unavailable;
+	if (is_future_library(data))
+		return BackupCandidate::Future;
+	const auto version = data.find("schema_version");
+	if (version != data.end() &&
+		(!version->is_number_integer() || (*version != 0 && *version != kSchemaVersion)))
+		return BackupCandidate::Unusable;
+
+	const auto nonempty_string = [](const json& value)
+	{
+		return value.is_string() && !value.get_ref<const std::string&>().empty();
+	};
+	const auto tracks = data.find("tracks");
+	if (tracks == data.end() || !tracks->is_array())
+		return BackupCandidate::Unusable;
+	for (const auto& track : *tracks)
+	{
+		const auto media_path = track.find("path");
+		if (media_path == track.end() || !nonempty_string(*media_path))
+			return BackupCandidate::Unusable;
+	}
+	const auto folders = data.find("folders");
+	if (folders != data.end() && (!folders->is_array() ||
+		!std::all_of(folders->begin(), folders->end(), nonempty_string)))
+		return BackupCandidate::Unusable;
+	const auto recursive = data.find("scan_recursive");
+	return recursive == data.end() || recursive->is_boolean()
+		? BackupCandidate::Valid : BackupCandidate::Unusable;
+}
+
+// 主暂存文件不用创建子目录；备份暂存失败仍可以完成一次安全的保存。
+class StagedLibraryWrite {
+public:
+	StagedLibraryWrite() = default;
+	StagedLibraryWrite(const StagedLibraryWrite&) = delete;
+	StagedLibraryWrite& operator=(const StagedLibraryWrite&) = delete;
+
+	bool write(const fs::path& dir, const std::string& text)
+	{
+		const auto start = static_cast<std::uint32_t>(SDL_GetTicksNS());
+		for (std::uint32_t attempt = 0; attempt < 4; ++attempt)
+		{
+			path_ = dir / (".mt" + std::to_string(start + attempt));
+			std::ofstream f(path_, std::ios::binary | std::ios::noreplace);
+			if (!f)
+				continue;
+			owns_file_ = true;
+			f.write(text.data(), static_cast<std::streamsize>(text.size()));
+			f.close();
+			return static_cast<bool>(f);
+		}
 		return false;
 	}
-	return out.is_object();
-}
+
+	bool publish(const fs::path& target)
+	{
+		std::error_code ec;
+		fs::rename(path_, target, ec);
+		if (!ec)
+			owns_file_ = false;
+		return !ec;
+	}
+
+	~StagedLibraryWrite()
+	{
+		if (owns_file_)
+		{
+			std::error_code ec;
+			fs::remove(path_, ec);
+		}
+	}
+
+private:
+	fs::path path_;
+	bool owns_file_ = false;
+};
 
 } // namespace
 
@@ -294,25 +400,24 @@ bool LibraryService::load()
 	const bool profile = SDL_getenv("MUSIC_LIB_PROFILE") != nullptr;
 	const std::uint64_t t_parse = profile ? SDL_GetTicks() : 0;
 	json j;
-	if (!read_json_file(storage_path_, j))
+	if (read_json_file(storage_path_, j) != JsonRead::Object)
 	{
 		// 主文件缺失/损坏时尝试上一次的备份，尽量不让用户丢曲库。
 		const fs::path bak = fs::path(storage_path_.u8string() + u8".bak");
-		if (!read_json_file(bak, j))
+		if (read_json_file(bak, j) != JsonRead::Object)
 			return false;
 	}
 
 	try
 	{
-		const int version = get_or<int>(j, "schema_version", 0);
-		if (version > kSchemaVersion)
+		if (is_future_library(j))
 			return false; // 来自更新版本的文件，不强行解释
 		const std::uint64_t t_parsed = profile ? SDL_GetTicks() : 0;
 
 		std::vector<std::string> folders;
 		if (const auto it = j.find("folders"); it != j.end() && it->is_array())
 			for (const auto& f : *it)
-				if (f.is_string())
+				if (f.is_string() && !f.get_ref<const std::string&>().empty())
 					folders.push_back(f.get<std::string>());
 
 		std::vector<Track> tracks;
@@ -352,21 +457,10 @@ bool LibraryService::load()
 
 bool LibraryService::save_to(const fs::path& path,
 	const std::vector<std::string>& folders,
-	const std::vector<Track>& tracks, bool scan_recursive) const
+	const std::vector<Track>& tracks, bool scan_recursive)
 {
 	try
 	{
-		json j;
-		j["schema_version"] = kSchemaVersion;
-		j["saved_at"] = static_cast<std::uint64_t>(std::time(nullptr));
-		j["folders"] = folders;
-		j["scan_recursive"] = scan_recursive;
-		j["tracks"] = json::array();
-		for (const auto& t : tracks)
-			j["tracks"].push_back(track_to_json(t));
-		// dump() 默认 ensure_ascii=false，中文标题与路径按 UTF-8 原样写入。
-		const std::string text = j.dump(2);
-
 		std::error_code ec;
 		const fs::path dir = path.parent_path();
 		if (!dir.empty())
@@ -376,48 +470,30 @@ bool LibraryService::save_to(const fs::path& path,
 				return false;
 		}
 
-		const fs::path tmp = fs::path(path.u8string() + u8".tmp");
 		const fs::path bak = fs::path(path.u8string() + u8".bak");
+		StagedLibraryWrite next;
 		{
-			std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-			if (!f)
-				return false;
-			f.write(text.data(), static_cast<std::streamsize>(text.size()));
-			f.flush();
-			if (!f)
+			json j;
+			j["schema_version"] = kSchemaVersion;
+			j["saved_at"] = static_cast<std::uint64_t>(std::time(nullptr));
+			j["folders"] = folders;
+			j["scan_recursive"] = scan_recursive;
+			j["tracks"] = json::array();
+			for (const auto& t : tracks)
+				j["tracks"].push_back(track_to_json(t));
+			// dump() 默认 ensure_ascii=false，中文标题与路径按 UTF-8 原样写入。
+			if (!next.write(dir, j.dump(2)))
 				return false;
 		}
 
-		// 先留一份旧数据作备份（失败不致命）。
-		std::error_code backup_ec;
-		if (fs::exists(path, backup_ec))
-		{
-			fs::remove(bak, backup_ec);
-			fs::copy_file(path, bak, fs::copy_options::overwrite_existing,
-				backup_ec);
-		}
-
-		// C++17 filesystem::rename 的语义是替换已存在目标
-		// （Windows 上底层由 MoveFileEx(...REPLACE_EXISTING) 保证）。
-		std::error_code rename_ec;
-		fs::rename(tmp, path, rename_ec);
-		if (rename_ec)
-		{
-			// 少数文件系统不支持覆盖：删掉旧文件再试一次。
-			std::error_code ec2;
-			fs::remove(path, ec2);
-			fs::rename(tmp, path, ec2);
-			if (ec2)
-			{
-				// 回滚：从备份恢复，避免只留下半个文件。
-				std::error_code ec3;
-				if (fs::exists(bak, ec3))
-					fs::copy_file(bak, path,
-						fs::copy_options::overwrite_existing, ec3);
-				fs::remove(tmp, ec3);
-				return false;
-			}
-		}
+		// 显式保存和扫描可以分别准备快照；同一实例只能串行发布。
+		std::lock_guard<std::mutex> lock(publish_mutex_);
+		storage::StagedJsonBackup staged;
+		if (!staged.may_replace_primary(path, bak, read_backup_candidate))
+			return false;
+		if (!next.publish(path))
+			return false;
+		staged.publish_backup(bak);
 		return true;
 	}
 	catch (...)
@@ -437,7 +513,8 @@ bool LibraryService::save()
 		folders = folders_;
 		recursive = scan_recursive_;
 	}
-	sync_cover_root();
+	if (storage_path_.empty())
+		sync_cover_root();
 	return save_to(storage_path_, folders, snap, recursive);
 }
 
@@ -512,7 +589,6 @@ void LibraryService::scan_async()
 				recursive = scan_recursive_;
 			}
 			run_scan(folders, recursive);
-			dirty_.store(true);
 			if (!rescan_pending_.exchange(false))
 				break;
 		}
@@ -531,7 +607,7 @@ void LibraryService::scan_blocking()
 		recursive = scan_recursive_;
 	}
 	run_scan(folders, recursive);
-	apply_pending();
+	consume_dirty();
 }
 
 void LibraryService::run_scan(const std::vector<std::string>& folders, bool recursive)
@@ -806,43 +882,44 @@ void LibraryService::run_scan(const std::vector<std::string>& folders, bool recu
 
 	// 落盘在后台线程完成，且用局部 collected + 本次扫描的 folders 快照，
 	// 不占用 mutex_：主线程不会因序列化大曲库而卡在锁上。
-	// 落盘带上本次扫描用的深度快照：扫描中途切换开关也不会把旧值写回 JSON。
-	save_to(storage_path_, folders, collected, recursive);
+	// 磁盘内容与本轮的扫描深度一致；保存失败也交付本轮的内存结果。
+	report.persistence = save_to(storage_path_, folders, collected, recursive)
+		? ScanReport::Persistence::Saved : ScanReport::Persistence::Failed;
 
 	report.stats = stats;
 	{
 		std::lock_guard<std::mutex> lk(mutex_);
 		pending_ = std::move(collected);
 		pending_report_ = std::move(report);
+		dirty_.store(true);
 	}
-}
-
-bool LibraryService::apply_pending()
-{
-	std::vector<Track> fresh;
-	ScanReport report;
-	{
-		std::lock_guard<std::mutex> lk(mutex_);
-		fresh = std::move(pending_);
-		pending_.clear();
-		report = std::move(pending_report_);
-		pending_report_ = ScanReport{};
-	}
-	std::vector<std::uint64_t> index;
-	sort_and_index(fresh, index);
-	tracks_ = std::move(fresh);
-	id_to_index_ = std::move(index);
-	invalidate_aggregates();
-	last_stats_ = report.stats;
-	last_report_ = std::move(report);
-	return true;
 }
 
 bool LibraryService::consume_dirty()
 {
-	if (!dirty_.exchange(false))
+	if (!dirty_.load())
 		return false;
-	return apply_pending();
+
+	std::vector<Track> fresh;
+	ScanReport report;
+	{
+		std::lock_guard<std::mutex> lk(mutex_);
+		// 报告、曲目和标志一起取走；补扫不能在这之间再发布一轮。
+		fresh.swap(pending_);
+		report = std::move(pending_report_);
+		dirty_.store(false);
+	}
+	std::vector<std::uint64_t> index;
+	sort_and_index(fresh, index);
+	{
+		std::lock_guard<std::mutex> lk(mutex_);
+		tracks_.swap(fresh);
+		last_stats_ = report.stats;
+	}
+	id_to_index_ = std::move(index);
+	invalidate_aggregates();
+	last_report_ = std::move(report);
+	return true;
 }
 
 ScanStats LibraryService::last_scan_stats() const
@@ -982,6 +1059,10 @@ bool LibraryService::relocate(const std::string& old_path,
 	if (old_path == new_path)
 		return fail("路径没有变化");
 
+	// 扫描只从主线程启动，worker 结束前还可能发布一份旧路径快照。
+	if (scan_in_progress() || dirty_.load())
+		return fail("请等扫描刷新");
+
 	const fs::path target = path_from_utf8(new_path);
 	std::error_code ec;
 	if (!fs::is_regular_file(target, ec))
@@ -1011,12 +1092,20 @@ bool LibraryService::relocate(const std::string& old_path,
 	fresh.missing = false;
 	fresh.cover = covers_.ensure(fresh.path, fresh.file_size, fresh.mtime);
 
-	*it = std::move(fresh);
+	// 用候选快照写盘；失败不会改动曲目、ID 或聚合缓存。
+	const auto position = static_cast<std::size_t>(it - tracks_.begin());
+	auto candidate = tracks_;
+	candidate[position] = std::move(fresh);
 	// 新文件的标题/专辑可能和旧记录不同，排序与 id 重新算一遍，
 	// 否则 UI 按 index 取的曲目会对错行。
-	sort_and_index(tracks_, id_to_index_);
+	std::vector<std::uint64_t> index;
+	sort_and_index(candidate, index);
+	if (!save_to(storage_path_, folders_, candidate, scan_recursive_))
+		return fail("曲库未保存");
+
+	tracks_.swap(candidate);
+	id_to_index_.swap(index);
 	invalidate_aggregates();
-	save();
 	return true;
 }
 

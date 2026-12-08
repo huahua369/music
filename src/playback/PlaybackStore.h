@@ -103,7 +103,7 @@ public:
 	// 启动时读取。文件不存在/损坏时尝试 .bak；即使没读到数据也会初始化
 	// 内置收藏歌单，保证 UI 可以直接使用。
 	bool load();
-	// 原子写：.tmp → 旧文件备份为 .bak → rename 替换，失败从 .bak 回滚。
+	// 不覆盖已识别的新版主文件；原子替换后尽力将核验过的旧主文件轮换为 .bak。
 	bool save() const;
 	bool loaded() const { return loaded_; }
 
@@ -155,6 +155,9 @@ public:
 	// 「减少动画」偏好；旧文件缺键时为 false。
 	bool reduce_animations() const { return reduce_animations_; }
 	void set_reduce_animations(bool on) { reduce_animations_ = on; }
+	// Vulkan/VSYNC 单在途帧试用；只从主文件恢复明确授权。
+	bool gpu_single_frame_trial() const { return gpu_single_frame_trial_; }
+	void set_gpu_single_frame_trial(bool on) { gpu_single_frame_trial_ = on; }
 	// ReplayGain 开关；旧文件缺键时为 false。
 	bool rg_enabled() const { return rg_enabled_; }
 	void set_rg_enabled(bool on) { rg_enabled_ = on; }
@@ -190,6 +193,7 @@ private:
 	std::uint64_t next_id_ = 1;
 	int theme_index_ = 0;
 	bool reduce_animations_ = false;
+	bool gpu_single_frame_trial_ = false;
 	bool rg_enabled_ = false;
 	bool spectrum_centered_ = false;
 	bool spectrum_flow_ = false;

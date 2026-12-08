@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <stop_token>
 #include <string>
 #include <vector>
 
@@ -20,6 +21,8 @@ public:
 	Decoder& operator=(Decoder&& other) noexcept;
 
 	bool open(const std::filesystem::path& path, std::string* error = nullptr);
+	// 波形使用正在播放的、已知时长的副本，避免重复扫描 MP3 帧数。
+	bool open_for_waveform(const std::filesystem::path& path, double duration_ms, std::stop_token stop);
 	void close();
 	bool is_open() const { return kind_ != Kind::None; }
 
@@ -38,10 +41,11 @@ public:
 
 private:
 	enum class Kind { None, Wav, Mp3, Flac, Ogg, Opus, MediaFoundation };
+	bool open_impl(const std::filesystem::path& path, std::string* error, double preview_ms, std::stop_token stop);
 
 	// .ogg / .oga 里既可能装 Vorbis 也可能装 Opus，分开尝试。
 	bool open_vorbis(const std::filesystem::path& path, std::string* error);
-	bool open_opus(const std::filesystem::path& path, std::string* error);
+	bool open_opus(const std::filesystem::path& path, std::string* error, bool preview, std::stop_token stop);
 	// M4A/AAC 等容器走 Windows Media Foundation（系统自带解码，无额外二进制）。
 	bool open_mf(const std::filesystem::path& path, std::string* error);
 

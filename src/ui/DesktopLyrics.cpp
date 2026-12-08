@@ -15,6 +15,7 @@
 // 再用独立命令缓冲把上一帧的纹理下载回来并提交给分层窗口，避免在渲染
 // 提交后立刻等待 GPU。
 #include "DesktopLyrics.h"
+#include "LyricHighlight.h"
 
 #include "library/Lyrics.h"
 
@@ -127,30 +128,36 @@ bool format_is_rgba(SDL_GPUTextureFormat format)
 		format == SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB;
 }
 
-struct DisplayLine {
-	double time_ms = 0.0;
-	std::string text;
-};
+using library::LyricLine;
+using library::LyricProgress;
 
 // 同一时间戳的原文 / 译文合并成一行，桌面歌词一次只显示一行，避免翻译
 // 行把当前行顶掉。空行（间奏）直接忽略，当前行会自然延续到下一句。
 void normalize_lines(const music::library::Lyrics& lyrics,
-	std::vector<DisplayLine>& out)
+	std::vector<LyricLine>& out)
 {
 	out.clear();
 	out.reserve(lyrics.lines.size());
-	for (const music::library::LyricLine& line : lyrics.lines)
+	for (const LyricLine& line : lyrics.lines)
 	{
 		if (blank_text(line.text))
 			continue;
-		if (!out.empty() &&
-			std::fabs(line.time_ms - out.back().time_ms) < 1.0)
+		if (!out.empty() && line.time_ms == out.back().time_ms)
 		{
-			if (line.text != out.back().text)
-				out.back().text += "  " + line.text;
+			auto& joined = out.back();
+			if (joined.spans.empty() && !line.spans.empty())
+			{
+				// 原文放在译文前，否则横向裁切会把无逐字轨的前缀一同染色。
+				auto translated = std::move(joined.text);
+				joined = line;
+				if (translated != line.text)
+					joined.text += "  " + translated;
+			}
+			else if (line.text != joined.text)
+				joined.text += "  " + line.text;
 			continue;
 		}
-		out.push_back(DisplayLine{ line.time_ms, line.text });
+		out.push_back(line);
 	}
 }
 
@@ -322,9 +329,9 @@ struct DesktopLyrics::Impl {
 	std::string track_title;
 	bool lyrics_ready = false;
 	std::uint64_t lyrics_revision = 0;
-	std::vector<DisplayLine> lines;
+	std::vector<LyricLine> lines;
 	std::size_t active = 0;
-	float progress = 0.0f;
+	LyricProgress progress;
 	std::uint32_t accent = 0xFF5B9CFF;
 	DesktopLyricsStyle style;
 
@@ -333,7 +340,7 @@ struct DesktopLyrics::Impl {
 	std::string drawn_title;
 	bool drawn_lines_empty = true;
 	std::size_t drawn_active = 0;
-	float drawn_progress = -1.0f;
+	LyricProgress drawn_progress;
 	bool drawn_locked = true;
 	std::uint32_t drawn_accent = 0;
 
@@ -1017,7 +1024,7 @@ struct DesktopLyrics::Impl {
 		else
 			lines.clear();
 		active = 0;
-		progress = 0.0f;
+		progress = {};
 		force_render = true;
 	}
 
@@ -1036,24 +1043,20 @@ struct DesktopLyrics::Impl {
 		if (lines.empty())
 		{
 			active = 0;
-			progress = 0.0f;
+			progress = {};
 			return;
 		}
 
 		const auto it = std::upper_bound(lines.begin(), lines.end(),
-			position_ms, [](double value, const DisplayLine& line)
+			position_ms, [](double value, const LyricLine& line)
 			{ return value < line.time_ms; });
 		active = it == lines.begin() ? 0
 			: static_cast<std::size_t>((it - lines.begin()) - 1);
 
-		const DisplayLine& line = lines[active];
-		double end_ms = active + 1 < lines.size()
+		const LyricLine& line = lines[active];
+		const double end_ms = active + 1 < lines.size()
 			? lines[active + 1].time_ms : duration_ms;
-		if (!(end_ms > line.time_ms))
-			end_ms = line.time_ms + 6000.0;
-		const double p = (position_ms - line.time_ms) /
-			(end_ms - line.time_ms);
-		progress = static_cast<float>(std::clamp(p, 0.0, 1.0));
+		progress = line.progress_at(position_ms, end_ms);
 	}
 
 	void update(float delta)
@@ -1073,13 +1076,18 @@ struct DesktopLyrics::Impl {
 			locked != drawn_locked ||
 			accent != drawn_accent;
 		const bool progress_moved =
-			std::fabs(progress - drawn_progress) >= 0.0015f;
+			progress.begin_byte != drawn_progress.begin_byte ||
+			progress.end_byte != drawn_progress.end_byte ||
+			std::fabs(progress.fraction - drawn_progress.fraction) >= 0.0015f;
+		const bool rewound = progress.begin_byte < drawn_progress.begin_byte ||
+			(progress.begin_byte == drawn_progress.begin_byte &&
+				progress.fraction < drawn_progress.fraction);
 		const Uint64 now = SDL_GetTicks();
 		const bool interval_elapsed =
 			now - last_render_ms >= kMinRenderIntervalMs;
 
 		// 只有进度推进时可以节流；切行、锁状态、曲名等变化立即重绘。
-		if (structural || (progress_moved && interval_elapsed))
+		if (structural || rewound || (progress_moved && interval_elapsed))
 		{
 			vgui_update(ui, delta);
 			needs_render = true;
@@ -1099,13 +1107,11 @@ struct DesktopLyrics::Impl {
 		// 当前行。没有歌词时退回显示曲名 + 提示，避免浮层变成一块空白。
 		std::string current;
 		std::string next;
-		float p = progress;
 		if (lines.empty())
 		{
 			current = track_title.empty() ? "桌面歌词" : track_title;
 			next = track_path.empty() ? "播放歌曲后显示歌词"
 				: lyrics_ready ? "没有带时间轴的歌词" : "正在读取歌词…";
-			p = 0.0f;
 		}
 		else
 		{
@@ -1184,10 +1190,29 @@ struct DesktopLyrics::Impl {
 			scale);
 
 		// 卡拉 OK 填充：未播放部分保持文本底色，进度经过的宽度再画一遍
-		// 歌词色，裁剪宽度 = 文本宽度 × 进度。
-		if (!lines.empty() && p > 0.001f)
-			draw_text(widget, cb, vg, current, cur_x, cur_top,
-				cur_w * p, cur_h, fill, 0.0f, cur_font);
+		// 歌词色。逐字时间轴只映射到正在演唱的文字边界，不按整行平均推进。
+		if (!lines.empty() && (progress.begin_byte || progress.fraction > 0.0f))
+		{
+			const float filled = lyric_highlight_width(widget, current, cur_font, cur_w, progress);
+			if (lines[active].rtl && progress.end_byte && filled > 0.5f &&
+				cb->get_clip_rect && cb->clip_rect && cb->set_clip_rect)
+			{
+				int clip[4] = {};
+				cb->get_clip_rect(vg, clip);
+				const int left = static_cast<int>(std::floor(cur_x + cur_w - filled));
+				const int right = static_cast<int>(std::ceil(cur_x + cur_w));
+				const int x0 = std::max(left, clip[0]);
+				const int x1 = std::min(right, clip[0] + clip[2]);
+				if (x1 > x0 && clip[3] > 0)
+				{
+					cb->clip_rect(vg, x0, clip[1], x1 - x0, clip[3]);
+					draw_text(widget, cb, vg, current, cur_x, cur_top, cur_w, cur_h, fill, 0.0f, cur_font);
+					cb->set_clip_rect(vg, clip);
+				}
+			}
+			else
+				draw_text(widget, cb, vg, current, cur_x, cur_top, filled, cur_h, fill, 0.0f, cur_font);
+		}
 
 		if (!next.empty())
 			draw_text_styled(cb, vg, fonts, next, next_x, next_top,

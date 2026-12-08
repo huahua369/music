@@ -1,10 +1,9 @@
-// Lyrics.cpp: LRC 时间轴解析、同名歌词文件及音频歌词标签读取。
+// Lyrics.cpp: LRC / KRC 时间轴解析、同名歌词文件及音频歌词标签读取。
 //
 // 设计取舍：
 // - 整篇先解码成 UTF-8 再逐行解析。GBK 的双字节第二字节可能落在 '['、':'、']'
 //   等 ASCII 上，按原始字节找标签会把中文歌词切碎。
-// - 只解析「行首连续」的 [..] 标签，行中的逐字增强 <mm:ss.xx> 直接剥除，
-//   因此 A2/增强型 LRC 会降级成整行歌词而不是乱码。
+// - 行首 [..] 建立行时间，行中 <..> 建立可选逐字时间轴；无效时间轴回退到整行。
 // - 不依赖正则（MSVC 的 std::regex 在大文件上很慢），手写状态机即可。
 #include "library/Lyrics.h"
 
@@ -15,6 +14,9 @@
 #include <taglib/id3v2tag.h>
 #include <taglib/tfilestream.h>
 #include <taglib/tpropertymap.h>
+#include <unicode/uchar.h>
+#include <unicode/utf8.h>
+#include <zlib.h>
 
 #include <algorithm>
 #include <charconv>
@@ -23,9 +25,11 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <optional>
 #include <string>
 #include <system_error>
+#include <unordered_map>
 #include <vector>
 
 #if defined(_WIN32)
@@ -43,6 +47,13 @@ namespace fs = std::filesystem;
 // 多个时间标签会复制同一句；分别限制输入、行数与展开后的正文。
 constexpr std::size_t kLyricTextLimit = 1024 * 1024;
 constexpr std::size_t kLyricRowLimit = 4096;
+constexpr std::size_t kSpanLineBytes = 4096;
+constexpr std::size_t kSpanLineLimit = 256;
+constexpr std::size_t kSpanTotalLimit = 32768;
+constexpr unsigned char kKrcMask[] = {
+	0x40, 0x47, 0x61, 0x77, 0x5e, 0x32, 0x74, 0x47,
+	0x51, 0x36, 0x31, 0x2d, 0xce, 0xd2, 0x6e, 0x69
+};
 
 bool is_digit(char c) { return c >= '0' && c <= '9'; }
 
@@ -137,7 +148,8 @@ std::string lower_ascii(std::string_view s)
 	return out;
 }
 
-void parse_metadata(std::string_view tag, Lyrics& lyrics, double* offset_ms)
+void parse_metadata(std::string_view tag, Lyrics& lyrics, double* offset_ms,
+	std::int64_t max_offset = (std::numeric_limits<std::int64_t>::max)())
 {
 	const std::size_t colon = tag.find(':');
 	if (colon == std::string_view::npos)
@@ -165,16 +177,109 @@ void parse_metadata(std::string_view tag, Lyrics& lyrics, double* offset_ms)
 		}
 		const char* begin = num.data();
 		const char* end = begin + num.size();
-		if (begin && std::from_chars(begin, end, v).ec == std::errc{})
-			*offset_ms = static_cast<double>(negative ? -v : v);
+		if (!num.empty() && is_digit(num.front()))
+			if (const auto parsed = std::from_chars(begin, end, v);
+				parsed.ec == std::errc{} && parsed.ptr == end && v <= max_offset)
+				*offset_ms = (negative ? -1.0 : 1.0) * static_cast<double>(v);
 	}
 }
 
-// 剥掉逐字增强标签 <mm:ss.xx>，保留其中的文字；非时间格式的尖括号原样保留。
-std::string strip_word_tags(std::string_view text)
+bool valid_utf8(std::string_view text);
+
+bool is_a2_time(std::string_view tag)
 {
-	std::string out;
+	const auto colon = tag.find(':');
+	const auto minutes = tag.substr(0, colon);
+	if (colon == std::string_view::npos || !std::all_of(minutes.begin(), minutes.end(), is_digit))
+		return false;
+	const auto seconds = tag.substr(colon + 1);
+	const auto dot = seconds.find('.');
+	const auto whole = seconds.substr(0, dot);
+	if (whole.empty() || whole.size() > 2 || (whole.size() == 2 && whole[0] > '5') ||
+		!std::all_of(whole.begin(), whole.end(), is_digit))
+		return false;
+	if (dot == std::string_view::npos)
+		return true;
+	const auto part = seconds.substr(dot + 1);
+	return !part.empty() && part.size() <= 3 && std::all_of(part.begin(), part.end(), is_digit);
+}
+
+bool looks_like_time(std::string_view tag)
+{
+	const auto colon = tag.find(':');
+	return colon != 0 && colon != std::string_view::npos &&
+		std::all_of(tag.begin(), tag.begin() + colon, is_digit) &&
+		(tag.size() == colon + 1 || is_digit(tag[colon + 1]));
+}
+
+bool lyric_rtl(std::string_view valid_text)
+{
+	const auto* bytes = reinterpret_cast<const std::uint8_t*>(valid_text.data());
+	for (int32_t i = 0, size = static_cast<int32_t>(valid_text.size()); i < size;)
+	{
+		UChar32 cp;
+		U8_NEXT(bytes, i, size, cp);
+		switch (u_charDirection(cp))
+		{
+		case U_LEFT_TO_RIGHT: return false;
+		case U_RIGHT_TO_LEFT:
+		case U_RIGHT_TO_LEFT_ARABIC: return true;
+		default: break;
+		}
+	}
+	return false;
+}
+
+void finish_lyric_body(LyricLine& line, bool usable)
+{
+	const auto trimmed = trim_view(line.text);
+	const auto prefix = static_cast<std::size_t>(trimmed.data() - line.text.data());
+	if (usable && !trimmed.empty() && trimmed.size() <= kSpanLineBytes && valid_utf8(trimmed))
+	{
+		for (auto& span : line.spans)
+			span.end_byte = std::clamp(span.end_byte, prefix, prefix + trimmed.size()) - prefix;
+		std::size_t last = 0;
+		std::erase_if(line.spans, [&](const LyricSpan& span) {
+			const bool empty = span.end_byte == last;
+			last = span.end_byte;
+			return empty;
+		});
+		if (line.spans.size() > kSpanLineLimit ||
+			std::any_of(line.spans.begin(), line.spans.end(), [&](const LyricSpan& span) {
+				return span.end_byte < trimmed.size() &&
+					(static_cast<unsigned char>(trimmed[span.end_byte]) & 0xC0u) == 0x80u;
+			}))
+			line.spans.clear();
+		if (!line.spans.empty())
+			line.rtl = lyric_rtl(trimmed);
+	}
+	else
+		line.spans.clear();
+	if (trimmed.size() != line.text.size())
+		line.text = std::string(trimmed);
+}
+
+// 剥离时间标签，并且仅在时序可用时保留正文片段。绝对时间先按首个行戳记录。
+LyricLine parse_lyric_body(std::string_view text, double line_ms)
+{
+	LyricLine line;
+	line.time_ms = line_ms;
+	std::string& out = line.text;
 	out.reserve(text.size());
+	double start = line_ms;
+	bool tagged = false;
+	bool usable = true;
+	std::size_t span_start = 0;
+	const auto finish = [&](std::optional<double> end) {
+		if (out.size() == span_start || !usable)
+			return;
+		// 首尾空白至多额外占两段，最后再按裁剪后的正文计量。
+		if (line.spans.size() == kSpanLineLimit + 2)
+			usable = false;
+		else
+			line.spans.push_back({out.size(), start, end});
+		span_start = out.size();
+	};
 	std::size_t pos = 0;
 	while (pos < text.size())
 	{
@@ -185,19 +290,42 @@ std::string strip_word_tags(std::string_view text)
 			break;
 		}
 		out.append(text.substr(pos, open - pos));
-		const std::size_t close = text.find('>', open + 1);
+		const std::size_t close = text.find_first_of("<>", open + 1);
 		if (close == std::string_view::npos)
 		{
 			out.append(text.substr(open));
+			if (looks_like_time(text.substr(open + 1)))
+				usable = false;
 			break;
 		}
 		const std::string_view inner = text.substr(open + 1, close - open - 1);
-		double unused = 0.0;
-		if (!parse_time_tag(inner, &unused))
+		if (text[close] == '<')
+		{
+			out.append(text.substr(open, close - open));
+			if (looks_like_time(inner))
+				usable = false;
+			pos = close;
+			continue;
+		}
+		double time = 0.0;
+		if (!parse_time_tag(inner, &time))
+		{
 			out.append(text.substr(open, close - open + 1));
+			if (looks_like_time(inner))
+				usable = false;
+		}
+		else
+		{
+			tagged = true;
+			usable = usable && is_a2_time(inner) && time >= start;
+			finish(time);
+			start = time;
+		}
 		pos = close + 1;
 	}
-	return out;
+	finish(std::nullopt);
+	finish_lyric_body(line, usable && tagged);
+	return line;
 }
 
 bool valid_utf8(std::string_view s)
@@ -332,6 +460,49 @@ std::size_t Lyrics::line_at(double ms) const noexcept
 	return static_cast<std::size_t>((it - lines.begin()) - 1);
 }
 
+std::size_t Lyrics::highlight_at(double ms) const noexcept
+{
+	const auto at = line_at(ms);
+	if (at == npos)
+		return at;
+	const auto begin = std::lower_bound(lines.begin(), lines.begin() + at, lines[at].time_ms,
+		[](const LyricLine& line, double value) { return line.time_ms < value; });
+	for (auto i = begin; i != lines.begin() + at + 1; ++i)
+	{
+		if (!i->spans.empty())
+			return static_cast<std::size_t>(i - lines.begin());
+	}
+	return at;
+}
+
+double Lyrics::end_at(std::size_t index, double track_end_ms) const noexcept
+{
+	const auto next = std::upper_bound(lines.begin() + index, lines.end(), lines[index].time_ms,
+		[](double value, const LyricLine& line) { return value < line.time_ms; });
+	return next == lines.end() ? track_end_ms : next->time_ms;
+}
+
+LyricProgress LyricLine::progress_at(double position, double line_end) const noexcept
+{
+	const auto fraction = [position](double start, double end) {
+		if (position < start)
+			return 0.0f;
+		return end > start ? static_cast<float>(std::clamp((position - start) / (end - start), 0.0, 1.0)) : 1.0f;
+	};
+	const double ordinary_end = line_end > time_ms ? line_end : time_ms + 6000.0;
+	const double inferred_end = line_end > 0.0 ? line_end : time_ms + 6000.0;
+	if (spans.empty() || (!spans.back().end_ms && inferred_end <= spans.back().start_ms))
+		return {0, 0, fraction(time_ms, ordinary_end)};
+	const auto next = std::upper_bound(spans.begin(), spans.end(), position,
+		[](double value, const LyricSpan& span) { return value < span.start_ms; });
+	if (next == spans.begin())
+		return {};
+	const auto current = next - 1;
+	const auto begin = current == spans.begin() ? 0 : (current - 1)->end_byte;
+	const auto end = current->end_ms.value_or(inferred_end);
+	return {begin, current->end_byte, fraction(current->start_ms, end)};
+}
+
 std::string decode_lyrics_bytes(std::string_view raw)
 {
 	const auto* bytes = reinterpret_cast<const unsigned char*>(raw.data());
@@ -358,6 +529,42 @@ std::string decode_lyrics_bytes(std::string_view raw)
 
 namespace {
 
+Lyrics finish_lyric_timeline(Lyrics lyrics, double offset_ms, bool krc = false);
+
+bool has_word_timing(const LyricLine& line)
+{
+	if (line.spans.empty())
+		return false;
+	const auto& first = line.spans.front();
+	return line.spans.size() > 1 || first.start_ms > line.time_ms ||
+		(first.end_ms && !first.end_inferred);
+}
+
+bool has_positive_word_duration(const LyricLine& line)
+{
+	return std::any_of(line.spans.begin(), line.spans.end(), [](const LyricSpan& span) {
+		return span.end_ms && *span.end_ms > span.start_ms;
+	});
+}
+
+template<class Visit>
+std::string_view line_tags(std::string_view line, Visit visit)
+{
+	while (line.starts_with("["))
+	{
+		const auto close = line.find(']');
+		if (close == std::string_view::npos)
+			break;
+		const auto tag = line.substr(1, close - 1);
+		double time = 0.0;
+		const bool timed = parse_time_tag(tag, &time);
+		if (!visit(tag, timed, time))
+			break;
+		line.remove_prefix(close + 1);
+	}
+	return line;
+}
+
 std::optional<Lyrics> parse_lrc_bounded(std::string_view text, bool* untimed_text = nullptr)
 {
 	if (text.size() > kLyricTextLimit || text.find('\0') != std::string_view::npos)
@@ -365,55 +572,130 @@ std::optional<Lyrics> parse_lrc_bounded(std::string_view text, bool* untimed_tex
 	Lyrics lyrics;
 	double offset_ms = 0.0;
 	std::size_t body_bytes = 0;
+	std::size_t span_count = 0;
 
 	while (!text.empty())
 	{
 		const auto line = take_line(text);
-
 		std::vector<double> times;
-		std::size_t pos = 0;
-		while (pos < line.size() && line[pos] == '[')
-		{
-			const std::size_t close = line.find(']', pos + 1);
-			if (close == std::string_view::npos)
-				break;
-			const std::string_view tag = line.substr(pos + 1, close - pos - 1);
-			double ms = 0.0;
-			if (parse_time_tag(tag, &ms))
+		bool over_limit = false;
+		const auto body_text = line_tags(line, [&](std::string_view tag, bool timed, double ms) {
+			if (timed)
 			{
 				if (times.size() == kLyricRowLimit - lyrics.lines.size())
-					return std::nullopt;
+				{
+					over_limit = true;
+					return false;
+				}
 				times.push_back(ms);
 			}
 			else
 				parse_metadata(tag, lyrics, &offset_ms);
-			pos = close + 1;
-		}
+			return true;
+		});
+		if (over_limit)
+			return std::nullopt;
 		if (!times.empty())
 		{
-			const std::string body = strip_word_tags(line.substr(pos));
-			const auto trimmed = trim_view(body);
-			if (trimmed.size() > (kLyricTextLimit - body_bytes) / times.size())
+			auto body = parse_lyric_body(body_text, times.front());
+			if (body.text.size() > (kLyricTextLimit - body_bytes) / times.size())
 				return std::nullopt;
-			body_bytes += trimmed.size() * times.size();
+			body_bytes += body.text.size() * times.size();
+			if (body.spans.size() > (kSpanTotalLimit - span_count) / times.size())
+				body.spans.clear();
+			span_count += body.spans.size() * times.size();
 			for (const double t : times)
-				lyrics.lines.push_back(LyricLine{ t, std::string(trimmed) });
+			{
+				auto& entry = lyrics.lines.emplace_back(body);
+				entry.time_ms = t;
+				for (auto& span : entry.spans)
+				{
+					span.start_ms = t + (span.start_ms - times.front());
+					if (span.end_ms)
+						*span.end_ms = t + (*span.end_ms - times.front());
+				}
+				if (!entry.spans.empty() &&
+					(!std::isfinite(entry.spans.back().start_ms) ||
+						(entry.spans.back().end_ms && !std::isfinite(*entry.spans.back().end_ms))))
+					entry.spans.clear();
+			}
 		}
-		else if (untimed_text && !trim_view(line.substr(pos)).empty())
+		else if (untimed_text && !trim_view(body_text).empty())
 			*untimed_text = true;
 	}
 
+	return finish_lyric_timeline(std::move(lyrics), offset_ms);
+}
+
+Lyrics finish_lyric_timeline(Lyrics lyrics, double offset_ms, bool krc)
+{
 	if (offset_ms != 0.0)
 		for (LyricLine& line : lyrics.lines)
+		{
 			line.time_ms -= offset_ms;
+			for (auto& span : line.spans)
+			{
+				span.start_ms -= offset_ms;
+				if (span.end_ms)
+					*span.end_ms -= offset_ms;
+			}
+		}
 	std::stable_sort(lyrics.lines.begin(), lyrics.lines.end(),
 		[](const LyricLine& a, const LyricLine& b)
 		{ return a.time_ms < b.time_ms; });
 	// 同一时间同一文本的重复行只留一条（有些编辑器会导出重复标签）。
-	lyrics.lines.erase(std::unique(lyrics.lines.begin(), lyrics.lines.end(),
-		[](const LyricLine& a, const LyricLine& b)
-		{ return a.time_ms == b.time_ms && a.text == b.text; }),
-		lyrics.lines.end());
+	auto& lines = lyrics.lines;
+	std::vector<bool> duplicate(lines.size());
+	std::unordered_map<std::string_view, std::size_t> seen;
+	for (std::size_t first = 0; first < lines.size();)
+	{
+		seen.clear();
+		std::size_t end = first + 1;
+		while (end < lines.size() && lines[end].time_ms == lines[first].time_ms)
+			++end;
+		// 两个窗口都使用原时间轴（包括空行）推算缺失的逐字结束。
+		if (end < lines.size())
+		{
+			for (std::size_t i = first; i < end; ++i)
+			{
+				auto& spans = lines[i].spans;
+				if (!spans.empty() && !spans.back().end_ms)
+				{
+					if (lines[end].time_ms > spans.back().start_ms)
+					{
+						spans.back().end_ms = lines[end].time_ms;
+						spans.back().end_inferred = true;
+					}
+					else
+						spans.clear();
+				}
+			}
+		}
+		for (std::size_t i = first; i < end; ++i)
+		{
+			auto& line = lines[i];
+			const auto [previous, fresh] = seen.try_emplace(line.text, i);
+			if (fresh)
+				continue;
+			duplicate[i] = true;
+			auto& kept = lines[previous->second];
+			const bool positive = krc && has_positive_word_duration(line);
+			const bool kept_positive = krc && has_positive_word_duration(kept);
+			// 有时长的轨优先，避免先出现的零时长重复记录挡住可用歌词。
+			if (positive != kept_positive ? positive :
+				!line.spans.empty() && (kept.spans.empty() ||
+					(!has_word_timing(kept) && has_word_timing(line)) ||
+					(!kept.spans.back().end_ms && line.spans.back().end_ms)))
+			{
+				kept.spans = std::move(line.spans);
+				kept.rtl = line.rtl;
+			}
+		}
+		first = end;
+	}
+	seen.clear();
+	std::size_t index = 0;
+	std::erase_if(lines, [&](const LyricLine&) { return duplicate[index++]; });
 	return lyrics;
 }
 
@@ -421,6 +703,178 @@ bool has_timed_text(const Lyrics& lyrics)
 {
 	return std::any_of(lyrics.lines.begin(), lyrics.lines.end(),
 		[](const LyricLine& line) { return !line.text.empty(); });
+}
+
+bool has_word_timing(const Lyrics& lyrics)
+{
+	return std::any_of(lyrics.lines.begin(), lyrics.lines.end(),
+		[](const LyricLine& line) { return has_word_timing(line); });
+}
+
+struct KrcInterval {
+	std::uint32_t start;
+	std::uint32_t duration;
+};
+
+bool parse_krc_integer(std::string_view text, std::uint32_t& value)
+{
+	const auto end = text.data() + text.size();
+	const auto parsed = std::from_chars(text.data(), end, value);
+	return parsed.ec == std::errc{} && parsed.ptr == end;
+}
+
+std::optional<KrcInterval> parse_krc_interval(std::string_view tag, bool word)
+{
+	const auto comma = tag.find(',');
+	if (comma == std::string_view::npos)
+		return std::nullopt;
+	const auto tail = tag.substr(comma + 1);
+	const auto flag_at = tail.find(',');
+	if (word)
+	{
+		if (flag_at == std::string_view::npos)
+			return std::nullopt;
+		auto flag = tail.substr(flag_at + 1);
+		if (flag.starts_with("-") || flag.starts_with("+"))
+			flag.remove_prefix(1);
+		if (flag.empty() || !std::all_of(flag.begin(), flag.end(), is_digit))
+			return std::nullopt;
+	}
+	KrcInterval interval{};
+	if (!parse_krc_integer(tag.substr(0, comma), interval.start) ||
+		!parse_krc_integer(word ? tail.substr(0, flag_at) : tail, interval.duration))
+		return std::nullopt;
+	return interval;
+}
+
+bool looks_like_krc_word(std::string_view tag)
+{
+	const auto comma = tag.find(',');
+	if (comma == std::string_view::npos)
+		return false;
+	const auto tail = tag.substr(comma + 1);
+	const auto flag_at = tail.find(',');
+	const auto numeric = [](std::string_view token) {
+		if (token.starts_with("-") || token.starts_with("+"))
+			token.remove_prefix(1);
+		return !token.empty() && std::all_of(token.begin(), token.end(), is_digit);
+	};
+	const bool start = numeric(tag.substr(0, comma));
+	const bool duration = numeric(tail.substr(0, flag_at));
+	return flag_at == std::string_view::npos ? start && duration : start || duration;
+}
+
+LyricLine parse_krc_line(std::string_view body, std::uint32_t start_ms)
+{
+	LyricLine line;
+	line.time_ms = start_ms;
+	line.text.reserve(body.size());
+	std::optional<KrcInterval> word;
+	std::size_t boundary = 0;
+	std::uint64_t previous_end = 0;
+	bool usable = true;
+	const auto finish = [&] {
+		if (!usable || line.text.size() == boundary)
+			return;
+		if (!word || word->start < previous_end || line.spans.size() == kSpanLineLimit + 2)
+		{
+			usable = false;
+			return;
+		}
+		previous_end = static_cast<std::uint64_t>(word->start) + word->duration;
+		line.spans.push_back({line.text.size(),
+			static_cast<double>(static_cast<std::uint64_t>(start_ms) + word->start),
+			static_cast<double>(start_ms + previous_end)});
+	};
+	std::size_t pos = 0;
+	while (pos < body.size())
+	{
+		const auto open = body.find('<', pos);
+		line.text.append(body.substr(pos, open == std::string_view::npos ? open : open - pos));
+		if (open == std::string_view::npos)
+			break;
+		const auto close = body.find_first_of("<>", open + 1);
+		const auto tag = body.substr(open + 1, close == std::string_view::npos ? close : close - open - 1);
+		const auto interval = close != std::string_view::npos && body[close] == '>'
+			? parse_krc_interval(tag, true) : std::nullopt;
+		if (interval)
+		{
+			finish();
+			word = interval;
+			boundary = line.text.size();
+			pos = close + 1;
+		}
+		else
+		{
+			// 普通尖括号照常显示；看起来像坏掉的 KRC 标记时不要合成字时间。
+			const bool numeric_tag = looks_like_krc_word(tag);
+			const bool bracketed = close != std::string_view::npos && body[close] == '>';
+			if (numeric_tag)
+				usable = false;
+			pos = close == std::string_view::npos ? body.size() : close + bracketed;
+			if (!numeric_tag || !bracketed)
+				line.text.append(body.substr(open, pos - open));
+		}
+	}
+	finish();
+	finish_lyric_body(line, usable && word.has_value());
+	return line;
+}
+
+Lyrics parse_krc_text(std::string_view text)
+{
+	if (text.starts_with("\xEF\xBB\xBF"))
+		text.remove_prefix(3);
+	if (!valid_utf8(text) || text.find('\0') != std::string_view::npos)
+		return {};
+	Lyrics lyrics;
+	double offset_ms = 0.0;
+	std::size_t span_count = 0;
+	while (!text.empty())
+	{
+		const auto line = trim_view(take_line(text));
+		if (!line.starts_with("["))
+			continue;
+		const auto close = line.find(']');
+		if (close == std::string_view::npos)
+			continue;
+		const auto tag = line.substr(1, close - 1);
+		if (const auto interval = parse_krc_interval(tag, false))
+		{
+			if (lyrics.lines.size() == kLyricRowLimit)
+				return {};
+			// 行时长可有出入，逐字渲染以词自己的起点和时长为准。
+			auto lyric = parse_krc_line(trim_view(line.substr(close + 1)), interval->start);
+			if (lyric.spans.size() > kSpanTotalLimit - span_count)
+				lyric.spans.clear();
+			span_count += lyric.spans.size();
+			lyrics.lines.push_back(std::move(lyric));
+		}
+		else
+			parse_metadata(tag, lyrics, &offset_ms, (std::numeric_limits<std::uint32_t>::max)());
+	}
+	lyrics = finish_lyric_timeline(std::move(lyrics), offset_ms, /*krc=*/true);
+	if (std::none_of(lyrics.lines.begin(), lyrics.lines.end(), has_positive_word_duration))
+		return {};
+	return lyrics;
+}
+
+Lyrics decode_krc(std::string raw)
+{
+	constexpr std::string_view magic = "krc1";
+	if (!raw.starts_with(magic) || raw.size() == magic.size())
+		return {};
+	auto* payload = reinterpret_cast<unsigned char*>(raw.data()) + magic.size();
+	const auto length = static_cast<uLong>(raw.size() - magic.size());
+	for (std::size_t i = 0; i < length; ++i)
+		payload[i] ^= kKrcMask[i % sizeof(kKrcMask)];
+	std::string text(kLyricTextLimit + 1, '\0');
+	auto input_size = length;
+	auto output_size = static_cast<uLongf>(text.size());
+	if (uncompress2(reinterpret_cast<Bytef*>(text.data()), &output_size, payload, &input_size) != Z_OK ||
+		input_size != length || output_size > kLyricTextLimit)
+		return {};
+	return parse_krc_text(std::string_view(text.data(), output_size));
 }
 
 Lyrics parse_embedded_text(std::string_view text)
@@ -448,22 +902,26 @@ Lyrics parse_embedded_text(std::string_view text)
 		if (plain.plain_lines.size() == kLyricRowLimit)
 			return {};
 		auto line = trim_view(take_line(text));
+		bool removed_time = false;
 		// 混合文本按原顺序显示，去掉可识别的时间标签而不为无时间的行造时间。
-		while (!timed->lines.empty() && line.starts_with("["))
+		if (!timed->lines.empty())
 		{
-			const auto end = line.find(']');
-			double ignored = 0.0;
-			if (end == std::string_view::npos || !parse_time_tag(line.substr(1, end - 1), &ignored))
-				break;
-			line.remove_prefix(end + 1);
+			const auto body = line_tags(line, [&](std::string_view, bool has_time, double) {
+				removed_time = removed_time || has_time;
+				return true;
+			});
+			if (removed_time)
+				line = body;
 		}
-		plain.plain_lines.emplace_back(trim_view(line));
+		plain.plain_lines.emplace_back(removed_time ? parse_lyric_body(line, 0.0).text : std::string(trim_view(line)));
 	}
 	plain.embedded = true;
 	return plain;
 }
 
-Lyrics read_sidecar(const fs::path& path)
+enum class SidecarKind { Lrc, Krc };
+
+Lyrics read_sidecar(const fs::path& path, SidecarKind kind)
 {
 	std::ifstream input(path, std::ios::binary | std::ios::ate);
 	const auto size = input.tellg();
@@ -472,7 +930,7 @@ Lyrics read_sidecar(const fs::path& path)
 	std::string raw(static_cast<std::size_t>(size), '\0');
 	if (!input.seekg(0) || !input.read(raw.data(), static_cast<std::streamsize>(raw.size())))
 		return {};
-	auto lyrics = parse_lrc(decode_lyrics_bytes(raw));
+	auto lyrics = kind == SidecarKind::Krc ? decode_krc(std::move(raw)) : parse_lrc(decode_lyrics_bytes(raw));
 	if (!has_timed_text(lyrics))
 		return {};
 	lyrics.source = path_to_utf8(path);
@@ -525,15 +983,16 @@ Lyrics load_embedded_lyrics(const fs::path& audio)
 	return {};
 }
 
-Lyrics load_sidecar_lyrics(const fs::path& audio)
+Lyrics load_sidecar_lyrics(const fs::path& audio, SidecarKind kind)
 {
 	const auto dir = audio.parent_path();
 	const auto stem = audio.stem();
 	if (stem.empty())
 		return {};
 	std::error_code ec;
-	static constexpr const char* kExts[] = { ".lrc", ".LRC", ".Lrc" };
-	for (const char* ext : kExts)
+	static constexpr const char* kLrc[] = { ".lrc", ".LRC", ".Lrc" };
+	static constexpr const char* kKrc[] = { ".krc", ".KRC", ".Krc" };
+	for (const char* ext : kind == SidecarKind::Krc ? kKrc : kLrc)
 	{
 		fs::path name = stem;
 		name += ext;
@@ -544,7 +1003,7 @@ Lyrics load_sidecar_lyrics(const fs::path& audio)
 		};
 		for (const fs::path& candidate : candidates)
 			if (fs::is_regular_file(candidate, ec) && !ec)
-				if (auto lyrics = read_sidecar(candidate); !lyrics.empty())
+				if (auto lyrics = read_sidecar(candidate, kind); !lyrics.empty())
 					return lyrics;
 	}
 	return {};
@@ -562,8 +1021,13 @@ Lyrics load_lyrics(const std::string& audio_path_utf8)
 	if (audio_path_utf8.empty())
 		return {};
 	const auto audio = path_from_utf8(audio_path_utf8);
-	if (auto sidecar = load_sidecar_lyrics(audio); !sidecar.empty())
-		return sidecar;
+	auto lrc = load_sidecar_lyrics(audio, SidecarKind::Lrc);
+	if (has_word_timing(lrc))
+		return lrc;
+	if (auto krc = load_sidecar_lyrics(audio, SidecarKind::Krc); !krc.empty())
+		return krc;
+	if (!lrc.empty())
+		return lrc;
 	return load_embedded_lyrics(audio);
 }
 

@@ -11,6 +11,8 @@
 #include <nlohmann/json.hpp>
 #include <SDL3/SDL.h>
 
+#include "storage/StagedJsonBackup.h"
+
 namespace music::playback {
 namespace fs = std::filesystem;
 using json = nlohmann::json;
@@ -68,12 +70,49 @@ bool read_json_file(const fs::path& path, json& out)
 	try
 	{
 		f >> out;
+		// 流提取只消费首个 JSON 值。后面只能有 JSON 空白，不能把
+		// 带尾随垃圾（包括 NUL）的文件作为有效主配置。
+		for (char ch; f.get(ch);)
+			if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n')
+				return false;
 	}
 	catch (...)
 	{
 		return false;
 	}
-	return out.is_object();
+	return f.eof() && !f.bad() && out.is_object();
+}
+
+bool is_future_playback(const json& data)
+{
+	const auto version = data.find("schema_version");
+	if (version == data.end() || !version->is_number_integer())
+		return false;
+	return version->is_number_unsigned()
+		? version->get<std::uint64_t>() > kSchemaVersion
+		: version->get<std::int64_t>() > kSchemaVersion;
+}
+
+using storage::BackupCandidate;
+
+BackupCandidate read_backup_candidate(const fs::path& path)
+{
+	json data;
+	if (!read_json_file(path, data))
+		return BackupCandidate::Unusable;
+	if (is_future_playback(data))
+		return BackupCandidate::Future;
+	const auto version = data.find("schema_version");
+	if (version != data.end() &&
+		(!version->is_number_integer() || (*version != 0 && *version != kSchemaVersion)))
+		return BackupCandidate::Unusable;
+	const auto playlists = data.find("playlists");
+	const auto history = data.find("history");
+	const auto session = data.find("session");
+	return (playlists == data.end() || playlists->is_array()) &&
+		(history == data.end() || history->is_array()) &&
+		(session == data.end() || session->is_object())
+		? BackupCandidate::Valid : BackupCandidate::Unusable;
 }
 
 json playlist_to_json(const Playlist& p)
@@ -183,7 +222,8 @@ bool PlaybackStore::load()
 	storage_path_ = resolve_path();
 	json j;
 	const fs::path bak = fs::path(storage_path_.u8string() + u8".bak");
-	bool ok = read_json_file(storage_path_, j) || read_json_file(bak, j);
+	const bool primary_read = read_json_file(storage_path_, j);
+	bool ok = primary_read || read_json_file(bak, j);
 
 	playlists_.clear();
 	history_.clear();
@@ -194,8 +234,7 @@ bool PlaybackStore::load()
 	{
 		try
 		{
-			const int version = get_or<int>(j, "schema_version", 0);
-			if (version <= kSchemaVersion)
+			if (!is_future_playback(j) && get_or<int>(j, "schema_version", 0) <= kSchemaVersion)
 			{
 				if (const auto it = j.find("playlists");
 					it != j.end() && it->is_array())
@@ -335,6 +374,11 @@ bool PlaybackStore::load()
 	if (history_.size() > static_cast<std::size_t>(kMaxHistory))
 		history_.resize(static_cast<std::size_t>(kMaxHistory));
 	ensure_favorite();
+	// 旧备份可能仍为 true，不能撤销用户已经关闭的试用。
+	const auto version = j.find("schema_version");
+	gpu_single_frame_trial_ = primary_read && ok && version != j.end() &&
+		version->is_number_integer() && *version == kSchemaVersion &&
+		get_or<bool>(j, "gpu_single_frame_trial", false);
 	loaded_ = ok;
 	return ok;
 }
@@ -385,6 +429,7 @@ bool PlaybackStore::save() const
 			static_cast<std::int64_t>(session_.desktop_lyrics_base_color);
 		j["theme"] = theme_index_;
 	j["reduce_animations"] = reduce_animations_ ? 1 : 0;
+		j["gpu_single_frame_trial"] = gpu_single_frame_trial_;
 	j["rg_enabled"] = rg_enabled_ ? 1 : 0;
 	j["spectrum_centered"] = spectrum_centered_ ? 1 : 0;
 	j["spectrum_flow"] = spectrum_flow_ ? 1 : 0;
@@ -411,6 +456,9 @@ bool PlaybackStore::save() const
 		}
 		const fs::path tmp = fs::path(path.u8string() + u8".tmp");
 		const fs::path bak = fs::path(path.u8string() + u8".bak");
+		storage::StagedJsonBackup staged;
+		if (!staged.may_replace_primary(path, bak, read_backup_candidate))
+			return false;
 		{
 			std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
 			if (!f)
@@ -420,30 +468,17 @@ bool PlaybackStore::save() const
 			if (!f)
 				return false;
 		}
-		std::error_code backup_ec;
-		if (fs::exists(path, backup_ec))
-		{
-			fs::remove(bak, backup_ec);
-			fs::copy_file(path, bak, fs::copy_options::overwrite_existing,
-				backup_ec);
-		}
 		std::error_code rename_ec;
 		fs::rename(tmp, path, rename_ec);
 		if (rename_ec)
 		{
+			// rename 本身支持替换目标；失败时保留当前主文件，不能先删
+			// 主文件再把可能过期的备份提升为新的主文件。
 			std::error_code ec2;
-			fs::remove(path, ec2);
-			fs::rename(tmp, path, ec2);
-			if (ec2)
-			{
-				std::error_code ec3;
-				if (fs::exists(bak, ec3))
-					fs::copy_file(bak, path,
-						fs::copy_options::overwrite_existing, ec3);
-				fs::remove(tmp, ec3);
-				return false;
-			}
+			fs::remove(tmp, ec2);
+			return false;
 		}
+		staged.publish_backup(bak);
 		return true;
 	}
 	catch (...)

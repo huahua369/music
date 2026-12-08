@@ -28,8 +28,10 @@ struct ScanStats {
 // 条快照（十万首首扫时全量列表没有意义），超出部分只计数量。
 struct ScanReport {
 	static constexpr std::size_t kMaxRows = 500;
+	enum class Persistence { NotRun, Saved, Failed };
 
 	ScanStats stats;
+	Persistence persistence = Persistence::NotRun; // 本轮主文件是否已替换，不表示备份已轮换
 	std::vector<Track> added;
 	std::vector<Track> updated;
 	std::vector<Track> removed;   // 已从磁盘消失而删除的记录
@@ -38,12 +40,6 @@ struct ScanReport {
 	std::size_t updated_truncated = 0;
 	std::size_t removed_truncated = 0;
 	std::size_t missing_truncated = 0;
-
-	bool empty() const
-	{
-		return added.empty() && updated.empty() && removed.empty() &&
-			missing.empty();
-	}
 };
 
 // 曲库服务：管理音乐文件夹、后台增量扫描、聚合查询与 JSON 持久化。
@@ -88,7 +84,7 @@ public:
 	// ---- 扫描 ----
 	// 后台增量扫描所有已添加目录；完成后置 dirty 供 UI 刷新。
 	void scan_async();
-	// 同步扫描（无头自测用）：扫描 → 落盘 → 立即应用到内存。
+	// 同步扫描（无头自测用）：扫描 → 尝试落盘 → 立即应用到内存。
 	void scan_blocking();
 	bool scan_in_progress() const { return scan_in_progress_.load(); }
 
@@ -110,8 +106,8 @@ public:
 
 	// 用户手动「重新定位」：把 old_path 这条记录改指向 new_path，重新解析
 	// 元数据与封面，并保留入库时间 / 播放次数（换路径不该丢用户数据）。
-	// 新文件不存在、不是受支持的音频格式、或新路径已被别的记录占用时返回
-	// false，并通过 error 说明原因。成功后立即落盘。
+	// 主线程调用。扫库中或扫描结果待应用时拒绝；只有曲库主文件成功保存
+	// 才换入新路径。失败保留原记录，并通过 error 说明原因。
 	bool relocate(const std::string& old_utf8_path,
 		const std::string& new_utf8_path, std::string* error = nullptr);
 
@@ -119,9 +115,7 @@ private:
 	void run_scan(const std::vector<std::string>& folders, bool recursive);
 	bool save_to(const std::filesystem::path& path,
 		const std::vector<std::string>& folders,
-		const std::vector<Track>& tracks, bool scan_recursive) const;
-	// 把 pending_ 换入 tracks_（主线程）。返回是否有新数据。
-	bool apply_pending();
+		const std::vector<Track>& tracks, bool scan_recursive);
 	// 封面缓存目录 = library.json 同级 covers/（只在主线程入口调用，
 	// 避免后台扫描线程与 UI 读 root_ 时竞争）。
 	void sync_cover_root();
@@ -137,7 +131,7 @@ private:
 	// 会从列表里抹掉对应前缀），体量极小。
 	std::vector<std::string> removed_prefixes_;
 	bool scan_recursive_ = true;          // 受 mutex_ 保护（worker 每轮取快照）
-	std::vector<Track> tracks_;              // 仅主线程读写
+	std::vector<Track> tracks_;              // 主线程访问；扫描线程在 mutex_ 内拷贝
 	std::vector<std::uint64_t> id_to_index_;
 	// albums() / artists() 的聚合结果缓存。10 万首时每次调用都要完整扫一遍
 	// tracks_ 建 map 再排序（实测约 0.6 s），而扫描之外曲库基本不变。
@@ -155,11 +149,12 @@ private:
 	ScanReport pending_report_;
 	ScanStats last_stats_;
 	ScanReport last_report_;                 // 仅主线程读写（consume_dirty 换入）
-	mutable std::mutex mutex_;               // 保护 pending_ / load 快照
+	mutable std::mutex mutex_;               // 保护扫描快照、待应用结果及其标志
+	std::mutex publish_mutex_;               // 串行发布主文件及其备份
 	std::thread worker_;
 	std::atomic<bool> scan_in_progress_{false};
 	std::atomic<bool> rescan_pending_{false}; // 扫描中又点了扫描：结束后补一轮
-	std::atomic<bool> dirty_{false};
+	std::atomic<bool> dirty_{false};         // 可无锁检查；只在 mutex_ 内置位和清除
 };
 
 } // namespace music::library

@@ -80,6 +80,9 @@ find_path(DRLIBS_INCLUDE_DIR "dr_flac.h" REQUIRED)
 # 面向 float 的交错立体声输出，省掉自己拼 Ogg 页。
 find_package(OpusFile CONFIG REQUIRED)
 
+# 逐字歌词裁剪方向与文字排版共用已经安装的 ICU Unicode 属性。
+find_package(ICU REQUIRED COMPONENTS uc)
+
 # vgui：保留模式 GUI，作为 git 子模块放在 third_party/vgui。
 # vgui 的 SDL3 后端依赖 OVG、HarfBuzz、Fontconfig、Vulkan 等，统一由 vcpkg 提供。
 set(VGUI_BUILD_SAMPLES OFF CACHE BOOL "" FORCE)
@@ -102,6 +105,8 @@ add_executable(music
     "src/audio/Dsp.h"
     "src/audio/Spectrum.cpp"
     "src/audio/Spectrum.h"
+    "src/audio/Waveform.cpp"
+    "src/audio/Waveform.h"
     "src/playback/PlayQueue.cpp"
     "src/playback/PlayQueue.h"
     "src/playback/PlaybackStore.cpp"
@@ -120,6 +125,7 @@ add_executable(music
     "src/ui/VguiHost.h"
     "src/ui/DesktopLyrics.cpp"
     "src/ui/DesktopLyrics.h"
+    "src/ui/LyricHighlight.h"
     "src/ui/CrashDump.cpp"
     "src/ui/CrashDump.h"
     "src/ui/Smtc.cpp"
@@ -127,7 +133,7 @@ add_executable(music
 
 target_compile_features(music PRIVATE cxx_std_23)
 target_include_directories(music PRIVATE "${MUSIC_SOURCE_DIR}/src" ${DRLIBS_INCLUDE_DIR})
-target_link_libraries(music PRIVATE SDL3::SDL3 vgui::vgui vgui::editor_kit nlohmann_json::nlohmann_json TagLib::tag OpusFile::opusfile)
+target_link_libraries(music PRIVATE SDL3::SDL3 vgui::vgui vgui::editor_kit nlohmann_json::nlohmann_json TagLib::tag OpusFile::opusfile ICU::uc ZLIB::ZLIB)
 
 # exe 的 PE 图标资源（assets/icons/app.ico 由 music_icon_tool 生成）。
 if(WIN32)

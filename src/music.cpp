@@ -10,22 +10,27 @@
 #endif
 
 #include "audio/AudioEngine.h"
+#include "audio/Decoder.h"
 #include "audio/Dsp.h"
 #include "audio/Spectrum.h"
+#include "audio/Waveform.h"
 #include "library/CoverArt.h"
 #include "library/LibraryService.h"
 #include "library/Lyrics.h"
 #include "playback/PlayQueue.h"
 #include "playback/PlaybackStore.h"
 #include "playback/PlaylistIO.h"
+#include "storage/StagedJsonBackup.h"
 #include "ui/VguiHost.h"
 #include "ui/CrashDump.h"
 
 #include <SDL3/SDL.h>
+#include <nlohmann/json.hpp>
 #include <taglib/id3v2tag.h>
 #include <taglib/unsynchronizedlyricsframe.h>
 #include <taglib/wavfile.h>
 #include <vgui/vgui.h>
+#include <zlib.h>
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -164,9 +169,9 @@ int run_audio_test(const std::string& path)
 	return 0;
 }
 
-// 写一个 16-bit PCM 单声道正弦波 WAV（交叉淡化自测的素材）。
-bool write_pcm16_wav(const std::filesystem::path& path, double hz,
-	double seconds, int rate)
+template<class Sample>
+bool write_pcm16_wav_frames(const std::filesystem::path& path, int rate,
+	std::uint16_t channels, std::uint32_t frames, Sample sample)
 {
 	std::ofstream f(path, std::ios::binary);
 	if (!f)
@@ -175,30 +180,38 @@ bool write_pcm16_wav(const std::filesystem::path& path, double hz,
 	{ f.write(reinterpret_cast<const char*>(&v), 4); };
 	const auto put16 = [&f](std::uint16_t v)
 	{ f.write(reinterpret_cast<const char*>(&v), 2); };
-	const std::uint32_t frames =
-		static_cast<std::uint32_t>(seconds * static_cast<double>(rate));
-	const std::uint32_t data_bytes = frames * 2;
+	const auto block_align = static_cast<std::uint16_t>(channels * 2);
+	const std::uint32_t data_bytes = frames * block_align;
 	f.write("RIFF", 4);
 	put32(36 + data_bytes);
 	f.write("WAVE", 4);
 	f.write("fmt ", 4);
 	put32(16);
 	put16(1);          // PCM
-	put16(1);          // 单声道
+	put16(channels);
 	put32(static_cast<std::uint32_t>(rate));
-	put32(static_cast<std::uint32_t>(rate) * 2);
-	put16(2);
+	put32(static_cast<std::uint32_t>(rate) * block_align);
+	put16(block_align);
 	put16(16);
 	f.write("data", 4);
 	put32(data_bytes);
 	for (std::uint32_t i = 0; i < frames; ++i)
 	{
-		const double t = static_cast<double>(i) / static_cast<double>(rate);
-		const double v = 0.6 * std::sin(6.283185307179586 * hz * t);
-		const std::int16_t s = static_cast<std::int16_t>(v * 32767.0);
-		f.write(reinterpret_cast<const char*>(&s), 2);
+		for (std::uint16_t channel = 0; channel < channels; ++channel)
+			put16(static_cast<std::uint16_t>(sample(i, channel)));
 	}
 	return f.good();
+}
+
+// 写一个 16-bit PCM 单声道正弦波 WAV（交叉淡化自测的素材）。
+bool write_pcm16_wav(const std::filesystem::path& path, double hz, double seconds, int rate)
+{
+	const auto frames = static_cast<std::uint32_t>(seconds * static_cast<double>(rate));
+	return write_pcm16_wav_frames(path, rate, 1, frames, [=](std::uint32_t i, std::uint16_t) {
+		const double t = static_cast<double>(i) / static_cast<double>(rate);
+		const double v = 0.6 * std::sin(6.283185307179586 * hz * t);
+		return static_cast<std::int16_t>(v * 32767.0);
+	});
 }
 
 // 交叉淡化端到端自测：两段不同频率、不同采样率的正弦波，开 1.5 秒
@@ -470,6 +483,251 @@ int run_gapless_test()
 }
 
 // 无头曲库自测：扫描 → 写 JSON → 模拟重启读回 → 二次增量扫描，全部不建窗口。
+bool test_library_backup_rotation(const std::filesystem::path& parent)
+{
+	namespace fs = std::filesystem;
+	using music::library::LibraryService;
+	using Persistence = music::library::ScanReport::Persistence;
+	const fs::path dir = parent / ("library-backup-test-" + std::to_string(SDL_GetTicksNS()));
+	std::error_code ec;
+	if (!fs::create_directory(dir, ec))
+	{
+		std::printf("[library-backup] cannot create test directory\n");
+		return false;
+	}
+	const fs::path main = dir / u8"曲库.json";
+	const fs::path backup = dir / u8"曲库.json.bak";
+	const std::string good = R"({"tracks":[{"path":"合成曲目.wav","title":"恢复标记"}]})";
+	const std::string broken = "{ broken json";
+	const auto read_bytes = [](const fs::path& path)
+	{
+		std::ifstream f(path, std::ios::binary);
+		return std::string(std::istreambuf_iterator<char>(f), {});
+	};
+	bool ok = true;
+	const auto check = [&ok](bool pass, const char* message)
+	{
+		ok &= pass;
+		std::printf("[library-backup] %s: %s\n", message, pass ? "ok" : "FAIL");
+	};
+	const auto put = [&check](const fs::path& path, const std::string& bytes)
+	{
+		std::ofstream f(path, std::ios::binary | std::ios::trunc);
+		f.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+		f.close();
+		check(static_cast<bool>(f), "write test fixture");
+	};
+	const auto contains_recovered_track = [](const LibraryService& lib)
+	{
+		return lib.tracks().size() == 1 && lib.tracks().front().title == "恢复标记";
+	};
+	const auto reload = [&]()
+	{
+		LibraryService lib;
+		lib.set_storage_path(main);
+		return lib.load() && contains_recovered_track(lib);
+	};
+	const auto main_has_recovered_track = [&](bool missing)
+	{
+		const auto data = nlohmann::json::parse(read_bytes(main), nullptr, false);
+		const auto tracks = data.find("tracks");
+		return tracks != data.end() && tracks->is_array() && tracks->size() == 1 &&
+			tracks->front().is_object() && tracks->front().contains("title") &&
+			tracks->front().contains("missing") && tracks->front()["title"] == "恢复标记" &&
+			tracks->front()["missing"] == (missing ? 1 : 0);
+	};
+	const auto wait_scan = [](LibraryService& lib)
+	{
+		const auto deadline = std::chrono::steady_clock::now() + 10s;
+		while (lib.scan_in_progress() && std::chrono::steady_clock::now() < deadline)
+			std::this_thread::sleep_for(5ms);
+		return !lib.scan_in_progress() && lib.consume_dirty();
+	};
+	const auto scan = [&wait_scan](LibraryService& lib)
+	{
+		lib.scan_async();
+		return wait_scan(lib);
+	};
+	{
+		LibraryService lib;
+		lib.set_storage_path(main);
+		check(lib.last_scan_report().persistence == Persistence::NotRun && !lib.consume_dirty(),
+			"new library has no scan report");
+		put(main, broken);
+		put(backup, good);
+		check(lib.load() && contains_recovered_track(lib), "load the legacy backup");
+#if defined(_WIN32)
+		const auto lock_replacement = [](const fs::path& path)
+		{
+			return CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+				nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+		};
+		for (const bool background_scan : {false, true})
+		{
+			put(backup, good);
+			const HANDLE lock = lock_replacement(main);
+			check(lock != INVALID_HANDLE_VALUE, "lock primary, allow reads but not replacement");
+			if (lock == INVALID_HANDLE_VALUE)
+				continue;
+			const bool applied = !background_scan || scan(lib);
+			if (background_scan)
+				check(applied && contains_recovered_track(lib) && lib.tracks().front().missing &&
+					lib.last_scan_report().persistence == Persistence::Failed && !lib.consume_dirty(),
+					"failed background save applies new tracks and reports failure exactly once");
+			else
+				check(!lib.save(), "manual save reports replacement failure");
+			CloseHandle(lock);
+			if (!applied)
+				return false; // 析构等待 worker，超时后不再改写这一份测试文件。
+			check(read_bytes(main) == broken && read_bytes(backup) == good && reload(),
+				background_scan ? "failed background save still allows recovery"
+					: "failed manual save still allows recovery");
+		}
+		const bool retried = scan(lib);
+		check(retried && lib.last_scan_report().persistence == Persistence::Saved &&
+			main_has_recovered_track(true) && read_bytes(backup) == good,
+			"retry after unlocking reports the saved scan and keeps the backup");
+		if (!retried)
+			return false;
+		put(main, broken); // 单独验证普通手动保存也能修复坏主。
+#endif
+		put(backup, good);
+		check(lib.save() && read_bytes(backup) == good && reload(),
+			"repair bad primary without rotating the backup");
+		const std::string healthy = read_bytes(main);
+		check(healthy != broken && healthy != good && !healthy.empty(), "have a new healthy primary");
+#if defined(_WIN32)
+		if (const HANDLE lock = lock_replacement(main); lock != INVALID_HANDLE_VALUE)
+		{
+			check(!lib.save(), "healthy primary replacement can fail");
+			CloseHandle(lock);
+			check(read_bytes(main) == healthy && read_bytes(backup) == good,
+				"do not publish a healthy copy before primary commitment");
+		}
+		else
+			check(false, "lock healthy primary");
+		if (const HANDLE lock = lock_replacement(backup); lock != INVALID_HANDLE_VALUE)
+		{
+			lib.set_scan_recursive(false);
+			const bool complete = scan(lib);
+			CloseHandle(lock);
+			check(complete && lib.last_scan_report().persistence == Persistence::Saved &&
+				read_bytes(backup) == good &&
+				read_bytes(main).find("\"scan_recursive\": false") != std::string::npos && reload(),
+				"locked backup stays unchanged and the scan reports that the primary was saved");
+			if (!complete)
+				return false;
+		}
+		else
+			check(false, "lock backup");
+#endif
+		put(main, healthy);
+		const bool scanned = scan(lib);
+		check(scanned && lib.last_scan_report().persistence == Persistence::Saved &&
+			read_bytes(backup) == healthy && main_has_recovered_track(true) &&
+			lib.tracks().size() == 1 && lib.tracks().front().missing,
+			"successful scan rotates the previous healthy primary");
+		if (!scanned)
+			return false;
+		put(backup, good);
+		for (const auto& unusable : {good + '\0' + "{junk}", std::string("{}"),
+			std::string(R"({"tracks":[{}]})"), std::string(R"({"tracks":{}})")})
+		{
+			put(main, unusable);
+			check(lib.save() && read_bytes(backup) == good,
+				"do not rotate a primary with an invalid envelope or trailing NUL");
+			put(backup, good);
+		}
+		put(main, std::string(R"({"tracks":[]})") + '\0' + "{junk}");
+		LibraryService fallback;
+		fallback.set_storage_path(main);
+		check(fallback.load() && fallback.tracks().size() == 1 &&
+			fallback.tracks().front().title == "恢复标记",
+			"NUL followed by garbage is treated as a damaged primary");
+		for (const std::string future : {R"({"schema_version":4294967296})",
+			R"({"schema_version":2.0,"tracks":[]})"})
+		{
+			put(main, future);
+			check(!fallback.load() && !lib.save() && read_bytes(main) == future &&
+				read_bytes(backup) == good, "manual save preserves a future schema");
+			const bool complete = scan(lib);
+			check(complete && lib.last_scan_report().persistence == Persistence::Failed &&
+				read_bytes(main) == future && read_bytes(backup) == good,
+				"background save preserves a future schema");
+			if (!complete)
+				return false;
+		}
+		fs::remove(main, ec);
+		check(!ec && lib.save() && read_bytes(backup) == good && main_has_recovered_track(true),
+			"missing primary does not rotate an existing backup");
+
+		put(main, R"({"folders":[""],"tracks":[]})");
+		check(lib.load() && lib.folders().empty() && lib.save(), "normalize an empty legacy folder");
+		const std::string normalized = read_bytes(main);
+		check(!normalized.empty() && lib.save() && read_bytes(backup) == normalized,
+			"normalized library becomes eligible for backup rotation");
+
+		put(main, good);
+		check(lib.load(), "prepare different manual and scan snapshots");
+		lib.scan_async();
+		const bool saved = lib.save();
+		const bool complete = wait_scan(lib);
+		const auto first = read_bytes(backup);
+		const auto last = read_bytes(main);
+		const auto missing = [](const std::string& text, bool yes)
+		{
+			return text.find(yes ? "\"missing\": 1" : "\"missing\": 0") != std::string::npos;
+		};
+		check(saved && complete && ((missing(first, true) && missing(last, false)) ||
+			(missing(first, false) && missing(last, true))),
+			"manual and scan commits keep the immediately preceding snapshot as backup");
+		if (!complete)
+			return false;
+
+		for (const bool scan_first : {false, true})
+		{
+			put(main, good);
+			check(lib.load(), "prepare isolated commit order test");
+			const bool first_done = scan_first ? scan(lib) : lib.save();
+			check(first_done, "first commit succeeds");
+			if (!first_done)
+				return false;
+			const std::string before = read_bytes(main);
+			lib.set_scan_recursive(false);
+			const bool second_done = scan_first ? lib.save() : scan(lib);
+			check(second_done && before != good && read_bytes(backup) == before &&
+				read_bytes(main).find("\"scan_recursive\": false") != std::string::npos,
+				scan_first ? "scan then manual save rotates the exact previous bytes"
+					: "manual save then scan rotates the exact previous bytes");
+			if (!second_done)
+				return false;
+		}
+
+		using music::storage::BackupCandidate;
+		for (const auto result : {BackupCandidate::Valid, BackupCandidate::Future,
+			BackupCandidate::Unavailable})
+		{
+			music::storage::StagedJsonBackup staged;
+			// 只让备份目录创建失败，主文件仍可读取。
+			const auto missing_parent = dir / "absent-directory" / "library.json.bak";
+			bool checked_primary = false;
+			const bool allowed = staged.may_replace_primary(main, missing_parent,
+				[&](const fs::path& candidate)
+				{
+					checked_primary = candidate == main;
+					return result;
+				});
+			check(checked_primary && allowed == (result == BackupCandidate::Valid),
+				"backup staging failure checks original before allowing replacement");
+		}
+	}
+	for (const auto& entry : fs::directory_iterator(dir))
+		check(entry.path() == main || entry.path() == backup,
+			"no temporary file or directory remains after a save attempt");
+	fs::remove_all(dir, ec);
+	return ok;
+}
+
 int run_library_test(const std::string& dir)
 {
 	namespace mlib = music::library;
@@ -657,58 +915,126 @@ int run_library_test(const std::string& dir)
 		std::filesystem::remove_all(from_dir, ec);
 		std::filesystem::remove_all(to_dir, ec);
 		std::filesystem::remove(rel_json, ec);
+		const auto rel_backup = std::filesystem::path(rel_json.u8string() + u8".bak");
+		std::filesystem::remove(rel_backup, ec);
 		std::filesystem::create_directories(from_dir, ec);
 		std::filesystem::create_directories(to_dir, ec);
 
-		// 借曲库里的真实文件当样本：relocate 会重新读标签，空壳文件读不出元数据。
-		std::vector<std::filesystem::path> seeds;
-		for (const auto& t : lib.tracks())
-		{
-			if (!t.missing && !t.path.empty())
-				seeds.push_back(mlib::path_from_utf8(t.path));
-			if (seeds.size() >= 2)
-				break;
-		}
-
+		// 用无标签的 WAV 固定排序：移动到 B 目录后，第一首应排到第二首之后。
+		const auto a1 = from_dir / u8"原位置一.wav";
+		const auto a2 = from_dir / u8"原位置二.wav";
+		const auto moved = to_dir / u8"新位置一.wav";
 		bool moved_ok = false;
 		bool reject_missing = false;
 		bool reject_ext = false;
 		bool reject_taken = false;
-		if (seeds.size() >= 2)
+		bool reject_pending = false;
+		bool reject_write = true;
+		if (write_pcm16_wav(a1, 440.0, 1.0, 44100) &&
+			write_pcm16_wav(a2, 550.0, 1.0, 44100))
 		{
-			const auto a1 = from_dir / mlib::path_from_utf8(
-				"原位置一" + mlib::path_to_utf8(seeds[0].extension()));
-			const auto a2 = from_dir / mlib::path_from_utf8(
-				"原位置二" + mlib::path_to_utf8(seeds[1].extension()));
-			std::filesystem::copy_file(seeds[0], a1,
-				std::filesystem::copy_options::overwrite_existing, ec);
-			std::filesystem::copy_file(seeds[1], a2,
-				std::filesystem::copy_options::overwrite_existing, ec);
-
 			mlib::LibraryService rl;
 			rl.set_storage_path(rel_json);
 			rl.add_folder(mlib::path_to_utf8(from_dir));
 			rl.scan_blocking();
 			const std::string old1 = mlib::path_to_utf8(a1);
 			const std::string old2 = mlib::path_to_utf8(a2);
+			const std::string moved_u8 = mlib::path_to_utf8(moved);
+
+			// 用与当前扫描时间无关的身份字段，避免同秒扫描掩盖丢字段。
+			constexpr int old_added = 136, old_play_count = 2, old_last_played = 240;
+			nlohmann::json fixture;
+			{
+				std::ifstream f(rel_json, std::ios::binary);
+				fixture = nlohmann::json::parse(f, nullptr, false);
+			}
+			if (!fixture.is_object())
+				return 1;
+			for (auto& row : fixture["tracks"])
+			{
+				if (row["path"] != old1)
+					continue;
+				row["added_at"] = old_added;
+				row["play_count"] = old_play_count;
+				row["last_played_at"] = old_last_played;
+			}
+			{
+				std::ofstream f(rel_json, std::ios::binary | std::ios::trunc);
+				f << fixture.dump(2);
+				f.close();
+				if (!f)
+					return 1;
+			}
+			if (!rl.load())
+				return 1;
+			const auto preserves_identity = [](const mlib::Track* track)
+			{
+				return track && track->added_at == old_added && track->play_count == old_play_count &&
+					track->last_played_at == old_last_played;
+			};
+
+			std::string rel_err;
+			// 先保留旧文件，让刚结束的扫描仍包含旧记录；故意不消费报告。
+			std::filesystem::copy_file(a1, moved, ec);
+			if (ec)
+				return 1;
+			rl.scan_async();
+			const auto deadline = std::chrono::steady_clock::now() + 10s;
+			while (rl.scan_in_progress() && std::chrono::steady_clock::now() < deadline)
+				std::this_thread::sleep_for(5ms);
+			if (rl.scan_in_progress())
+				return 1;
+			reject_pending = !rl.relocate(old1, moved_u8, &rel_err) && rel_err == "请等扫描刷新" &&
+				rl.find_by_path(old1) && !rl.find_by_path(moved_u8) && rl.consume_dirty();
 			const mlib::Track* before = rl.find_by_path(old1);
-			const std::uint64_t added_before = before ? before->added_at : 0;
+			const std::uint64_t id_before = before ? before->id : 0;
 			const double duration_before = before ? before->duration_ms : 0.0;
 			const std::size_t n_before = rl.tracks().size();
 
-			// 模拟用户把文件挪到另一个文件夹，再指给播放器。
-			const auto moved = to_dir / mlib::path_from_utf8(
-				"新位置一" + mlib::path_to_utf8(a1.extension()));
-			std::filesystem::rename(a1, moved, ec);
-			const std::string moved_u8 = mlib::path_to_utf8(moved);
-
-			std::string rel_err;
+			// 现在移走旧文件；下一次写盘故障不应改变已应用的曲库。
+			if (!std::filesystem::remove(a1, ec) || ec)
+				return 1;
+#if defined(_WIN32)
+			rl.set_scan_recursive(false);
+			const bool have_backup = rl.save();
+			const auto read_bytes = [](const std::filesystem::path& path)
+			{
+				std::ifstream f(path, std::ios::binary);
+				return std::string(std::istreambuf_iterator<char>(f), {});
+			};
+			const std::string primary_bytes = read_bytes(rel_json);
+			const std::string backup_bytes = read_bytes(rel_backup);
+			const HANDLE held = CreateFileW(rel_json.c_str(), GENERIC_READ,
+				FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+			reject_write = false;
+			if (held != INVALID_HANDLE_VALUE)
+			{
+				std::string write_error;
+				const bool refused = !rl.relocate(old1, moved_u8, &write_error);
+				CloseHandle(held);
+				const auto* unchanged = rl.find_by_id(id_before);
+				reject_write = refused && write_error == "曲库未保存" && preserves_identity(unchanged) &&
+					unchanged->path == old1 &&
+					!rl.find_by_path(moved_u8) && rl.tracks().size() == n_before &&
+					have_backup && !primary_bytes.empty() && !backup_bytes.empty() &&
+					primary_bytes != backup_bytes && read_bytes(rel_json) == primary_bytes &&
+					read_bytes(rel_backup) == backup_bytes;
+			}
+			std::printf("[library-test] relocate locked primary preserves disk and memory: %s\n",
+				reject_write ? "ok" : "FAIL");
+#endif
 			const bool relocated = rl.relocate(old1, moved_u8, &rel_err);
 			const mlib::Track* after = rl.find_by_path(moved_u8);
+			mlib::LibraryService reloaded;
+			reloaded.set_storage_path(rel_json);
 			moved_ok = relocated && after && !after->missing &&
-				after->added_at == added_before &&
+				after->id != id_before && rl.find_by_id(after->id) == after &&
+				rl.find_by_id(id_before) && rl.find_by_id(id_before)->path == old2 &&
+				preserves_identity(after) &&
 				std::abs(after->duration_ms - duration_before) < 1.0 &&
-				rl.tracks().size() == n_before && !rl.find_by_path(old1);
+				rl.tracks().size() == n_before && !rl.find_by_path(old1) &&
+				reloaded.load() && preserves_identity(reloaded.find_by_path(moved_u8)) &&
+				!reloaded.find_by_path(old1);
 
 			// 三种必须拒绝的目标：不存在、不是音频、已被别的记录占用。
 			reject_missing = !rl.relocate(moved_u8,
@@ -722,17 +1048,17 @@ int run_library_test(const std::string& dir)
 			reject_taken = !rl.relocate(moved_u8, old2, &rel_err);
 		}
 
-		relocate_ok = moved_ok && reject_missing && reject_ext && reject_taken;
-		std::printf("[library-test] relocate: moved=%s reject(missing/ext/taken)=%d/%d/%d\n",
+		relocate_ok = moved_ok && reject_missing && reject_ext && reject_taken &&
+			reject_write && reject_pending;
+		std::printf("[library-test] relocate: moved=%s reject(missing/ext/taken/pending)=%d/%d/%d/%d\n",
 			moved_ok ? "yes" : "no", reject_missing ? 1 : 0, reject_ext ? 1 : 0,
-			reject_taken ? 1 : 0);
+			reject_taken ? 1 : 0, reject_pending ? 1 : 0);
 
 		// 临时媒体必须清掉，否则后续 --library-test out 会把它当曲库内容扫进去。
 		std::filesystem::remove_all(from_dir, ec);
 		std::filesystem::remove_all(to_dir, ec);
 		std::filesystem::remove(rel_json, ec);
-		std::filesystem::remove(std::filesystem::path(
-			mlib::path_to_utf8(rel_json) + ".bak"), ec);
+		std::filesystem::remove(rel_backup, ec);
 	}
 
 	// 异步 / 嵌套测试共用的样本文件（借曲库里的真实文件，空壳读不出元数据）。
@@ -752,8 +1078,10 @@ int run_library_test(const std::string& dir)
 	{
 		const auto async_dir = std::filesystem::absolute("out/library-async-test");
 		const auto async_json = std::filesystem::absolute("out/library-async.json");
+		const auto async_backup = std::filesystem::absolute("out/library-async.json.bak");
 		std::filesystem::remove_all(async_dir, ec);
 		std::filesystem::remove(async_json, ec);
+		std::filesystem::remove(async_backup, ec);
 		std::filesystem::create_directories(async_dir, ec);
 		if (!seeds_cache.empty())
 		{
@@ -774,26 +1102,39 @@ int run_library_test(const std::string& dir)
 			}
 			return false;
 		};
+		auto wait_idle = [&al]()
+		{
+			const auto deadline = std::chrono::steady_clock::now() + 20s;
+			while (al.scan_in_progress() && std::chrono::steady_clock::now() < deadline)
+				std::this_thread::sleep_for(5ms);
+			return !al.scan_in_progress();
+		};
 		al.scan_async();
 		al.scan_async();   // 第二次：进行中被补扫接住，或走 join 后新起
 		const bool dirty1 = wait_dirty();
 		// 等线程函数退出——此刻 joinable 仍为 true，正是会 terminate 的窗口。
-		while (al.scan_in_progress())
-			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		if (!wait_idle())
+			return 1;
+		// 初始主、备都不存在，只有第二次保存才会产生备份。
+		const bool saved_twice = std::filesystem::is_regular_file(async_backup, ec);
+		al.consume_dirty(); // 清掉前两轮的报告，下一次必须发表自己的结果。
 		al.scan_async();   // 修复前：这里 std::terminate
 		const bool dirty2 = wait_dirty();
+		if (!wait_idle())
+			return 1;
 		const std::size_t expect_async = seeds_cache.empty() ? 0 : 1;
 		// 末轮报告可能是增量扫描（added=0），但曲目不能丢、也不能误删。
-		async_ok = dirty1 && dirty2 && al.tracks().size() == expect_async &&
+		async_ok = dirty1 && saved_twice && dirty2 &&
+			!al.consume_dirty() && al.tracks().size() == expect_async &&
+			al.last_scan_report().persistence == mlib::ScanReport::Persistence::Saved &&
 			al.last_scan_report().stats.removed == 0;
-		std::printf("[library-test] async-rescan: dirty=%d/%d tracks=%zu "
+		std::printf("[library-test] async-rescan: dirty=%d/%d saved_twice=%d tracks=%zu "
 			"report_added=%zu\n",
-			dirty1 ? 1 : 0, dirty2 ? 1 : 0, al.tracks().size(),
+			dirty1 ? 1 : 0, dirty2 ? 1 : 0, saved_twice ? 1 : 0, al.tracks().size(),
 			al.last_scan_report().stats.added);
 		std::filesystem::remove_all(async_dir, ec);
 		std::filesystem::remove(async_json, ec);
-		std::filesystem::remove(std::filesystem::path(
-			mlib::path_to_utf8(async_json) + ".bak"), ec);
+		std::filesystem::remove(async_backup, ec);
 	}
 
 	// ---- 嵌套根目录去重：外层与内层同时扫描，同一文件不能入库两次 ----
@@ -930,7 +1271,8 @@ int run_library_test(const std::string& dir)
 	const auto& report1 = lib.last_scan_report();
 	const std::size_t expect_report_rows =
 		std::min<std::size_t>(s1.added, mlib::ScanReport::kMaxRows);
-	const bool report_ok = report1.stats.added == s1.added &&
+	const bool report_ok = report1.persistence == mlib::ScanReport::Persistence::Saved &&
+		report1.stats.added == s1.added &&
 		report1.added.size() == expect_report_rows &&
 		report1.updated.empty() && report1.removed.empty() &&
 		report1.missing.empty();
@@ -947,10 +1289,11 @@ int run_library_test(const std::string& dir)
 	std::printf("[library-test] utf8_paths=%d  recently_added=%zu  report=%s\n",
 		utf8_paths, lib.recently_added(3).size(), report_ok ? "ok" : "FAIL");
 
+	const bool backup_ok = test_library_backup_rotation(storage.parent_path());
 	const bool ok = json_size > 0 && loaded && count2 == count1 &&
 		s2.added == 0 && lib2.tracks().size() == count1 && kept &&
 		metadata_ok && cover_ok && sidecar_ok && relocate_ok &&
-		async_ok && nested_ok && depth_ok && remove_ok && report_ok;
+		async_ok && nested_ok && depth_ok && remove_ok && report_ok && backup_ok;
 	std::printf("[library-test] %s\n", ok ? "ok" : "FAILED");
 	return ok ? 0 : 1;
 }
@@ -1280,15 +1623,114 @@ int run_store_test()
 	recovered.set_storage_path(bak_storage);
 	check(recovered.load(), "corrupted main falls back to .bak");
 	check(recovered.playlists().size() == 1, ".bak holds previous version");
-
-	// ---- 未来版本拒绝读取 ----
+	const fs::path backup = fs::path(bak_storage.u8string() + u8".bak");
+	const auto read_bytes = [](const fs::path& path)
 	{
-		std::ofstream f(future_storage, std::ios::binary | std::ios::trunc);
-		f << "{\"schema_version\": 999}";
+		std::ifstream input(path, std::ios::binary);
+		return std::string(std::istreambuf_iterator<char>(input), {});
+	};
+	const std::string good_backup = read_bytes(backup);
+	const std::string bad_main = read_bytes(bak_storage);
+	check(!good_backup.empty() && !bad_main.empty() && good_backup != bad_main,
+		"backup recovery has distinct primary and backup fixtures");
+#if defined(_WIN32)
+	{
+		// 临时文件照常可写，但没有共享删除权限，主文件替换必须失败。
+		const fs::path tmp = fs::path(bak_storage.u8string() + u8".tmp");
+		const HANDLE pending = CreateFileW(tmp.c_str(), GENERIC_READ,
+			FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+		check(pending != INVALID_HANDLE_VALUE, "backup recovery: lock primary staging file");
+		if (pending != INVALID_HANDLE_VALUE)
+		{
+			check(!recovered.save(), "backup recovery: primary replacement fails while locked");
+			CloseHandle(pending);
+		}
+		check(read_bytes(bak_storage) == bad_main && read_bytes(backup) == good_backup,
+			"backup recovery: failed save preserves both original files");
+		mp::PlaybackStore after_failure;
+		after_failure.set_storage_path(bak_storage);
+		check(after_failure.load() && after_failure.history(0).size() == mp::PlaybackStore::kMaxHistory,
+			"backup recovery: freshly launched store can still recover after the failed save");
 	}
+#endif
+	const auto restored_id = recovered.create_playlist("恢复后新增的歌单");
+	check(recovered.save() && read_bytes(backup) == good_backup,
+		"backup recovery: successful repair does not rotate the corrupt primary");
+	mp::PlaybackStore repaired;
+	repaired.set_storage_path(bak_storage);
+	check(repaired.load() && repaired.find_playlist(restored_id),
+		"backup recovery: the repaired primary contains the new playlist");
+	const std::string repaired_main = read_bytes(bak_storage);
+#if defined(_WIN32)
+	{
+		const fs::path tmp = fs::path(bak_storage.u8string() + u8".tmp");
+		const HANDLE held = CreateFileW(tmp.c_str(), GENERIC_READ,
+			FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+		check(held != INVALID_HANDLE_VALUE, "backup rotation: lock primary staging file");
+		if (held != INVALID_HANDLE_VALUE)
+		{
+			check(!repaired.save(), "backup rotation: healthy primary replacement can fail");
+			CloseHandle(held);
+			check(read_bytes(backup) == good_backup && read_bytes(bak_storage) == repaired_main,
+				"backup rotation: healthy source is not published before the primary commits");
+		}
+	}
+	{
+		const HANDLE held = CreateFileW(backup.c_str(), GENERIC_READ,
+			FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+		check(held != INVALID_HANDLE_VALUE, "backup rotation: lock destination backup");
+		if (held != INVALID_HANDLE_VALUE)
+		{
+			repaired.set_theme_index(2);
+			check(repaired.save(), "backup rotation: locked backup does not block primary save");
+			CloseHandle(held);
+			mp::PlaybackStore saved;
+			saved.set_storage_path(bak_storage);
+			check(read_bytes(backup) == good_backup && saved.load() && saved.theme_index() == 2,
+				"backup rotation: replace failure keeps old backup and updates the primary");
+		}
+	}
+#endif
+	const std::string before_rotation = read_bytes(bak_storage);
+	check(!repaired_main.empty() && repaired.save() && read_bytes(backup) == before_rotation,
+		"backup rotation: later save makes the previous healthy primary the backup");
+	for (const char* rejected : { R"({"schema_version":"1"})", R"({"playlists":"not an array"})" })
+	{
+		{
+			std::ofstream out(bak_storage, std::ios::binary);
+			out << rejected;
+		}
+		check(repaired.save() && read_bytes(backup) == before_rotation,
+			"backup rotation: a JSON object with an invalid schema or envelope is not published");
+	}
+	check(fs::remove(bak_storage), "backup recovery: remove synthetic primary fixture");
+	mp::PlaybackStore missing_primary;
+	missing_primary.set_storage_path(bak_storage);
+	check(missing_primary.load() && missing_primary.find_playlist(restored_id) &&
+		missing_primary.save() && read_bytes(backup) == before_rotation,
+		"backup recovery: a missing primary can be recreated without losing the backup");
+
+	// ---- 未来版本拒绝读取，也不能被自动保存覆盖 ----
+	const fs::path future_backup = fs::path(future_storage.u8string() + u8".bak");
+	{
+		std::ofstream out(future_backup, std::ios::binary);
+		out << R"({"schema_version":0,"theme":2})";
+	}
+	const auto old_version_backup = read_bytes(future_backup);
 	mp::PlaybackStore future;
 	future.set_storage_path(future_storage);
-	check(!future.load(), "reject newer schema_version");
+	for (const char* version : { "2", "4294967297", "18446744073709551615" })
+	{
+		{
+			std::ofstream out(future_storage, std::ios::binary);
+			out << R"({"future_song_data":["歌单"],"schema_version":)" << version << '}';
+		}
+		const auto future_bytes = read_bytes(future_storage);
+		check(!future.load() && !future.save(), "reject reading or overwriting a newer schema_version");
+		check(!old_version_backup.empty() && read_bytes(future_backup) == old_version_backup &&
+			!future_bytes.empty() && read_bytes(future_storage) == future_bytes,
+			"backup rotation: both files stay unchanged after a newer schema refuses save");
+	}
 
 	// ---- 随机队列：一轮不重复 / 上一首回退 / 循环 / 结构变化重置 ----
 	mp::PlayQueue q;
@@ -1382,6 +1824,86 @@ int run_store_test()
 			!fifo.peek_next(true, false), "play next: works without a main queue");
 		fifo.clear();
 		check(!fifo.current() && !fifo.peek_next(true, false), "play next: clear all");
+	}
+
+	// 单在途帧试用只接受有效主文件中的明确同意。
+	{
+		const fs::path gpu_storage = fs::absolute("out/store-test-gpu-trial.json");
+		cleanup(gpu_storage);
+		mp::PlaybackStore gpu;
+		gpu.set_storage_path(gpu_storage);
+		{
+			std::ofstream out(gpu_storage, std::ios::binary);
+			out << R"({"schema_version":1})";
+		}
+		check(gpu.load() && !gpu.gpu_single_frame_trial(), "gpu trial: legacy file defaults off");
+		gpu.set_theme_index(1);
+		gpu.set_gpu_single_frame_trial(true);
+		check(gpu.save(), "gpu trial: save enabled");
+		mp::PlaybackStore back;
+		back.set_storage_path(gpu_storage);
+		check(back.load() && back.gpu_single_frame_trial(), "gpu trial: enabled roundtrip");
+		gpu.set_gpu_single_frame_trial(false);
+		check(gpu.save(), "gpu trial: save disabled");
+		check(back.load() && !back.gpu_single_frame_trial(), "gpu trial: disabled roundtrip");
+#if defined(_WIN32)
+		{
+			const fs::path bak = fs::path(gpu_storage.u8string() + u8".bak");
+			const fs::path tmp = fs::path(gpu_storage.u8string() + u8".tmp");
+			// 保留旧备份；允许写临时文件，但阻止它被 rename。
+			const HANDLE old_backup = CreateFileW(bak.c_str(), GENERIC_READ,
+				FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+			const HANDLE pending = CreateFileW(tmp.c_str(), GENERIC_READ,
+				FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+			check(old_backup != INVALID_HANDLE_VALUE && pending != INVALID_HANDLE_VALUE,
+				"gpu trial: lock old backup and pending file");
+			if (old_backup != INVALID_HANDLE_VALUE && pending != INVALID_HANDLE_VALUE)
+			{
+				gpu.set_theme_index(2);
+				check(!gpu.save(), "gpu trial: locked pending file blocks replacement");
+				check(fs::is_regular_file(gpu_storage) && back.load() &&
+					back.theme_index() == 1 && !back.gpu_single_frame_trial(),
+					"gpu trial: a failed replacement preserves the disabled main file");
+			}
+			if (pending != INVALID_HANDLE_VALUE)
+				CloseHandle(pending);
+			if (old_backup != INVALID_HANDLE_VALUE)
+				CloseHandle(old_backup);
+		}
+#endif
+		{
+			std::ofstream out(gpu_storage, std::ios::binary);
+			out << '{';
+		}
+		check(back.load() && back.theme_index() == 1 && !back.gpu_single_frame_trial(),
+			"gpu trial: an enabled backup restores other preferences without authorizing the trial");
+		for (const char* invalid : { "1", "\"true\"", "null" })
+		{
+			{
+				std::ofstream out(gpu_storage, std::ios::binary);
+				out << R"({"schema_version":1,"gpu_single_frame_trial":)" << invalid << '}';
+			}
+			check(back.load() && !back.gpu_single_frame_trial(), "gpu trial: non-boolean defaults off");
+		}
+		for (const char* version : { "\"1\"", "1.5", "4294967297", "0" })
+		{
+			{
+				std::ofstream out(gpu_storage, std::ios::binary);
+				out << R"({"gpu_single_frame_trial":true,"schema_version":)" << version << '}';
+			}
+			back.load();
+			check(!back.gpu_single_frame_trial(), "gpu trial: only the current integer schema authorizes");
+		}
+		for (const char tail : { 'x', '\0' })
+		{
+			{
+				std::ofstream out(gpu_storage, std::ios::binary);
+				out << R"({"schema_version":1,"gpu_single_frame_trial":true})" << tail;
+			}
+			check(back.load() && back.theme_index() == 1 && !back.gpu_single_frame_trial(),
+				"gpu trial: invalid trailing bytes fall back without authorizing");
+		}
+		cleanup(gpu_storage);
 	}
 
 	// 均衡器设置往返：保存 → 新 store 读取 → 字段一致（含越界钳制）。
@@ -1643,7 +2165,7 @@ int run_lyrics_test()
 		check(parsed.lines[1].time_ms == 2500.0 && parsed.lines[1].text == "乱序行",
 			"out-of-order lines are sorted");
 		check(parsed.lines[2].time_ms == 5000.0 && parsed.lines[2].text == "第二句",
-			"word-level tags are stripped");
+			"inline timestamps do not leak into text");
 		check(parsed.lines[3].text.empty(), "instrumental blank line preserved");
 		check(parsed.lines[4].time_ms == 30500.0, "second timestamp of one line");
 	}
@@ -1652,6 +2174,66 @@ int run_lyrics_test()
 		"line_at holds until next timestamp");
 	check(parsed.line_at(2500.0) == 1, "line_at advances on exact timestamp");
 	check(parsed.line_at(999999.0) == 4, "line_at clamps to last line");
+
+	const auto a2 = ml::parse_lrc(
+		"[00:01][00:11]<00:01.500>中<00:02.000>ab<00:08.000>文<00:09.000>\n"
+		"[00:01]译文\n[00:01]中ab文\n[offset:1000]\n");
+	check(a2.lines.size() == 3 && a2.highlight_at(1000.0) == 0,
+		"prefer word timing over translation and nonadjacent duplicate");
+	if (a2.lines.size() == 3)
+	{
+		const auto& first = a2.lines[0];
+		const auto& repeat = a2.lines[2];
+		check(first.spans.size() == 3 && repeat.spans.size() == 3 &&
+			first.spans[0].end_byte == 3 && first.spans[1].end_byte == 5 &&
+			first.spans[2].end_byte == 8 && first.spans[2].end_ms == 8000.0 &&
+			repeat.spans[0].start_ms == 10500.0 && repeat.spans[2].end_ms == 18000.0,
+			"UTF-8 boundaries, global offset and repeated line shift");
+		const auto before = first.progress_at(499.0, 10000.0);
+		const auto fast = first.progress_at(750.0, 10000.0);
+		const auto slow = first.progress_at(4000.0, 10000.0);
+		const auto finished = first.progress_at(9500.0, 10000.0);
+		const auto backward = first.progress_at(750.0, 10000.0);
+		check(before.fraction == 0.0f && fast.begin_byte == 0 && fast.end_byte == 3 &&
+			fast.fraction == 0.5f && slow.begin_byte == 3 && slow.end_byte == 5 &&
+			slow.fraction == 0.5f && finished.fraction == 1.0f &&
+			backward.end_byte == fast.end_byte && backward.fraction == fast.fraction,
+			"hold before first word, uneven durations, explicit end, and backwards seek");
+	}
+	const auto fallbacks = ml::parse_lrc(
+		"[00:01]A<00:03>B\n[00:03]\n"
+		"[00:04]面<00:04.250>包   \n[00:08]C<00:08:50>D\n"
+		"[00:09]<00:09.500>坏<00:09.100>序\n[offset:-125]\n");
+	check(fallbacks.lines.size() == 5 && fallbacks.lines[0].spans.empty() &&
+		fallbacks.lines[1].text.empty() && fallbacks.lines[2].spans.size() == 2 &&
+		fallbacks.lines[2].spans.back().end_ms == 8125.0 &&
+		fallbacks.lines[3].text == "CD" && fallbacks.lines[3].spans.empty() &&
+		fallbacks.lines[4].text == "坏序" && fallbacks.lines[4].spans.empty(),
+		"implicit end uses shared next row (including blanks); legacy colon and bad order stay line-only");
+	std::string dense = "[00:01]";
+	for (int i = 0; i < 257; ++i)
+		dense += "<00:01.00>A";
+	const auto dense_lyrics = ml::parse_lrc(dense);
+	check(dense_lyrics.lines.size() == 1 && dense_lyrics.lines[0].text.size() == 257 &&
+		dense_lyrics.lines[0].spans.empty(), "excessive span count preserves the lyric text");
+	std::string exact = "[00:01] ";
+	for (int i = 0; i < 256; ++i)
+		exact += "<00:01.00>A";
+	const auto exact_lyrics = ml::parse_lrc(exact + " ");
+	check(exact_lyrics.lines.size() == 1 && exact_lyrics.lines[0].spans.size() == 256,
+		"trimmed span budget excludes exterior whitespace");
+	const auto rendering_cases = ml::parse_lrc(
+		"[00:01]<00:01>A<00:04>B\n[00:01]<00:01>A<00:02>B<00:03>\n[00:03]\n"
+		"[00:04]A < B <00:05>C<3: chorus><00:06>\n"
+		"[00:07]<00:07>A<00:08>B<00:09\n"
+		"[00:10]<00:10>\xE4<00:11>\xB8\xAD<00:12>\n"
+		"[00:13]<00:13>שלום <00:14>עולם<00:15>\n");
+	check(rendering_cases.lines.size() == 6 && rendering_cases.lines[0].spans.size() == 2 &&
+		rendering_cases.lines[0].spans.back().start_ms == 2000.0 &&
+		rendering_cases.lines[2].text == "A < B C<3: chorus>" && rendering_cases.lines[2].spans.size() == 2 &&
+		rendering_cases.lines[3].spans.empty() && rendering_cases.lines[4].text == "中" &&
+		rendering_cases.lines[4].spans.empty() && rendering_cases.lines[5].rtl,
+		"validate before dedup, parse past literal brackets, reject truncated or split UTF-8 timings, detect RTL");
 
 	const ml::Lyrics frac = ml::parse_lrc("[01:02:50]百分秒\n[01:03.125]毫秒\n");
 	check(frac.lines.size() == 2 && frac.lines[0].time_ms == 62500.0 &&
@@ -1708,7 +2290,7 @@ int run_lyrics_test()
 			wav.ID3v2Tag()->addFrame(frame);
 			return wav.save();
 		};
-		check(write_tagged_wav(audio, "[offset:+100]\n[00:03.50]内嵌第一行\r\n"
+		check(write_tagged_wav(audio, "[offset:+100]\n[00:03.50]<00:03.50>内嵌<00:04.25>第一行<00:05.25>\r\n"
 			"[00:06.00]内嵌第二行", ""), "write timed USLT fixture");
 		{
 			std::ofstream out(sidecar, std::ios::binary);
@@ -1725,6 +2307,7 @@ int run_lyrics_test()
 			check(lyrics.embedded && lyrics.source.empty() && lyrics.plain_lines.empty() &&
 				lyrics.lines.size() == 2 && lyrics.lines[0].text == "内嵌第一行" &&
 				lyrics.lines[1].text == "内嵌第二行" && lyrics.lines[0].time_ms == 3400.0 &&
+				lyrics.lines[0].spans.size() == 2 && lyrics.lines[0].spans.back().end_ms == 5150.0 &&
 				lyrics.line_at(3500.0) == 0, what);
 		};
 		{
@@ -1752,6 +2335,159 @@ int run_lyrics_test()
 		fs::remove(sidecar, e);
 		check_embedded("missing sidecar falls back to timed USLT");
 
+		// 用独立的 zlib 编码器生成 krc1 夹具；应用的读取路径只接收实际文件字节。
+		const auto krc_path = media / "Lyrics" / fs::path(u8"测试曲目.Krc");
+		const auto write_bytes = [](const fs::path& path, std::string_view bytes) {
+			std::ofstream out(path, std::ios::binary);
+			out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+			return out.good();
+		};
+		const auto encode_krc = [](std::string_view text, int level = Z_BEST_COMPRESSION) {
+			static constexpr unsigned char mask[] = {
+				64, 71, 97, 119, 94, 50, 116, 71, 81, 54, 49, 45, 206, 210, 110, 105
+			};
+			const auto input_size = static_cast<uLong>(text.size());
+			uLongf size = compressBound(input_size);
+			std::string bytes(size + 4, '\0');
+			bytes.replace(0, 4, "krc1");
+			auto* payload = reinterpret_cast<unsigned char*>(bytes.data() + 4);
+			if (compress2(payload, &size, reinterpret_cast<const Bytef*>(text.data()),
+				input_size, level) != Z_OK)
+				return std::string{};
+			for (std::size_t i = 0; i < size; ++i)
+				payload[i] ^= mask[i % sizeof(mask)];
+			bytes.resize(size + 4);
+			return bytes;
+		};
+		const auto krc = encode_krc("\xEF\xBB\xBF[ti:KRC 时间轴]\r\n[language:ignored]\n"
+			"[offset:+100]\n[5200,800]提示\n"
+			"[1600,1900]<0,200,0>中<800,300,-1>文<1300,700,0>AB\n"
+			"[4100,1000]<0,800,0>坏<300,400,0>轨\n");
+		auto main_krc_path = sidecar;
+		main_krc_path.replace_extension(".krc");
+		check(!krc.empty() && write_bytes(krc_path, krc) &&
+			write_bytes(main_krc_path, "krc1bad") &&
+			write_bytes(sidecar, "[00:01]<00:01>整行标签\n[00:09]普通 LRC") &&
+			write_bytes(alternative, "[00:01]<00:01>子目录 A2<00:02>"),
+			"write competing candidates and a corrupt first KRC");
+		const auto timed_krc = ml::load_lyrics(audio_utf8);
+		check(!timed_krc.source.empty() &&
+			fs::equivalent(ml::path_from_utf8(timed_krc.source), krc_path, e) &&
+			!timed_krc.embedded && timed_krc.title == "KRC 时间轴" &&
+			timed_krc.lines.size() == 3 && timed_krc.lines[0].text == "中文AB" &&
+			timed_krc.lines[1].text == "坏轨" && timed_krc.lines[1].spans.empty() &&
+			timed_krc.lines[2].text == "提示",
+			"valid alternate KRC beats the first line-timed LRC without reselecting the later A2");
+		if (!timed_krc.lines.empty() && timed_krc.lines[0].spans.size() == 3)
+		{
+			const auto& line = timed_krc.lines[0];
+			const auto gap = line.progress_at(2000.0, 4000.0);
+			const auto word = line.progress_at(2450.0, 4000.0);
+			check(line.time_ms == 1500.0 && gap.end_byte == 3 && gap.fraction == 1.0f &&
+				word.begin_byte == 3 && word.end_byte == 6 && word.fraction == 0.5f &&
+				line.spans.back().end_ms == 3500.0,
+				"KRC offset, UTF-8 boundaries, true word duration, and hold during gap");
+		}
+		else
+			check(false, "KRC retains three timed words");
+		check(write_bytes(sidecar, "[00:01]<00:01>A2 优先<00:02>"), "write enhanced LRC");
+		const auto enhanced = ml::load_lyrics(audio_utf8);
+		check(enhanced.source == ml::path_to_utf8(sidecar) && enhanced.lines.size() == 1 &&
+			enhanced.lines[0].text == "A2 优先" && !enhanced.lines[0].spans.empty(),
+			"an existing enhanced LRC keeps precedence over KRC");
+		check(write_bytes(sidecar, "[00:01]普通回退") &&
+			write_bytes(krc_path, std::string_view(krc).substr(0, krc.size() - 1)),
+			"truncate KRC");
+		const auto fallback_krc = ml::load_lyrics(audio_utf8);
+		check(fallback_krc.source == ml::path_to_utf8(sidecar) && fallback_krc.lines.size() == 1 &&
+			fallback_krc.lines[0].text == "普通回退", "truncated KRC falls back to standard LRC");
+		fs::remove(sidecar, e);
+		fs::remove(alternative, e);
+		fs::remove(main_krc_path, e);
+		const auto max_text = std::string("[1600,200]<0,200,0>A\n[language:");
+		const auto exact_text = max_text + std::string(1024 * 1024 - max_text.size() - 1, 'x') + "]";
+		check(write_bytes(krc_path, encode_krc(exact_text)), "write one MiB of expanded KRC");
+		const auto accepted_size = ml::load_lyrics(audio_utf8);
+		check(!accepted_size.source.empty() && accepted_size.lines.size() == 1 &&
+			accepted_size.lines[0].text == "A" && accepted_size.lines[0].spans.size() == 1 &&
+			accepted_size.lines[0].spans[0].start_ms == 1600.0 &&
+			accepted_size.lines[0].spans[0].end_ms == 1800.0, "one MiB of expanded KRC is accepted");
+		auto bad_checksum = krc;
+		bad_checksum.back() ^= 1;
+		const auto over_file_budget = encode_krc(exact_text, Z_NO_COMPRESSION);
+		check(over_file_budget.size() > 1024 * 1024, "valid KRC stream too large on disk");
+		for (const auto& rejected : {
+			krc + '\0', krc + krc.substr(4), bad_checksum, std::string("krc2") + krc.substr(4),
+			std::string("[1600,200]<0,200,0>plain KRC"),
+			encode_krc("[1600,200]<0,200,0>A\xFF"), encode_krc("[1600,200]no word timings"),
+			encode_krc(std::string("[1600,200]<0,200,0>A") + '\0'),
+			encode_krc("[1600,200]<0,0,0>A"),
+			encode_krc("[1000,300]<0,100,0>A<-1,100,0>B<200,100,0>C"),
+			encode_krc("[1000,300]<0,100,0>A<100,x,0>B<200,100,0>C"),
+			encode_krc(exact_text + "\n"), over_file_budget })
+		{
+			check(write_bytes(krc_path, rejected), "write rejected KRC fixture");
+			check_embedded("invalid, unsupported, or over-limit KRC falls back to embedded lyrics");
+		}
+		check(write_bytes(krc_path, encode_krc(
+			"[offset:-20]\n[4294967296,10]<0,10,0>溢出行\n"
+			"[5,10]<2,2,+0>🎵<4,7,0>B\n"
+			"[20,20]<0,100>普通<3<合唱><5,5,0>一行\n"
+			"[4294967295,1]<4294967295,20,0>极限")), "write KRC edge timing values");
+		const auto krc_edge = ml::load_lyrics(audio_utf8);
+		check(krc_edge.lines.size() == 3 && krc_edge.lines[0].time_ms == 25.0 &&
+			krc_edge.lines[0].spans.size() == 2 && krc_edge.lines[0].spans[0].end_byte == 4 &&
+			krc_edge.lines[0].spans[0].start_ms == 27.0 &&
+			krc_edge.lines[0].spans.back().end_ms == 36.0 &&
+			krc_edge.lines[1].spans.empty() && krc_edge.lines[1].text == "普通<3<合唱>一行" &&
+			krc_edge.lines[2].spans.size() == 1 &&
+			krc_edge.lines[2].spans[0].end_ms == 8589934630.0,
+			"KRC timing boundaries: negative offset, signed flag, adjacent spans, line overrun, and wide sum");
+		std::string words_256;
+		for (int i = 0; i < 256; ++i)
+			words_256 += "<" + std::to_string(i) + ",1,0>A";
+		const auto write_krc = [&](std::string_view text) { return write_bytes(krc_path, encode_krc(text)); };
+		const std::string zero = "[1000,200]<0,0,0>A\n";
+		const std::string positive = "[1000,200]<0,200,0>A\n";
+		for (const auto& dupe : {zero + positive, positive + zero})
+		{
+			check(write_krc(dupe + "[1400,300]<0,100,0>A<-1,100,0>B<200,100,0>C\n"
+				"[1900,300]<0,100,0>A<100,x,0>B<200,100,0>C"), "write duplicate and malformed KRC rows");
+			const auto recovered = ml::load_lyrics(audio_utf8);
+			check(recovered.lines.size() == 3 && recovered.lines[0].spans.size() == 1 &&
+				recovered.lines[0].spans[0].end_ms == 1200.0 &&
+				recovered.lines[1].spans.empty() && recovered.lines[1].text == "ABC" &&
+				recovered.lines[2].spans.empty() && recovered.lines[2].text == "ABC",
+				"positive duplicate wins regardless of order; malformed numeric tags do not leak");
+		}
+		check(write_krc("[1,10]<0,10,0>A\n[20,1]<0,1,0>" + std::string(4096, 'X') +
+			"\n[30,1]<0,1,0>" + std::string(4097, 'Y') + "\n[40,256]" + words_256 +
+			"\n[400,257]" + words_256 + "<256,1,0>Z"), "write KRC per-line limits");
+		const auto krc_limits = ml::load_lyrics(audio_utf8);
+		check(krc_limits.lines.size() == 5 && krc_limits.lines[1].spans.size() == 1 &&
+			krc_limits.lines[2].spans.empty() && krc_limits.lines[2].text.size() == 4097 &&
+			krc_limits.lines[3].spans.size() == 256 && krc_limits.lines[4].spans.empty() &&
+			krc_limits.lines[4].text.size() == 257, "KRC per-line span and UTF-8 byte caps preserve text");
+		std::string whole_track;
+		for (int i = 0; i < 128; ++i)
+			whole_track += "[" + std::to_string(i * 256) + ",256]" + words_256 + "\n";
+		check(write_krc(whole_track + "[40000,1]<0,1,0>余"), "write KRC total span limit");
+		const auto krc_total = ml::load_lyrics(audio_utf8);
+		check(krc_total.lines.size() == 129 && krc_total.lines[127].spans.size() == 256 &&
+			krc_total.lines.back().spans.empty() && krc_total.lines.back().text == "余",
+			"KRC total span cap preserves the following row text");
+		std::string many_rows("[0,10]<0,10,0>A\n");
+		for (int i = 1; i < 4096; ++i)
+			many_rows += "[10,1]x\n";
+		check(write_krc(many_rows), "write a KRC with 4096 timed rows");
+		const auto accepted_rows = ml::load_lyrics(audio_utf8);
+		check(!accepted_rows.source.empty() && accepted_rows.lines.size() == 2 &&
+			accepted_rows.lines[0].text == "A" && accepted_rows.lines[0].spans.size() == 1 &&
+			accepted_rows.lines[0].spans[0].end_ms == 10.0, "KRC accepts the line count limit (before dedup)");
+		check(write_krc(many_rows + "[10,1]x\n"), "write one excess timed row");
+		check_embedded("one excess timed row rejects the KRC");
+		fs::remove(krc_path, e);
+
 		const fs::path plain = media / fs::path(u8"纯文本曲目.wav");
 		check(write_tagged_wav(plain, "开头\r\n\r\n第二段\r收尾\n", "verse"),
 			"write described USLT fixture");
@@ -1762,7 +2498,7 @@ int run_lyrics_test()
 			"described USLT preserves verse breaks without a timeline");
 
 		const fs::path mixed = media / "mixed.wav";
-		check(write_tagged_wav(mixed, "[00:00.00]有时间的行\n没有时间的行", ""),
+		check(write_tagged_wav(mixed, "[ar:歌手][00:00.00]<00:00.00>有时间的行\n没有时间的行", ""),
 			"write partially timed USLT fixture");
 		const auto mixed_words = ml::load_lyrics(ml::path_to_utf8(mixed));
 		check(mixed_words.embedded && mixed_words.lines.empty() &&
@@ -1900,6 +2636,78 @@ int run_spectrum_test()
 	return ok ? 0 : 1;
 }
 
+int run_waveform_test()
+{
+	namespace fs = std::filesystem;
+	using namespace music::audio;
+	const auto dir = fs::absolute("out/waveform-test");
+	std::error_code ec;
+	fs::create_directories(dir, ec);
+	const auto pattern = dir / L"双声道.wav";
+	const auto short_file = dir / "short.wav";
+	const auto damaged = dir / "damaged.wav";
+	constexpr int rate = 8000;
+	constexpr unsigned frames = 10'003;
+	constexpr double duration = frames * 1000.0 / rate;
+	const auto write_pattern = [&](const fs::path& path) {
+		return write_pcm16_wav_frames(path, rate, 2, frames, [](unsigned i, unsigned channel) {
+			if (i >= frames / 4 && i < frames / 2 && channel == 1)
+				return -24576;
+			if (i >= frames / 2 && i < frames * 3 / 4 && channel == 0)
+				return 8192;
+			return 0;
+		});
+	};
+	if (ec || !write_pattern(pattern) || !write_pattern(damaged) ||
+		!write_pcm16_wav_frames(short_file, rate, 1, 3, [](unsigned i, unsigned) {
+			return i == 1 ? 16384 : 0;
+		}))
+	{
+		std::printf("[waveform-test] cannot write fixtures\n");
+		return 1;
+	}
+	fs::resize_file(damaged, 44 + 400, ec);
+	if (ec)
+		return 1;
+
+	bool ok = true;
+	const auto check = [&ok](bool condition, const char* message) {
+		if (!condition)
+		{
+			std::printf("[waveform-test] FAIL: %s\n", message);
+			ok = false;
+		}
+	};
+	const auto peaks = build_waveform(pattern, duration);
+	check(peaks.size() == 1024 && peaks[128] == 0.0f && peaks[384] == 0.75f &&
+		peaks[640] == 0.25f && peaks[896] == 0.0f, "time bins include both stereo channels");
+	const auto short_peaks = build_waveform(short_file, 3 * 1000.0 / rate);
+	check(short_peaks == Waveform{0.0f, 0.5f, 0.0f}, "short file keeps one bin per frame");
+	Decoder truncated;
+	check(truncated.open(damaged) && truncated.duration_ms() > 0.0 &&
+		build_waveform(damaged, truncated.duration_ms()).empty(), "truncated WAV falls back even at the playable duration");
+	check(build_waveform(pattern, 3'600'001).empty(), "over-budget duration is not decoded");
+	std::stop_source stop;
+	stop.request_stop();
+	check(build_waveform(pattern, duration, stop.get_token()).empty(), "cancelled work yields no result");
+
+	WaveformPreview preview;
+	preview.update(1, music::library::path_to_utf8(pattern), duration);
+	const auto next = music::library::path_to_utf8(short_file);
+	const auto deadline = std::chrono::steady_clock::now() + 5s;
+	do
+	{
+		preview.update(2, next, 3 * 1000.0 / rate);
+		if (preview.peaks().empty())
+			std::this_thread::sleep_for(2ms);
+	} while (preview.peaks().empty() && std::chrono::steady_clock::now() < deadline);
+	check(preview.peaks() == short_peaks && !short_peaks.empty(), "obsolete job is discarded on switch");
+	preview.cancel();
+	check(preview.peaks().empty(), "cancelling clears the visible result");
+	std::printf("[waveform-test] %s\n", ok ? "ok" : "FAILED");
+	return ok ? 0 : 1;
+}
+
 // 发布版为 WINDOWS 子系统（无控制台）：从终端启动时 attach 父控制台，
 // 自测参数在场但没有可用的父控制台时分配新控制台——两条路径的测试
 // 输出都可见。返回是否有可用控制台（stdout/stderr 已重开）。
@@ -1999,6 +2807,7 @@ int run_player(const std::vector<std::string>& args)
 	bool gapless_test = false;
 	bool lyrics_test = false;
 	bool spectrum_test = false;
+	bool waveform_test = false;
 	bool crash_test = false;
 	int smoke_frames = 120;
 	const char* audio_test_file = nullptr;
@@ -2021,6 +2830,8 @@ int run_player(const std::vector<std::string>& args)
 			lyrics_test = true;
 		else if (arg == "--spectrum-test")
 			spectrum_test = true;
+		else if (arg == "--waveform-test")
+			waveform_test = true;
 		else if (arg == "--crash-test")
 			crash_test = true;
 		else if (arg == "--frames" && i + 1 < args.size())
@@ -2040,7 +2851,7 @@ int run_player(const std::vector<std::string>& args)
 	// 都会弹出一个控制台窗口。
 	const bool console_test_mode =
 		smoke_test || store_test || dsp_test || crossfade_test ||
-		gapless_test || lyrics_test || spectrum_test || crash_test;
+		gapless_test || lyrics_test || spectrum_test || waveform_test || crash_test;
 	ensure_console(console_test_mode);
 
 	if (crash_test)
@@ -2060,6 +2871,8 @@ int run_player(const std::vector<std::string>& args)
 		return run_lyrics_test();
 	if (spectrum_test)
 		return run_spectrum_test();
+	if (waveform_test)
+		return run_waveform_test();
 	if (store_test)
 		return run_store_test();
 	if (dsp_test)

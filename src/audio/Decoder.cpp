@@ -4,7 +4,9 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 
@@ -52,6 +54,10 @@
 namespace music::audio {
 namespace {
 
+constexpr std::size_t kPreviewOpusOpenBytes = 4 << 20;
+constexpr std::size_t kPreviewFlacAllocBytes = 4 << 20;
+constexpr auto kUnlimitedRead = (std::numeric_limits<std::size_t>::max)();
+
 // OGG 句柄：stb_vorbis 以 close_on_free=0 打开，FILE* 由 Decoder 自己持有并释放，
 // 避免「打开失败时谁负责 fclose」的歧义。
 struct OggHandle {
@@ -65,6 +71,8 @@ struct OggHandle {
 struct OpusStream {
 	FILE* file = nullptr;
 	bool closed = false;
+	std::size_t budget = kUnlimitedRead;
+	std::stop_token stop;
 };
 
 struct OpusHandle {
@@ -86,7 +94,12 @@ int opus_stream_read(void* stream, unsigned char* ptr, int nbytes)
 	auto* st = static_cast<OpusStream*>(stream);
 	if (!st || !st->file || nbytes <= 0)
 		return 0;
-	const std::size_t got = std::fread(ptr, 1, static_cast<std::size_t>(nbytes), st->file);
+	if (st->budget == 0 || st->stop.stop_requested())
+		return -1;
+	const auto size = std::min(st->budget, static_cast<std::size_t>(nbytes));
+	const std::size_t got = std::fread(ptr, 1, size, st->file);
+	if (st->budget != kUnlimitedRead)
+		st->budget -= got;
 	if (got == 0 && std::ferror(st->file))
 		return -1;
 	return static_cast<int>(got);
@@ -95,7 +108,7 @@ int opus_stream_read(void* stream, unsigned char* ptr, int nbytes)
 int opus_stream_seek(void* stream, opus_int64 offset, int whence)
 {
 	auto* st = static_cast<OpusStream*>(stream);
-	if (!st || !st->file)
+	if (!st || !st->file || st->stop.stop_requested())
 		return -1;
 #if defined(_WIN32)
 	return _fseeki64(st->file, offset, whence) == 0 ? 0 : -1;
@@ -165,13 +178,39 @@ void set_error(std::string* error, std::string message)
 		*error = std::move(message);
 }
 
-bool init_wav(drwav* wav, const std::filesystem::path& path)
+struct WavDataChunk {
+	bool found = false;
+	drwav_uint64 declared = 0;
+};
+
+drwav_uint64 record_wav_size(void* user, drwav_read_proc, drwav_seek_proc, void*,
+	const drwav_chunk_header* chunk, drwav_container container, const drwav_fmt*)
 {
+	const bool data = ((container == drwav_container_riff || container == drwav_container_rifx) &&
+		std::memcmp(chunk->id.fourcc, "data", 4) == 0) ||
+		(container == drwav_container_w64 && std::memcmp(chunk->id.guid, drwavGUID_W64_DATA, 16) == 0);
+	if (data)
+		*static_cast<WavDataChunk*>(user) = {true, chunk->sizeInBytes};
+	return 0;
+}
+
+bool init_wav(drwav* wav, const std::filesystem::path& path, bool preview)
+{
+	WavDataChunk data;
+	const auto chunk = preview ? record_wav_size : nullptr;
 #if defined(_WIN32)
-	return drwav_init_file_w(wav, path.c_str(), nullptr) != 0;
+	if (!drwav_init_file_ex_w(wav, path.c_str(), chunk, &data, 0, nullptr))
 #else
-	return drwav_init_file(wav, path.c_str(), nullptr) != 0;
+	if (!drwav_init_file_ex(wav, path.c_str(), chunk, &data, 0, nullptr))
 #endif
+		return false;
+	// dr_wav 容许声明的 data 超过 EOF。播放仍可用实际数据，波形不补画。
+	if (preview && (!data.found || data.declared != wav->dataChunkDataSize))
+	{
+		drwav_uninit(wav);
+		return false;
+	}
+	return true;
 }
 
 bool init_mp3(drmp3* mp3, const std::filesystem::path& path)
@@ -183,12 +222,21 @@ bool init_mp3(drmp3* mp3, const std::filesystem::path& path)
 #endif
 }
 
-drflac* open_flac(const std::filesystem::path& path)
+drflac* open_flac(const std::filesystem::path& path, bool preview)
 {
+	// dr_flac 会将可选的 seek table 并入主分配；波形顺序读取不需要大表。
+	static const drflac_allocation_callbacks limit{
+		nullptr,
+		[](std::size_t size, void*) -> void* {
+			return size <= kPreviewFlacAllocBytes ? std::malloc(size) : nullptr;
+		},
+		nullptr,
+		[](void* buffer, void*) { std::free(buffer); }
+	};
 #if defined(_WIN32)
-	return drflac_open_file_w(path.c_str(), nullptr);
+	return drflac_open_file_w(path.c_str(), preview ? &limit : nullptr);
 #else
-	return drflac_open_file(path.c_str(), nullptr);
+	return drflac_open_file(path.c_str(), preview ? &limit : nullptr);
 #endif
 }
 
@@ -239,8 +287,21 @@ Decoder::~Decoder()
 
 bool Decoder::open(const std::filesystem::path& path, std::string* error)
 {
+	return open_impl(path, error, 0.0, {});
+}
+
+bool Decoder::open_for_waveform(const std::filesystem::path& path, double duration_ms, std::stop_token stop)
+{
+	if (!(duration_ms > 0.0 && duration_ms <= 3'600'000.0))
+		return false;
+	return open_impl(path, nullptr, duration_ms, std::move(stop));
+}
+
+bool Decoder::open_impl(const std::filesystem::path& path, std::string* error, double preview_ms, std::stop_token stop)
+{
 	close();
 
+	const bool preview = preview_ms > 0.0;
 	const std::string ext = lower_extension(path);
 	if (ext.empty())
 	{
@@ -251,7 +312,7 @@ bool Decoder::open(const std::filesystem::path& path, std::string* error)
 	if (ext == ".wav")
 	{
 		auto* wav = new drwav{};
-		if (!init_wav(wav, path))
+		if (!init_wav(wav, path, preview))
 		{
 			delete wav;
 			set_error(error, "无法解析 WAV 文件");
@@ -280,15 +341,19 @@ bool Decoder::open(const std::filesystem::path& path, std::string* error)
 		// 两者为 0。total_frames 扣除两段，引擎帧域即「真实音频」域。
 		start_trim_ = mp3->delayInPCMFrames;
 		end_trim_ = mp3->paddingInPCMFrames;
-		total_raw_ = drmp3_get_pcm_frame_count(mp3);
 		const std::uint64_t trims = start_trim_ + end_trim_;
+		// 无 Xing/Info 帧数时这个调用会完整扫曲。波形已从播放得到帧数，
+		// 由实际读出的 PCM 验证该长度；不在不可取消的 open 中再扫一遍。
+		total_raw_ = preview && mp3->totalPCMFrameCount == DRMP3_UINT64_MAX
+			? static_cast<std::uint64_t>(std::llround(preview_ms * sample_rate_ / 1000.0)) + trims
+			: drmp3_get_pcm_frame_count(mp3);
 		total_frames_ = total_raw_ > trims ? total_raw_ - trims : total_raw_;
 		trim_skip_ = start_trim_;
 		raw_pos_ = 0;
 	}
 	else if (ext == ".flac")
 	{
-		drflac* flac = open_flac(path);
+		drflac* flac = open_flac(path, preview);
 		if (!flac)
 		{
 			set_error(error, "无法解析 FLAC 文件");
@@ -302,6 +367,9 @@ bool Decoder::open(const std::filesystem::path& path, std::string* error)
 	}
 	else if (ext == ".m4a" || ext == ".wma")
 	{
+		// MF 的帧数来自估计时长，read_stereo 也不保留包尾；不打开第二个 SourceReader。
+		if (preview)
+			return false;
 		// WMA 同样走 Media Foundation：系统自带媒体源与解码器，与 M4A
 		// 共用一条 SourceReader 路径。AIFF 没有内置 MF 媒体源（实测
 		// SourceResolver 直接失败），未收录。
@@ -313,9 +381,11 @@ bool Decoder::open(const std::filesystem::path& path, std::string* error)
 		// .ogg 里也可能装的是 Opus（不少编码器与下载源就这么命名），
 		// 先按 Vorbis 试，失败再换 opusfile；.opus 直接走 opusfile。
 		bool opened = false;
-		if (ext != ".opus")
+		// Vorbis 的 stdio 路径没有读取预算，标签按声明长度分配；
+		// 不在波形任务中重复解析，只试支持限额读取的 Opus。
+		if (!preview && ext != ".opus")
 			opened = open_vorbis(path, error);
-		if (!opened && !open_opus(path, error))
+		if (!opened && !open_opus(path, error, preview, std::move(stop)))
 		{
 			if (ext != ".opus")
 				set_error(error, "无法解析 OGG 文件：既不是 Vorbis 也不是 Opus");
@@ -371,9 +441,12 @@ bool Decoder::open_vorbis(const std::filesystem::path& path, std::string* error)
 	return true;
 }
 
-bool Decoder::open_opus(const std::filesystem::path& path, std::string* error)
+bool Decoder::open_opus(const std::filesystem::path& path, std::string* error, bool preview, std::stop_token stop)
 {
 	auto* stream = new OpusStream{};
+	if (preview)
+		stream->budget = kPreviewOpusOpenBytes;
+	stream->stop = std::move(stop);
 	stream->file = open_binary_file(path);
 	if (!stream->file)
 	{
@@ -394,6 +467,7 @@ bool Decoder::open_opus(const std::filesystem::path& path, std::string* error)
 		set_error(error, "不是 Opus 流（错误码 " + std::to_string(opus_error) + "）");
 		return false;
 	}
+	stream->budget = kUnlimitedRead;
 
 	kind_ = Kind::Opus;
 	file_ = new OpusHandle{ of, stream };
