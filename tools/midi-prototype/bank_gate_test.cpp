@@ -3,6 +3,16 @@
 #include <iostream>
 #include <limits>
 
+namespace midi_proto {
+struct BankSnapshotTestAccess {
+    static auto inspect(bank_gate::Bytes bytes, BankSource source)
+    {
+        // Test the actual post-authentication dispatch without changing a pinned hash.
+        return BankSnapshot::inspect(bytes, source);
+    }
+};
+}
+
 namespace {
 using namespace midi_proto;
 using Buffer = std::vector<std::uint8_t>;
@@ -109,6 +119,14 @@ void check_policy()
     b = pcm_specimen(161, false);
     put16(b, payload(b, "shdr") + 44, 0); // not a recognized PCM sample type
     reject(b, "RAM PCM");
+    check(BankSnapshotTestAccess::inspect(b, BankSource::shipped_sf3).samples.count == 322,
+        "SF3 witness control did not observe the sample chunk");
+    try {
+        (void)BankSnapshotTestAccess::inspect(b, BankSource::prototype_gervill);
+        throw std::runtime_error("Gervill skipped PCM validation after authentication");
+    } catch (const BankRejected& error) {
+        check(std::string_view(error.what()).contains("RAM PCM"), "Unexpected Gervill PCM gate rejection");
+    }
     b = pcm_specimen(160, false);
     put32(b, payload(b, "shdr") + 24, 161);
     reject(b, "sample or loop");
@@ -158,15 +176,17 @@ void check_callbacks(const std::filesystem::path& known_sf2)
     check(token != next.token() && !BankReadScope::open(token.c_str()), "Reused snapshot token");
 }
 
-void check_load_fallback(const std::filesystem::path& user, const std::filesystem::path& shipped)
+void check_load_fallback(const std::filesystem::path& user, const std::filesystem::path& fallback,
+    BankSource fallback_source)
 {
     const Sequence seq{{{0, 0x90, 60, 96}}, 5'500};
     const auto& api = FluidApi::instance();
     unsigned attempts = 0;
     unsigned notices = 0;
-    try_soundfont(user, shipped, [&](const auto& path, BankSource source) {
+    try_soundfont(user, fallback, fallback_source, [&](const auto& path, BankSource source) {
         const bool custom = source == BankSource::user_pcm_sf2;
-        check((attempts++ == 0) == custom && path == (custom ? user : shipped), "Unexpected fallback attempt");
+        check((attempts++ == 0) == custom && path == (custom ? user : fallback) &&
+            source == (custom ? BankSource::user_pcm_sf2 : fallback_source), "Unexpected fallback attempt");
         const BankSnapshot bank(path, source);
         BankReadScope::Evidence io;
         // Exercise the real load-result classification without sending a bad bank to FluidSynth.
@@ -183,8 +203,15 @@ void check_load_fallback(const std::filesystem::path& user, const std::filesyste
     check(attempts == 2 && notices == 1, "Expected one default attempt and one user rejection notice");
 
     attempts = 0;
+    try_soundfont(user, fallback, fallback_source, [&](const auto& path, BankSource source) {
+        ++attempts;
+        check(path == user && source == BankSource::user_pcm_sf2, "Successful custom load attempted fallback");
+    }, [](const BankRejected&) { throw std::runtime_error("Successful custom load reported a rejection"); });
+    check(attempts == 1, "Expected exactly one successful custom attempt");
+
+    attempts = 0;
     try {
-        try_soundfont(user, shipped, [&](const auto&, BankSource source) {
+        try_soundfont(user, fallback, fallback_source, [&](const auto&, BankSource source) {
             ++attempts;
             check(source == BankSource::user_pcm_sf2, "Initialization fault triggered fallback");
             throw std::runtime_error("injected initialization failure");
@@ -200,10 +227,12 @@ void check_load_fallback(const std::filesystem::path& user, const std::filesyste
 int wmain(int argc, wchar_t* argv[])
 {
     try {
-        check(argc == 2 || argc == 3, "Expected midi-bank-gate-test <known-good.sf2> [approved-default.sf3]");
+        check(argc >= 2 && argc <= 4,
+            "Expected midi-bank-gate-test <known-good.sf2> [approved-default.sf3 [approved-gervill.sf2]]");
         check_policy();
         check_callbacks(argv[1]);
-        if (argc == 3) check_load_fallback(argv[1], argv[2]);
+        if (argc >= 3) check_load_fallback(argv[1], argv[2], BankSource::shipped_sf3);
+        if (argc == 4) check_load_fallback(argv[1], argv[3], BankSource::prototype_gervill);
         std::cout << "SoundFont policy and bounded cursor checks passed\n";
         return 0;
     } catch (const std::exception& error) {

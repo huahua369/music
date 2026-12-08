@@ -14,10 +14,11 @@
 
 namespace midi_proto {
 
-enum class BankSource { shipped_sf3, user_pcm_sf2 };
+enum class BankSource { shipped_sf3, prototype_gervill, user_pcm_sf2 };
 
 template <class Attempt, class Notify>
-void try_soundfont(const std::optional<std::filesystem::path>& user, const std::filesystem::path& shipped,
+void try_soundfont(const std::optional<std::filesystem::path>& user,
+    const std::filesystem::path& fallback, BankSource fallback_source,
     Attempt&& attempt, Notify&& notify)
 {
     if (user) {
@@ -28,10 +29,12 @@ void try_soundfont(const std::optional<std::filesystem::path>& user, const std::
             notify(error);
         }
     }
-    attempt(shipped, BankSource::shipped_sf3);
+    attempt(fallback, fallback_source);
 }
 
 class BankSnapshot {
+    friend struct BankSnapshotTestAccess;
+
     const std::vector<std::uint8_t> bytes_;
     const bank_gate::SamplePool pool_;
 
@@ -56,23 +59,29 @@ class BankSnapshot {
                 throw BankRejected("Cannot read complete SoundFont");
         }
 
-        if (source == BankSource::shipped_sf3) {
+        if (source != BankSource::user_pcm_sf2) {
             // MuseScore_General 0.2.0, exact 39,900,972-byte distribution asset.
-            constexpr std::array<std::uint8_t, 32> approved{
+            constexpr std::array<std::uint8_t, 32> musescore{
                 0x5b, 0x85, 0xb6, 0xc2, 0xc6, 0x1d, 0x10, 0xb2, 0xb9, 0x1c, 0xdd, 0xd4, 0x1e, 0xfc, 0xce, 0x7b,
                 0x25, 0xcd, 0x31, 0xc8, 0x27, 0x1d, 0x51, 0x1c, 0x73, 0xaf, 0xaf, 0xbe, 0xf2, 0x0b, 0x6f, 0xa3};
-            std::array<std::uint8_t, approved.size()> digest{};
+            // Gervill Emergency GM, exact 1,878,120-byte locally generated candidate (doc:d29).
+            constexpr std::array<std::uint8_t, 32> gervill{
+                0x7a, 0x20, 0x94, 0x1a, 0xec, 0x86, 0x33, 0x06, 0x45, 0x1d, 0x56, 0x57, 0xf6, 0xfb, 0x75, 0xca,
+                0x04, 0xf1, 0xcf, 0x59, 0xdc, 0x87, 0x1c, 0x22, 0x3a, 0x5c, 0xb7, 0xa8, 0x5f, 0x7c, 0xf2, 0x27};
+            std::array<std::uint8_t, 32> digest{};
             if (BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0, bytes.data(), total, digest.data(),
                     static_cast<ULONG>(digest.size())) != 0)
                 throw std::runtime_error("Cannot compute SoundFont SHA-256");
-            if (digest != approved) throw BankRejected("Default SF3 SHA-256 mismatch");
+            const bool small = source == BankSource::prototype_gervill;
+            if (digest != (small ? gervill : musescore))
+                throw BankRejected(small ? "Gervill candidate SHA-256 mismatch" : "Default SF3 SHA-256 mismatch");
         }
         return bytes;
     }
 
     static bank_gate::SamplePool inspect(bank_gate::Bytes bytes, BankSource source)
     {
-        if (source == BankSource::user_pcm_sf2) return bank_gate::inspect_pcm(bytes);
+        if (source != BankSource::shipped_sf3) return bank_gate::inspect_pcm(bytes);
         // Only inspect these offsets after authentication. Purpose: witness sample I/O.
         auto riff = bank_gate::soundfont(bytes);
         (void)riff.list("INFO");

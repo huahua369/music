@@ -125,12 +125,14 @@ float peak(std::span<const float> data)
     return p;
 }
 
-void verified_render(const fs::path& midi, const fs::path& fallback, const std::optional<fs::path>& user)
+void verified_render(const fs::path& midi, const fs::path& fallback, BankSource fallback_source,
+    const std::optional<fs::path>& user)
 {
     const auto sequence = read_smf(midi);
     require(sequence.end_frame + tail_frames < 30 * sample_rate, "Verified render needs a fixture shorter than 30 seconds");
     const auto attempt = [&](const fs::path& path, BankSource source) {
-        const bool custom = source == BankSource::user_pcm_sf2;
+        const char* bank_name = source == BankSource::user_pcm_sf2 ? "user-pcm" :
+            source == BankSource::prototype_gervill ? "default-gervill" : "default-sf3";
         const auto before = private_bytes();
         const auto start = Clock::now();
         const BankSnapshot bank(path, source); // A refusal here never calls FluidSynth.
@@ -143,14 +145,14 @@ void verified_render(const fs::path& midi, const fs::path& fallback, const std::
         const auto load_ms = elapsed(load);
         const auto loaded = private_bytes();
         const auto pcm = render_reference(render);
-        std::cout << "verified-render: bank=" << (custom ? "user-pcm" : "default-sf3")
+        std::cout << "verified-render: bank=" << bank_name
             << " frames=" << pcm.size() / 2 << " peak=" << peak(pcm)
             << " gate_ms=" << gate_ms << " load_ms=" << load_ms << " snapshot_bytes=" << bank.size()
             << " private_bytes=" << before << '/' << with_snapshot << '/' << loaded
             << " callbacks=" << io.opens << '/' << io.closes
             << " sample_bytes=" << io.sample_bytes << " low_bytes=" << io.low_bytes << '\n';
     };
-    try_soundfont(user, fallback, attempt, [](const BankRejected& error) {
+    try_soundfont(user, fallback, fallback_source, attempt, [](const BankRejected& error) {
         std::cerr << "verified-render: user bank rejected: " << error.what() << "; trying checked default\n";
     });
 }
@@ -802,6 +804,7 @@ int wmain(int argc, wchar_t* argv[])
         if (argc == 1) {
             std::cout << "midi-probe selftest <fixtures> [bank] | bench <long.mid> [bank] | bankcheck <bank>\n"
                          "           verified-render <short.mid> [user.sf2]\n"
+                         "           verified-render-small <short.mid> [user.sf2]\n"
                          "           pcmtest <fixtures> <spool-dir> [bank]\n"
                          "           play <file.mid> [seek-ms [marker-start-ms [bank]]] | wav <file.wav> | parse <file.mid>\n"
                          "           play-cache <file.mid> <spool-dir> <base|first|hit|miss> [seek-ms [bank]]\n";
@@ -816,10 +819,13 @@ int wmain(int argc, wchar_t* argv[])
             std::cout << "end_frame=" << seq.end_frame << " events=" << seq.events.size() << '\n';
             return 0;
         }
-        if (mode == L"verified-render") {
-            require(argc <= 4, "Expected verified-render <short.mid> [user.sf2]");
-            const auto approved = exe_dir() / L"midi-runtime" / L"default.sf3";
-            verified_render(file, approved, argc == 4 ? std::optional<fs::path>(argv[3]) : std::nullopt);
+        if (mode == L"verified-render" || mode == L"verified-render-small") {
+            const bool small = mode == L"verified-render-small";
+            require(argc <= 4, small ? "Expected verified-render-small <short.mid> [user.sf2]" :
+                "Expected verified-render <short.mid> [user.sf2]");
+            const auto approved = bank.parent_path() / (small ? L"gervill.sf2" : L"default.sf3");
+            verified_render(file, approved, small ? BankSource::prototype_gervill : BankSource::shipped_sf3,
+                argc == 4 ? std::optional<fs::path>(argv[3]) : std::nullopt);
             return 0;
         }
         if (mode == L"bankcheck") {
@@ -864,7 +870,10 @@ int wmain(int argc, wchar_t* argv[])
         }
         throw std::runtime_error("Unknown or disabled probe command");
     } catch (const std::exception& error) {
-        std::cerr << "midi-probe: " << error.what() << '\n';
+        std::cerr << "midi-probe: ";
+        if (argc > 1 && std::wstring_view(argv[1]) == L"verified-render-small")
+            std::cerr << "verified-render-small: ";
+        std::cerr << error.what() << '\n';
         return 1;
     }
 }
