@@ -61,4 +61,17 @@
 ## 后续
 
 1. 延迟资产：已从 MIT 的 MuseScore_General 派生 GM-lite，本机冷首播达标；已实现后台预渲染原型，已准备 seek `<0.1 ms`，但严格未准备 far seek 仍未达标。下一步在“分段/检查点状态重建”和“预渲染完成后再允许 seek”之间定策，再在干净机复验两项门槛；Gervill 仅在权利链闭合并按 GPLv2 交付完整对应源码后才重新考虑。
-2. 默认资产定版后再做播放器接入：`src/audio` 的 MIDI 解码器、曲库格式/扫描、队列/UI、设备复用、后台预渲染/seek 回退与 WAV 降级，最后按本决策的发布检查清单打包。
+2. 播放器接入：第一片已完成（见下节）；剩余设备/音色复用、后台预渲染或环形缓存、未准备 seek 门槛与按本决策打包。
+
+## 播放器接入（第一片，2026-12-11）
+
+不改默认音色、不改发布门槛，先打通播放链路：
+
+- `src/audio/MidiFile`：SMF 格式 0/1 解析（PPQN、tempo 表、EOT、轨道名），限制与原型一致（32 MiB、128 轨、100 万事件、4 小时）；只解析，不依赖音源。
+- `src/library/MidiMetadata`：曲库扫描 `.mid/.midi` 时只解析文件，标题取轨道名，时长含 0.5 s 释放尾巴；扫描阶段不加载音色。
+- `src/audio/MidiSynth`：`midi-runtime/libfluidsynth-3.dll` 经 `LoadLibrary` 加载，`music.exe` 导入表不变；`default.sf3` 加载前校验固定 SHA-256。缺 DLL/音色或校验失败只让 MIDI 播放报错，其它格式不受影响。
+- `Decoder`：`open()` 只解析 SMF，`prepare()` 才加载运行时；`AudioEngine` 在锁外调用，交叉淡化/无缝预读的下一首同样先 `prepare()`。
+- UI：文件对话框与拖入白名单加入 `.mid/.midi`；MIDI 不生成波形。
+- 本机验证：`--midi-test`（解析/元数据/运行时渲染）、`--audio-test <mid>`（播放、暂停、seek、自然结束）、删除 `midi-runtime` 后 WAV 正常、`--library-test` 含 MIDI 的扫描/增量/JSON。
+
+已知限制：未准备 seek 仍是精确重放（SF3 为秒级）；向后 seek 会重建 synth 并重读音色，且发生在引擎锁内；播放器尚未接入后台预渲染/环形缓存。两项延迟门槛与发行阻塞状态不变。

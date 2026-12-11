@@ -18,6 +18,7 @@
 #include <SDL3/SDL.h>
 
 #include "library/MetadataReader.h"
+#include "library/MidiMetadata.h"
 #include "library/Track.h"
 #include "storage/StagedJsonBackup.h"
 
@@ -38,6 +39,15 @@ void report_push(std::vector<Track>& rows, std::size_t& truncated, const Track& 
 		++truncated;
 }
 
+// MIDI 走独立元数据路径：只解析 SMF，不触发 FluidSynth 音色加载。
+bool midi_extension(const std::filesystem::path& path)
+{
+	std::string ext = path_to_utf8(path.extension());
+	for (char& c : ext)
+		c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+	return ext == ".mid" || ext == ".midi";
+}
+
 // 一个文件的耗时部分：读标签（TagLib）+ 生成封面缩略图（stb）。
 // 串行/并行两条路径共用，保证两条路径产出的记录完全一致。
 // 线程安全：read_metadata 只碰传入路径，CoverCache 的 key 由
@@ -45,7 +55,7 @@ void report_push(std::vector<Track>& rows, std::size_t& truncated, const Track& 
 void run_scan_job(const std::filesystem::path& path, CoverCache& covers,
 	Track& out, bool& ok)
 {
-	out = read_metadata(path);
+	out = midi_extension(path) ? read_midi_metadata(path) : read_metadata(path);
 	ok = !out.path.empty();
 	if (!ok)
 		return;
@@ -307,11 +317,12 @@ private:
 std::vector<std::string> supported_extensions()
 {
 	// 只收录当前 Decoder 能播放的格式（与 Decoder::open 的分支保持一致）。
-	// .m4a/.aiff/.wma 走 Media Foundation（系统自带媒体源与解码器）。裸
+	// MIDI 由 midi-runtime/ 下的 FluidSynth 动态渲染，缺运行时只影响 MIDI。
+	// .m4a/.wma 走 Media Foundation（系统自带媒体源与解码器）。裸
 	// ADTS .aac 文件罕见且 MF 的 ADTS 媒体源实测会在第 ~3 帧后提前报
 	// EOS，残缺支持比不支持更糟，故不收录。
 	return { ".mp3", ".flac", ".wav", ".ogg", ".oga", ".opus", ".m4a",
-		".wma" };
+		".wma", ".mid", ".midi" };
 }
 
 LibraryService::LibraryService() = default;
@@ -1081,7 +1092,7 @@ bool LibraryService::relocate(const std::string& old_path,
 		if (t.path == new_path)
 			return fail("这个文件已经在曲库里了");
 
-	Track fresh = read_metadata(target);
+	Track fresh = midi_extension(target) ? read_midi_metadata(target) : read_metadata(target);
 	if (fresh.path.empty())
 		return fail("无法读取文件信息");
 

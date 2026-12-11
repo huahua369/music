@@ -582,8 +582,13 @@ void AudioEngine::Impl::run()
 				ok = next.open(path_from_utf8(path), &decode_error);
 				if (ok)
 				{
-					next_duration = next.duration_ms();
-					opened_rate = next.sample_rate();
+					// MIDI 在这里加载运行时与音色（不持锁）；其它格式是空操作。
+					ok = next.prepare(&decode_error);
+					if (ok)
+					{
+						next_duration = next.duration_ms();
+						opened_rate = next.sample_rate();
+					}
 				}
 			}
 			catch (const std::exception& error)
@@ -791,8 +796,13 @@ void AudioEngine::Impl::run()
 					nd_ok = nd.open(path_from_utf8(fade_target), &nd_error);
 					if (nd_ok)
 					{
-						nd_duration = nd.duration_ms();
-						nd_rate = nd.sample_rate();
+						// MIDI 淡入同样要提前准备音色，避免在锁内加载。
+						nd_ok = nd.prepare(&nd_error);
+						if (nd_ok)
+						{
+							nd_duration = nd.duration_ms();
+							nd_rate = nd.sample_rate();
+						}
 					}
 				}
 				catch (const std::exception& e)
@@ -891,6 +901,8 @@ void AudioEngine::Impl::run()
 				try
 				{
 					nd_ok = nd.open(path_from_utf8(gapless_target), &nd_error);
+					if (nd_ok)
+						nd_ok = nd.prepare(&nd_error);
 				}
 				catch (const std::exception& e)
 				{

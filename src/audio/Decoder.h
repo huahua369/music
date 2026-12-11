@@ -23,6 +23,10 @@ public:
 	bool open(const std::filesystem::path& path, std::string* error = nullptr);
 	// 波形使用正在播放的、已知时长的副本，避免重复扫描 MP3 帧数。
 	bool open_for_waveform(const std::filesystem::path& path, double duration_ms, std::stop_token stop);
+	// MIDI 的 open() 只解析 SMF（曲库扫描可以廉价拿到时长），prepare() 才
+	// 加载 FluidSynth 运行时与默认音色；其它格式为空操作。播放前必须先
+	// prepare，否则 read_stereo 只会返回 0。
+	bool prepare(std::string* error = nullptr);
 	void close();
 	bool is_open() const { return kind_ != Kind::None; }
 
@@ -40,7 +44,7 @@ public:
 	bool seek(std::uint64_t frame);
 
 private:
-	enum class Kind { None, Wav, Mp3, Flac, Ogg, Opus, MediaFoundation };
+	enum class Kind { None, Wav, Mp3, Flac, Ogg, Opus, MediaFoundation, Midi };
 	bool open_impl(const std::filesystem::path& path, std::string* error, double preview_ms, std::stop_token stop);
 
 	// .ogg / .oga 里既可能装 Vorbis 也可能装 Opus，分开尝试。

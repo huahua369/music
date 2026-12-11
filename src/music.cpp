@@ -12,11 +12,13 @@
 #include "audio/AudioEngine.h"
 #include "audio/Decoder.h"
 #include "audio/Dsp.h"
+#include "audio/MidiFile.h"
 #include "audio/Spectrum.h"
 #include "audio/Waveform.h"
 #include "library/CoverArt.h"
 #include "library/LibraryService.h"
 #include "library/Lyrics.h"
+#include "library/MidiMetadata.h"
 #include "playback/PlayQueue.h"
 #include "playback/PlaybackStore.h"
 #include "playback/PlaylistIO.h"
@@ -2708,6 +2710,220 @@ int run_waveform_test()
 	return ok ? 0 : 1;
 }
 
+// ---- MIDI 自测：SMF 解析 / 曲库元数据 / 解码器（运行时可选用）----
+int run_midi_test()
+{
+	namespace fs = std::filesystem;
+	using namespace music::audio;
+	bool ok = true;
+	const auto check = [&ok](bool pass, const char* message)
+	{
+		if (!pass)
+		{
+			ok = false;
+			std::printf("[midi-test] FAILED: %s\n", message);
+		}
+	};
+
+	const auto put_be16 = [](std::vector<std::uint8_t>& v, std::uint32_t x)
+	{
+		v.push_back(static_cast<std::uint8_t>(x >> 8));
+		v.push_back(static_cast<std::uint8_t>(x & 0xff));
+	};
+	const auto put_be32 = [](std::vector<std::uint8_t>& v, std::uint32_t x)
+	{
+		v.push_back(static_cast<std::uint8_t>(x >> 24));
+		v.push_back(static_cast<std::uint8_t>(x >> 16));
+		v.push_back(static_cast<std::uint8_t>(x >> 8));
+		v.push_back(static_cast<std::uint8_t>(x));
+	};
+	const auto put_vlq = [](std::vector<std::uint8_t>& v, std::uint32_t x)
+	{
+		std::uint8_t buffer[4];
+		int n = 0;
+		buffer[n++] = static_cast<std::uint8_t>(x & 0x7f);
+		while ((x >>= 7) != 0)
+			buffer[n++] = static_cast<std::uint8_t>(0x80 | (x & 0x7f));
+		while (n > 0)
+			v.push_back(buffer[--n]);
+	};
+	const auto chunk = [&put_be32](const char id[4], const std::vector<std::uint8_t>& body)
+	{
+		std::vector<std::uint8_t> out(id, id + 4);
+		put_be32(out, static_cast<std::uint32_t>(body.size()));
+		out.insert(out.end(), body.begin(), body.end());
+		return out;
+	};
+	const auto make_file = [&](std::uint16_t format, std::uint16_t division,
+		const std::vector<std::vector<std::uint8_t>>& tracks)
+	{
+		std::vector<std::uint8_t> header;
+		put_be16(header, format);
+		put_be16(header, static_cast<std::uint32_t>(tracks.size()));
+		put_be16(header, division);
+		auto file = chunk("MThd", header);
+		for (const auto& track : tracks)
+		{
+			const auto body = chunk("MTrk", track);
+			file.insert(file.end(), body.begin(), body.end());
+		}
+		return file;
+	};
+
+	const fs::path dir = fs::absolute("out/midi-test");
+	std::error_code ec;
+	fs::create_directories(dir, ec);
+	const auto write_file = [&dir](const char* name, const std::vector<std::uint8_t>& bytes)
+	{
+		const fs::path path = dir / name;
+		std::ofstream out(path, std::ios::binary | std::ios::trunc);
+		out.write(reinterpret_cast<const char*>(bytes.data()),
+			static_cast<std::streamsize>(bytes.size()));
+		return path;
+	};
+
+	// 格式 1：轨道 0 放名字与两次 tempo 变化，轨道 1 放一个音符。
+	// 240 ticks @ 500000 + 240 ticks @ 1000000 = 0.75 秒音乐 + 0.5 秒尾巴。
+	const std::string title = "测试曲目";
+	std::vector<std::uint8_t> meta_track;
+	meta_track.push_back(0);
+	meta_track.insert(meta_track.end(), { 0xff, 0x03 });
+	put_vlq(meta_track, static_cast<std::uint32_t>(title.size()));
+	meta_track.insert(meta_track.end(), title.begin(), title.end());
+	meta_track.push_back(0);
+	meta_track.insert(meta_track.end(), { 0xff, 0x51, 0x03, 0x07, 0xa1, 0x20 });
+	put_vlq(meta_track, 240);
+	meta_track.insert(meta_track.end(), { 0xff, 0x51, 0x03, 0x0f, 0x42, 0x40 });
+	put_vlq(meta_track, 240);
+	meta_track.insert(meta_track.end(), { 0xff, 0x2f, 0x00 });
+
+	std::vector<std::uint8_t> note_track;
+	note_track.insert(note_track.end(), { 0x00, 0xc0, 0x00 });
+	put_vlq(note_track, 240);
+	note_track.insert(note_track.end(), { 0x90, 0x3c, 0x64 });
+	put_vlq(note_track, 240);
+	note_track.insert(note_track.end(), { 0x80, 0x3c, 0x00 });
+	note_track.push_back(0);
+	note_track.insert(note_track.end(), { 0xff, 0x2f, 0x00 });
+	const fs::path midi_path = write_file("tempo.mid", make_file(1, 480, { meta_track, note_track }));
+
+	try
+	{
+		const auto sequence = read_midi_file(midi_path);
+		check(sequence.events.size() == 3, "channel events parsed");
+		check(sequence.events.size() == 3 && sequence.events[1].frame == 12000 &&
+			sequence.events[1].status == 0x90 && sequence.events[1].a == 0x3c,
+			"note-on lands on the tempo-derived frame");
+		check(sequence.events.size() == 3 && sequence.events[2].frame == 36000,
+			"tempo change affects later deltas");
+		check(sequence.end_frame == 36000, "end of track frame");
+		check(sequence.title == title, "track name becomes the title");
+		check(std::abs(midi_duration_ms(sequence) - 1250.0) < 0.01,
+			"duration includes the release tail");
+	}
+	catch (const std::exception& ex)
+	{
+		check(false, ex.what());
+	}
+
+	// 运行状态：第二个事件只带数据字节。
+	std::vector<std::uint8_t> running_track;
+	running_track.push_back(0);
+	running_track.insert(running_track.end(), { 0x90, 0x3c, 0x40 });
+	running_track.push_back(0);
+	running_track.insert(running_track.end(), { 0x3c, 0x40 });
+	running_track.push_back(0);
+	running_track.insert(running_track.end(), { 0xff, 0x2f, 0x00 });
+	const fs::path running_path =
+		write_file("running.mid", make_file(0, 96, { running_track }));
+	try
+	{
+		const auto sequence = read_midi_file(running_path);
+		check(sequence.events.size() == 2 && sequence.events[1].status == 0x90,
+			"running status is applied inside a track");
+		check(sequence.end_frame == 0, "empty timeline ends at frame 0");
+	}
+	catch (const std::exception& ex)
+	{
+		check(false, ex.what());
+	}
+
+	const auto expect_error = [&check](const fs::path& path, MidiErrorKind kind,
+		const char* message)
+	{
+		try
+		{
+			read_midi_file(path);
+			check(false, message);
+		}
+		catch (const MidiError& error)
+		{
+			check(error.kind == kind, message);
+		}
+		catch (const std::exception& ex)
+		{
+			std::printf("[midi-test] unexpected error: %s\n", ex.what());
+			check(false, message);
+		}
+	};
+	expect_error(write_file("bad.mid", { 'R', 'I', 'F', 'F', 0, 0, 0, 0 }), 
+		MidiErrorKind::malformed, "missing MThd is rejected");
+	expect_error(write_file("smpte.mid", make_file(0, 0xe728, { running_track })),
+		MidiErrorKind::unsupported, "SMPTE time division is rejected");
+	expect_error(write_file("format2.mid", make_file(2, 480, { running_track })),
+		MidiErrorKind::unsupported, "format 2 is rejected");
+	std::vector<std::uint8_t> no_eot;
+	no_eot.insert(no_eot.end(), { 0x00, 0x90, 0x3c, 0x40 });
+	expect_error(write_file("no-eot.mid", make_file(0, 480, { no_eot })),
+		MidiErrorKind::malformed, "track without End of Track is rejected");
+
+	// 曲库元数据：只解析 SMF，不需要 midi-runtime。
+	const auto track = music::library::read_midi_metadata(midi_path);
+	check(track.format == ".mid" && !track.path.empty(), "library records MIDI format");
+	check(track.title == title, "library takes the SMF track name");
+	check(std::abs(track.duration_ms - 1250.0) < 0.01, "library duration matches decoder");
+	check(track.sample_rate == kMidiSampleRate && track.channels == 2,
+		"library reports 48 kHz stereo");
+	const auto extensions = music::library::supported_extensions();
+	check(std::find(extensions.begin(), extensions.end(), ".mid") != extensions.end() &&
+		std::find(extensions.begin(), extensions.end(), ".midi") != extensions.end(),
+		"MIDI extensions are scannable");
+
+	// 解码器：open() 只解析；波形任务直接跳过；prepare() 才需要运行时。
+	Decoder decoder;
+	std::string error;
+	check(decoder.open(midi_path, &error), "decoder opens MIDI without the runtime");
+	check(decoder.sample_rate() == kMidiSampleRate && decoder.channels() == 2,
+		"decoder reports 48 kHz stereo");
+	check(decoder.total_frames() == 60000, "decoder total includes the release tail");
+	check(std::abs(decoder.duration_ms() - 1250.0) < 0.01, "decoder duration");
+	check(!decoder.open_for_waveform(midi_path, 1250.0, {}), "waveform skips MIDI");
+
+	Decoder player;
+	check(player.open(midi_path, &error), "reopen MIDI for playback");
+	if (player.prepare(&error))
+	{
+		std::vector<float> pcm(2 * 24000);
+		check(player.read_stereo(pcm.data(), 24000) == 24000, "render MIDI frames");
+		float peak = 0.0f;
+		for (const float v : pcm)
+			peak = std::max(peak, std::abs(v));
+		check(peak > 1e-4f, "MIDI renders an audible note");
+		check(player.seek(0), "seek back to the start");
+		check(player.read_stereo(pcm.data(), 4096) == 4096, "render after seek");
+		check(player.seek(60000), "seek to the release tail end");
+		check(player.read_stereo(pcm.data(), 1024) == 0, "end of stream after the tail");
+		std::printf("[midi-test] rendered peak=%.4f\n", peak);
+	}
+	else
+	{
+		std::printf("[midi-test] 跳过运行时渲染（%s）\n", error.c_str());
+	}
+
+	std::printf("[midi-test] %s\n", ok ? "ok" : "FAILED");
+	return ok ? 0 : 1;
+}
+
 // 发布版为 WINDOWS 子系统（无控制台）：从终端启动时 attach 父控制台，
 // 自测参数在场但没有可用的父控制台时分配新控制台——两条路径的测试
 // 输出都可见。返回是否有可用控制台（stdout/stderr 已重开）。
@@ -2808,6 +3024,7 @@ int run_player(const std::vector<std::string>& args)
 	bool lyrics_test = false;
 	bool spectrum_test = false;
 	bool waveform_test = false;
+	bool midi_test = false;
 	bool crash_test = false;
 	int smoke_frames = 120;
 	const char* audio_test_file = nullptr;
@@ -2832,6 +3049,8 @@ int run_player(const std::vector<std::string>& args)
 			spectrum_test = true;
 		else if (arg == "--waveform-test")
 			waveform_test = true;
+		else if (arg == "--midi-test")
+			midi_test = true;
 		else if (arg == "--crash-test")
 			crash_test = true;
 		else if (arg == "--frames" && i + 1 < args.size())
@@ -2851,7 +3070,8 @@ int run_player(const std::vector<std::string>& args)
 	// 都会弹出一个控制台窗口。
 	const bool console_test_mode =
 		smoke_test || store_test || dsp_test || crossfade_test ||
-		gapless_test || lyrics_test || spectrum_test || waveform_test || crash_test;
+		gapless_test || lyrics_test || spectrum_test || waveform_test ||
+		midi_test || crash_test;
 	ensure_console(console_test_mode);
 
 	if (crash_test)
@@ -2873,6 +3093,8 @@ int run_player(const std::vector<std::string>& args)
 		return run_spectrum_test();
 	if (waveform_test)
 		return run_waveform_test();
+	if (midi_test)
+		return run_midi_test();
 	if (store_test)
 		return run_store_test();
 	if (dsp_test)

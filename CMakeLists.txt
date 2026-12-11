@@ -104,6 +104,10 @@ add_executable(music
     "src/audio/AudioEngine.h"
     "src/audio/Decoder.cpp"
     "src/audio/Decoder.h"
+    "src/audio/MidiFile.cpp"
+    "src/audio/MidiFile.h"
+    "src/audio/MidiSynth.cpp"
+    "src/audio/MidiSynth.h"
     "src/audio/Dsp.cpp"
     "src/audio/Dsp.h"
     "src/audio/Spectrum.cpp"
@@ -118,6 +122,8 @@ add_executable(music
     "src/playback/PlaylistIO.h"
     "src/library/MetadataReader.cpp"
     "src/library/MetadataReader.h"
+    "src/library/MidiMetadata.cpp"
+    "src/library/MidiMetadata.h"
     "src/library/CoverArt.cpp"
     "src/library/CoverArt.h"
     "src/library/Lyrics.cpp"
@@ -141,6 +147,8 @@ target_link_libraries(music PRIVATE SDL3::SDL3 vgui::vgui vgui::editor_kit nlohm
 # exe 的 PE 图标资源（assets/icons/app.ico 由 music_icon_tool 生成）。
 if(WIN32)
     target_sources(music PRIVATE "assets/app.rc")
+    # SHA-256 校验默认音色（midi-runtime/default.sf3），只用系统 BCrypt。
+    target_link_libraries(music PRIVATE bcrypt)
 endif()
 
 # 图标生成器：与运行时窗口图标共用 src/ui/AppIcon.h，需要时手动构建：

@@ -2,6 +2,9 @@
 // 与 opusfile 的 Opus 解码实现。
 #include "Decoder.h"
 
+#include "audio/MidiFile.h"
+#include "audio/MidiSynth.h"
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -9,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
 
 #define DR_WAV_IMPLEMENTATION
 #define DR_MP3_IMPLEMENTATION
@@ -87,6 +91,13 @@ struct MfHandle {
 	IMFSourceReader* reader = nullptr;
 	bool mf_started = false;    // 本实例调用过 MFStartup
 	bool com_owned = false;     // 本实例调用过 CoInitializeEx
+};
+
+// MIDI 句柄：SMF 事件流与 FluidSynth 渲染器。open() 只解析 SMF（曲库扫描
+// 可以廉价拿到时长），prepare() 才创建渲染器，避免扫描时加载 40 MB 音色。
+struct MidiHandle {
+	MidiSequence sequence;
+	std::unique_ptr<MidiRenderer> renderer;
 };
 
 int opus_stream_read(void* stream, unsigned char* ptr, int nbytes)
@@ -297,6 +308,24 @@ bool Decoder::open_for_waveform(const std::filesystem::path& path, double durati
 	return open_impl(path, nullptr, duration_ms, std::move(stop));
 }
 
+bool Decoder::prepare(std::string* error)
+{
+	if (kind_ != Kind::Midi)
+		return true;
+	auto* midi = static_cast<MidiHandle*>(file_);
+	if (!midi)
+		return false;
+	if (midi->renderer && midi->renderer->is_open())
+		return true;
+
+	// 运行时/音色缺失只在 MIDI 播放时暴露；WAV/MP3 等格式不经过这里。
+	auto renderer = std::make_unique<MidiRenderer>();
+	if (!renderer->open(midi->sequence, error))
+		return false;
+	midi->renderer = std::move(renderer);
+	return true;
+}
+
 bool Decoder::open_impl(const std::filesystem::path& path, std::string* error, double preview_ms, std::stop_token stop)
 {
 	close();
@@ -364,6 +393,28 @@ bool Decoder::open_impl(const std::filesystem::path& path, std::string* error, d
 		sample_rate_ = static_cast<int>(flac->sampleRate);
 		channels_ = static_cast<int>(flac->channels);
 		total_frames_ = flac->totalPCMFrameCount;
+	}
+	else if (ext == ".mid" || ext == ".midi")
+	{
+		// 波形任务不解析 MIDI（播放时由 synth 实时渲染，没有文件 PCM）。
+		if (preview)
+			return false;
+		auto* midi = new MidiHandle;
+		try
+		{
+			midi->sequence = read_midi_file(path, true);
+		}
+		catch (const std::exception& ex)
+		{
+			delete midi;
+			set_error(error, std::string("MIDI: ") + ex.what());
+			return false;
+		}
+		kind_ = Kind::Midi;
+		file_ = midi;
+		sample_rate_ = kMidiSampleRate;
+		channels_ = 2;
+		total_frames_ = midi->sequence.end_frame + kMidiTailFrames;
 	}
 	else if (ext == ".m4a" || ext == ".wma")
 	{
@@ -647,6 +698,17 @@ void Decoder::close()
 		}
 		break;
 	}
+	case Kind::Midi:
+	{
+		auto* midi = static_cast<MidiHandle*>(file_);
+		if (midi)
+		{
+			if (midi->renderer)
+				midi->renderer->close();
+			delete midi;
+		}
+		break;
+	}
 	case Kind::None:
 		break;
 	}
@@ -675,6 +737,15 @@ std::uint64_t Decoder::read_stereo(float* out, std::uint64_t frames)
 {
 	if (!is_open() || !out || frames == 0)
 		return 0;
+
+	// MIDI：FluidSynth 直接渲染交错 float32；未 prepare 时不产出声音。
+	if (kind_ == Kind::Midi)
+	{
+		auto* midi = static_cast<MidiHandle*>(file_);
+		if (!midi || !midi->renderer)
+			return 0;
+		return midi->renderer->read(out, frames);
+	}
 
 	// Media Foundation：一包一包读 IMFSample，转成立体声写进 out。
 	// 极坏文件可能连续返回空样本，stall 计数避免死循环。
@@ -910,6 +981,11 @@ bool Decoder::seek(std::uint64_t frame)
 		const HRESULT hr = h->reader->SetCurrentPosition(GUID_NULL, pos);
 		PropVariantClear(&pos);
 		return SUCCEEDED(hr);
+	}
+	case Kind::Midi:
+	{
+		auto* midi = static_cast<MidiHandle*>(file_);
+		return midi && midi->renderer && midi->renderer->seek(frame);
 	}
 	case Kind::None:
 		return false;

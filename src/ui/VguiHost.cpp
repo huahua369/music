@@ -2551,7 +2551,7 @@ void pick_audio_file(Shell& shell)
 	options.cancel_label = "取消";
 	options.allow_many = true;
 	options.filters = {
-		{ "音频文件", "*.wav;*.mp3;*.flac;*.ogg;*.oga;*.opus" },
+		{ "音频文件", "*.wav;*.mp3;*.flac;*.ogg;*.oga;*.opus;*.mid;*.midi" },
 		{ "所有文件", "*" },
 	};
 
@@ -3173,7 +3173,7 @@ void relocate_track(Shell& shell, const std::string& old_path,
 		options.default_location =
 			music::library::path_to_utf8(old_file.parent_path());
 	options.filters = {
-		{ "音频文件", "*.mp3;*.flac;*.wav;*.ogg;*.oga;*.opus" },
+		{ "音频文件", "*.mp3;*.flac;*.wav;*.ogg;*.oga;*.opus;*.mid;*.midi" },
 		{ "所有文件", "*" },
 	};
 
