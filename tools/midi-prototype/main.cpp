@@ -1,4 +1,4 @@
-#include "synth.hpp"
+#include "prefetch.hpp"
 
 #include <psapi.h>
 #ifdef MIDI_PROTO_AUDIO
@@ -40,6 +40,13 @@ struct PcmSpoolTestAccess {
         return WriteFile(h, src, fault == Fault::short_write ? n - 1 : n, got, ov);
     }
     static void inject(Playback& p, Fault f)
+    {
+        static const PcmSpool::Io io{seek, read, write};
+        fault = f;
+        calls = 0;
+        p.spool_.io_ = &io;
+    }
+    static void inject(Prefetch& p, Fault f)
     {
         static const PcmSpool::Io io{seek, read, write};
         fault = f;
@@ -507,6 +514,150 @@ void bench(const fs::path& file, const fs::path& bank, const FluidApi& api)
         << " private_bytes=" << bytes0 << '/' << bytes1 << '/' << bytes2 << '\n';
 }
 
+void prefetch_bench(const fs::path& file, const fs::path& directory, const fs::path& bank, const FluidApi& api)
+{
+    const auto sequence = read_smf(file);
+    const auto total = sequence.end_frame + tail_frames;
+    const auto target = sequence.end_frame * 9 / 10;
+    std::array<float, 2 * pull_frames> pcm{};
+    {
+        Playback player(api, sequence, bank);
+        const auto start = Clock::now();
+        player.seek(target);
+        const auto n = player.pull(pcm);
+        require(n > 0 && peak(std::span(pcm).first(2 * n)) > 1e-5f, "Unprepared prefetch bench was silent");
+        std::cout << "unprepared: target=" << target << " seek_pull_ms=" << elapsed(start)
+                  << " rebuilds=" << player.seek_rebuilds() << '\n';
+    }
+
+    const auto start = Clock::now();
+    Prefetch prefetch(api, sequence, bank, {directory});
+    const auto mark = [&](double fraction) {
+        const auto want = static_cast<std::uint64_t>(total * fraction);
+        if (fraction > 0.99) {
+            require(prefetch.wait_done(std::chrono::seconds(30)), "Prefetch did not finish");
+        } else {
+            require(prefetch.wait_for(want, std::chrono::seconds(30)), "Prefetch did not reach the requested prefix");
+        }
+        return elapsed(start);
+    };
+    const auto ms10 = mark(0.1);
+    const auto ms50 = mark(0.5);
+    const auto ms90 = mark(0.9);
+    const auto msDone = mark(1.0);
+    if (prefetch.failed()) {
+        std::cerr << "prefetch-debug: done=" << prefetch.done() << " failed=" << prefetch.failed()
+                  << " spool_failed=" << prefetch.spool_failed() << " spool_error=" << prefetch.spool_error()
+                  << " frames=" << prefetch.frames() << " spool_frames=" << prefetch.spool_frames()
+                  << " error='" << prefetch.error() << "'\n";
+    }
+    require(prefetch.done() && !prefetch.failed(), "Prefetch failed: " + prefetch.error());
+    require(prefetch.frames() == total, "Prefetch did not cover the whole timeline");
+    std::cout << "prefetch: frames=" << prefetch.frames()
+              << " bytes=" << prefetch.frames() * PcmSpool::frame_bytes
+              << " ms_10=" << ms10 << " ms_50=" << ms50 << " ms_90=" << ms90
+              << " ms_done=" << msDone << " truncated=" << prefetch.truncated() << '\n';
+
+    Playback player(api, sequence, bank);
+    player.attach_prefetch(&prefetch);
+    for (const double fraction : {0.1, 0.5, 0.9}) {
+        const auto at = static_cast<std::uint64_t>(total * fraction);
+        const auto before = player.sources();
+        const auto seek_start = Clock::now();
+        player.seek(at);
+        const auto n = player.pull(pcm);
+        const auto ms = elapsed(seek_start);
+        require(n > 0 && peak(std::span(pcm).first(2 * n)) > 1e-5f, "Prepared prefetch seek was silent");
+        const auto after = player.sources();
+        require(after.prefetch > before.prefetch && after.synth == before.synth,
+            "Prepared seek did not read the prefetch PCM");
+        std::cout << "prepared: target=" << at << " seek_pull_ms=" << ms
+                  << " frames=" << n << " source_prefetch=" << after.prefetch - before.prefetch << '\n';
+    }
+
+    // The prefetched samples must be bit-identical to the existing exact replay.
+    const auto exact_at = sequence.end_frame * 9 / 10;
+    Playback reference(api, sequence, bank);
+    reference.seek(exact_at);
+    std::array<float, 2 * pull_frames> expected{};
+    const auto expected_frames = reference.pull(expected);
+    require(expected_frames > 0, "Empty exact reference");
+    player.seek(exact_at);
+    const auto actual_frames = player.pull(pcm);
+    require(actual_frames == expected_frames, "Prepared seek length differs from exact replay");
+    for (std::size_t i = 0; i < actual_frames * 2; ++i)
+        require(std::abs(pcm[i] - expected[i]) < 2e-6f, "Prepared PCM differs from exact replay");
+    std::cout << "exact: prepared PCM matches continuous replay at target=" << exact_at << '\n';
+}
+
+void prefetch_test(const fs::path& samples, const fs::path& directory, const fs::path& bank, const FluidApi& api)
+{
+    const auto sequence = read_smf(samples / L"多轨.mid");
+    Render linear(api, sequence, bank);
+    const auto reference = render_reference(linear);
+    const auto count_files = [&] {
+        return std::distance(fs::directory_iterator(directory), fs::directory_iterator());
+    };
+    const auto before = count_files();
+    constexpr std::uint64_t total = 312'000;
+    require(sequence.end_frame + tail_frames == total, "Prefetch fixture duration changed");
+
+    {
+        Prefetch prefetch(api, sequence, bank, {directory});
+        require(prefetch.wait_for(total, std::chrono::seconds(10)), "Prefetch fixture did not finish");
+        require(prefetch.wait_done(std::chrono::seconds(10)), "Prefetch fixture did not complete");
+        if (prefetch.failed()) {
+            std::cerr << "prefetch-debug: done=" << prefetch.done() << " failed=" << prefetch.failed()
+                      << " spool_failed=" << prefetch.spool_failed() << " spool_error=" << prefetch.spool_error()
+                      << " frames=" << prefetch.frames() << " spool_frames=" << prefetch.spool_frames()
+                      << " error='" << prefetch.error() << "'\n";
+        }
+        require(prefetch.done() && !prefetch.failed(), "Prefetch fixture failed: " + prefetch.error());
+        require(prefetch.frames() == total, "Prefetch fixture covered the wrong prefix");
+        Playback player(api, sequence, bank);
+        player.attach_prefetch(&prefetch);
+        for (const std::uint64_t target : {0, 28'000, 124'777, 191'950, 311'999, 0}) {
+            check_target(player, reference, target);
+            require(player.sources().prefetch > 0, "Prefetch test did not read the prefetch spool");
+        }
+        {
+            PcmSpoolTestAccess::inject(prefetch, PcmSpoolTestAccess::Fault::read);
+            const auto before_fault = player.sources();
+            check_target(player, reference, 28'000);
+            const auto after_fault = player.sources();
+            require(prefetch.failed(), "Prefetch read failure was not observed");
+            require(after_fault.synth > before_fault.synth,
+                "Prefetch read failure did not fall back to the live synth");
+        }
+        std::cout << "prefetch: full-prefix seeks match continuous PCM at six targets; read failure fell back\n";
+    }
+    require(count_files() == before, "Prefetch spool leaked after destruction");
+
+    {
+        // A bounded prefix forces a fallback seek beyond the prepared frames.
+        constexpr std::uint64_t limit_frames = 5 * sample_rate;
+        Prefetch prefetch(api, sequence, bank,
+            {directory, limit_frames * PcmSpool::frame_bytes});
+        require(prefetch.wait_for(limit_frames, std::chrono::seconds(10)), "Bounded prefetch did not fill");
+        require(prefetch.wait_done(std::chrono::seconds(10)), "Bounded prefetch did not complete");
+        require(prefetch.done() && prefetch.truncated() && !prefetch.failed(),
+            "Bounded prefetch did not stop at its limit");
+        require(prefetch.frames() == limit_frames, "Bounded prefetch wrong prefix");
+        Playback player(api, sequence, bank);
+        player.attach_prefetch(&prefetch);
+        check_target(player, reference, 4 * sample_rate);
+        require(player.sources().prefetch > 0, "Bounded prefetch did not serve a prepared target");
+        const auto before_fallback = player.sources();
+        check_target(player, reference, total - 2'000);
+        const auto after_fallback = player.sources();
+        require(after_fallback.synth > before_fallback.synth && after_fallback.prefetch == before_fallback.prefetch,
+            "Unprepared target did not fall back to exact replay");
+        std::cout << "prefetch: bounded prefix used exact replay beyond its prepared frames\n";
+    }
+    require(count_files() == before, "Bounded prefetch spool leaked after destruction");
+    std::cout << "prefetch: spool cleanup passed\n";
+}
+
 void bankcheck(const fs::path& file, const FluidApi& api)
 {
     const auto result = Render::check_gm(api, file);
@@ -806,6 +957,8 @@ int wmain(int argc, wchar_t* argv[])
                          "           verified-render <short.mid> [user.sf2]\n"
                          "           verified-render-small <short.mid> [user.sf2]\n"
                          "           pcmtest <fixtures> <spool-dir> [bank]\n"
+                         "           prefetch-test <fixtures> <spool-dir> [bank]\n"
+                         "           prefetch-bench <long.mid> <spool-dir> [bank]\n"
                          "           play <file.mid> [seek-ms [marker-start-ms [bank]]] | wav <file.wav> | parse <file.mid>\n"
                          "           play-cache <file.mid> <spool-dir> <base|first|hit|miss> [seek-ms [bank]]\n";
             return 0;
@@ -836,6 +989,16 @@ int wmain(int argc, wchar_t* argv[])
         if (mode == L"pcmtest") {
             require(argc == 4 || argc == 5, "Expected pcmtest <fixtures> <spool-dir> [bank]");
             pcmtest(file, argv[3], argc == 5 ? fs::path(argv[4]) : bank, FluidApi::instance());
+            return 0;
+        }
+        if (mode == L"prefetch-test") {
+            require(argc == 4 || argc == 5, "Expected prefetch-test <fixtures> <spool-dir> [bank]");
+            prefetch_test(file, argv[3], argc == 5 ? fs::path(argv[4]) : bank, FluidApi::instance());
+            return 0;
+        }
+        if (mode == L"prefetch-bench") {
+            require(argc == 4 || argc == 5, "Expected prefetch-bench <long.mid> <spool-dir> [bank]");
+            prefetch_bench(file, argv[3], argc == 5 ? fs::path(argv[4]) : bank, FluidApi::instance());
             return 0;
         }
 #ifdef MIDI_PROTO_AUDIO

@@ -25,6 +25,8 @@ dumpbin -nologo -dependents out/bin/x64d/music.exe
 
 （`dumpbin` 在 `VC/Tools/MSVC/<ver>/bin/Hostx64/x64/` 下。若哪天出现 `SDL3.dll` / `tag.dll` 之类的非系统项，说明某个库退回动态链接，§5 的第二条就要执行。）
 
+> MIDI 运行时不走这条单 exe 路径：`libfluidsynth-3.dll`、`sndfile.dll` 与 `default.sf3` 放在独立的 `midi-runtime/`，由 `LoadLibrary` 加载，不进入 `music.exe` 的导入表。当前“单 exe”结论仅适用于不含 MIDI 的构建；MIDI 发布按 §9 附加动态 DLL 与通知。
+
 ## 2. 依赖与许可证
 
 版本取自 `vcpkg.json` 与 `out/vcpkg_installed/x64-windows-static/share/*/vcpkg.spdx.json`。
@@ -115,10 +117,31 @@ dist/LICENSES-MANIFEST.txt     # 清单与生成时间
 - [ ] 「关于」或 README 里写上 §4 的 FreeType 致谢原文
 - [ ] 注明 TagLib 版本与源码地址（MPL 的源码可得性要求）
 - [ ] 确认没有改动过 TagLib 源码；如有，公开那部分修改
+- [ ] MIDI：`default.sf3` 与各 DLL 哈希、MuseScore_General 的 License/Sample Sources/VERSION、LGPL 源码或书面要约、可替换 DLL 说明齐全
+- [ ] MIDI：包内没有 Gervill、探针 EXE、测试夹具或本地 install 树
+- [ ] MIDI：缺 `libfluidsynth-3.dll` / `sndfile.dll` / `default.sf3` 时 WAV 仍可播，错架构 DLL 被拒绝
 - [x] 填好项目自身的 `LICENSE.txt`（已署名 `Copyright (c) 2026 hua`）
 
 ## 8. 已知缺口
 
 - 无。三份自有 LICENSE（主仓库、vgui、ovg）均已署名 `Copyright (c) 2026 hua`。
 - vcpkg 的 `share/<pkg>/vcpkg.spdx.json` 里 `licenseDeclared` 全是 `NOASSERTION`，本文的许可字段取自各 port 的 `vcpkg.json`，属于上游声明而非法律审查。
+- MIDI 的 Gervill 固定 SF2 权利链仍属合规判断而非法律意见；按 [MIDI 默认音色与发布合规](decisions/midi-default-bank.md) 暂不放行，正式发布前需复核。
 - 本机 `vulkan-loader`、`glslang`、`pkgconf` 的 port 未填 `license` 字段，表中按上游仓库的公开许可（Apache-2.0 / BSD-3-Clause / ISC）登记，正式对外发布前建议再核对一遍对应版本的 `COPYING`。
+
+## 9. MIDI 运行时（默认音色与动态 DLL）
+
+默认音色、许可选择和延迟门槛见 [MIDI 默认音色与发布合规](decisions/midi-default-bank.md)。发布包在 `midi-runtime/` 内提供以下文件，`music.exe` 通过 `LoadLibrary` 加载，保持可替换：
+
+| 组件 | 版本 / 文件 | SPDX | 合规要点 |
+| --- | --- | --- | --- |
+| MuseScore_General | 0.2.0 SF3（39,900,972 B，SHA-256 `5b85b6c2c61d10b2b91cddd41efcce7b25cd31c8271d511c73afafbef20b6fa3`） | MIT | 附 License、Sample Sources、VERSION；保留 FluidR3 / FluidR3Mono / MuseScore 及贡献者致谢 |
+| FluidSynth | 2.6.3 `libfluidsynth-3.dll` | LGPL-2.1 | 动态链接；附许可证全文、对应源码或书面要约、可替换 DLL 说明 |
+| libsndfile | 1.2.2 `sndfile.dll` | LGPL-2.1 | 同上 |
+| vorbis / ogg / FLAC / opus | `vorbis.dll`、`vorbisenc.dll`、`ogg.dll`、`FLAC.dll`、`opus.dll` | BSD-3-Clause | 保留版权与许可声明 |
+| MSVC 运行库 | `msvcp140.dll`、`vcruntime140*.dll` | Microsoft 可再分发 | 按 Visual Studio 许可随包，保留通知 |
+| Gervill 固定 SF2 | 1,878,120 B | 生成器/Writer GPLv2-only + Classpath；导出资产权利链未闭合 | **不随包**；仅本机原型候选 |
+
+- 探针 EXE、测试 fixtures、本地 install 树和 Gervill 不得进入发布 ZIP。
+- FluidSynth 2.6.3 与 libsndfile 1.2.2 的对应源码（或书面要约）需与 DLL 同渠道可取；SF3 的 MIT 通知与 Sample Sources 随包。
+- 该运行时目录不改变现有 `music.exe` 的静态依赖表；`dumpbin -dependents` 仍应只有系统 DLL。

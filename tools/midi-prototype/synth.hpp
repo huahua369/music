@@ -309,11 +309,22 @@ public:
     }
 };
 
+// A background producer that has already rendered a contiguous prefix of the
+// timeline. Playback prefers this PCM; missing frames keep the existing exact
+// replay path and the producer continues in the background. An attached source
+// must outlive the Playback.
+class PcmPrefetchSource {
+public:
+    virtual ~PcmPrefetchSource() = default;
+    virtual std::uint64_t frames() const = 0;
+    virtual std::size_t read(std::uint64_t frame, std::span<float> pcm) = 0;
+};
+
 // Keep 4 seconds of exact PCM for revisiting recent positions. The miss path
 // starts a fresh synth: clearing MIDI controllers alone would not reset every voice/sample buffer.
 class Playback {
 public:
-    struct Sources { std::uint64_t file{}, ring{}, synth{}, preroll{}; };
+    struct Sources { std::uint64_t file{}, ring{}, synth{}, preroll{}, prefetch{}; };
 
 private:
     friend struct PcmSpoolTestAccess;
@@ -324,6 +335,7 @@ private:
     std::unique_ptr<Render> render_;
     std::vector<float> cache_ = std::vector<float>(2 * cache_frames);
     PcmSpool spool_;
+    PcmPrefetchSource* prefetch_ = nullptr;
     Sources sources_;
     std::uint64_t cursor_{};
     std::uint64_t rebuilds_{};
@@ -375,10 +387,13 @@ public:
     bool spool_failed() const { return spool_.failed(); }
     Sources sources() const { return sources_; }
 
+    void attach_prefetch(PcmPrefetchSource* prefetch) { prefetch_ = prefetch; }
+
     std::uint64_t seek(std::uint64_t target)
     {
         target = std::min(target, total());
-        if (target >= oldest() || target >= spool_.frames()) align_synth(target);
+        const bool prepared = prefetch_ && target < prefetch_->frames();
+        if (!prepared && (target >= oldest() || target >= spool_.frames())) align_synth(target);
         cursor_ = target;
         return cursor_;
     }
@@ -387,6 +402,16 @@ public:
     {
         std::size_t done = 0;
         while (out.size() >= 2 && cursor_ < total()) {
+            if (prefetch_ && cursor_ < prefetch_->frames()) {
+                const auto n = prefetch_->read(cursor_, out);
+                if (n) {
+                    sources_.prefetch += n;
+                    cursor_ += n;
+                    done += n;
+                    out = out.subspan(2 * n);
+                    continue;
+                }
+            }
             std::size_t n{};
             const auto first_in_ring = oldest();
             if (cursor_ < first_in_ring) {
@@ -406,6 +431,9 @@ public:
                 std::copy_n(cache_.data() + 2 * index, 2 * n, out.data());
                 sources_.ring += n;
             } else {
+                // A prepared seek only moved the cursor; if the prefetch ran
+                // out or failed, rebuild the live synth at the cursor.
+                if (render_->position() != cursor_) align_synth(cursor_);
                 n = produce(out);
                 spool_.append(cursor_, out.first(2 * n));
                 sources_.synth += n;

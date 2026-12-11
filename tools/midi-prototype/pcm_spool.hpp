@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
 #include <utility>
@@ -34,11 +35,29 @@ public:
         : directory_(std::move(options.directory)),
           limit_(std::min(max_bytes, options.limit_bytes) / frame_bytes) {}
 
-    std::uint64_t frames() const { return end_; }
-    bool failed() const { return failed_; }
+    std::uint64_t frames() const
+    {
+        const std::lock_guard lock(mutex_);
+        return end_;
+    }
 
+    bool failed() const
+    {
+        const std::lock_guard lock(mutex_);
+        return failed_;
+    }
+
+    DWORD error() const
+    {
+        const std::lock_guard lock(mutex_);
+        return error_;
+    }
+
+    // A background prefetch thread may append while the audio thread reads.
+    // The mutex serializes the shared file pointer; calls are short (one block).
     void append(std::uint64_t frame, std::span<const float> pcm)
     {
+        const std::lock_guard lock(mutex_);
         if (directory_.empty() || failed_ || frame != end_ || end_ == limit_) return;
         const auto n = std::min<std::uint64_t>(pcm.size() / 2, limit_ - end_);
         if (!n) return;
@@ -54,6 +73,7 @@ public:
 
     std::size_t read(std::uint64_t frame, std::span<float> pcm)
     {
+        const std::lock_guard lock(mutex_);
         if (frame >= end_) return 0;
         const auto n = std::min<std::uint64_t>(pcm.size() / 2, end_ - frame);
         if (!n) return 0;
@@ -79,8 +99,10 @@ private:
     std::filesystem::path directory_;
     const std::uint64_t limit_;
     std::unique_ptr<void, FileDeleter> handle_;
+    mutable std::mutex mutex_;
     std::uint64_t end_{};
     bool failed_{};
+    DWORD error_{};
 
     static constexpr std::uint64_t byte_offset(std::uint64_t frame) { return frame * frame_bytes; }
 
@@ -113,6 +135,7 @@ private:
 
     void disable()
     {
+        if (!error_) error_ = GetLastError();
         handle_.reset();
         end_ = 0;
         failed_ = true;
