@@ -965,8 +965,8 @@ struct PlayerBarLayout {
 
 constexpr bool kMainWindowVsync = true;
 
-// 播放中的主窗口重绘上限。普通页面 30fps 已足够；歌词页的频谱与流光
-// 动画对帧率更敏感，保持 60fps 的顺滑观感。
+// 播放中的主窗口重绘上限。普通页面 30fps 已足够；歌词页只有逐字歌词
+//（增强 LRC/KRC）或流光配色需要 60fps，频谱/普通 LRC/纯音乐按 30fps。
 constexpr Uint64 kMainPlaybackIntervalMs = 33;
 constexpr Uint64 kMainLyricsPageIntervalMs = 16;
 
@@ -1162,6 +1162,8 @@ struct Shell {
 	// 外观：减少动画（vgui 悬停/勾选过渡近似直通）。会话内生效。
 	bool reduce_animations = false;
 	GpuFrameTrialStatus gpu_frame_trial_status = GpuFrameTrialStatus::Unavailable;
+	// 多显卡机器优先使用低功耗（集成）GPU；仅启动创建 GPU 设备前读取。
+	bool gpu_prefer_low_power = false;
 
 	// ReplayGain（P1）：响度归一开关（随 playback.json 持久化）。
 	bool rg_enabled = false;
@@ -5763,6 +5765,29 @@ void on_spectrum_flow_value(vgui_widget* widget, float value, void* user)
 		: "频谱配色：主题渐变", 2000);
 }
 
+void on_gpu_prefer_low_power_value(vgui_widget* widget, float value, void* user)
+{
+	(void)widget;
+	auto* shell = static_cast<Shell*>(user);
+	if (!shell)
+		return;
+	const bool before = shell->store.gpu_prefer_low_power();
+	const bool on = value > 0.5f;
+	if (before == on)
+		return;
+	shell->store.set_gpu_prefer_low_power(on);
+	if (!shell->persist_enabled || !shell->store.save())
+	{
+		shell->store.set_gpu_prefer_low_power(before);
+		shell->pending_content_rebuild = true;
+		show_notice(*shell, "未能确认保存，显卡设置已复原", 3000);
+		return;
+	}
+	shell->gpu_prefer_low_power = on;
+	show_notice(*shell, on ? "已设为优先使用集成显卡，重启后生效"
+		: "已设为优先使用独立显卡，重启后生效", 3000);
+}
+
 void on_reduce_animations_value(vgui_widget* widget, float value, void* user)
 {
 	(void)widget;
@@ -6082,6 +6107,12 @@ void build_settings(Shell& shell)
 	add_label(pb, "歌单与播放历史即时写入；队列、进度、音量、模式每 5 秒及退出时保存",
 		12.0f, kMuted);
 
+	// 性能：多显卡机器可切换优先使用的 GPU；GPU 设备只在启动时创建。
+	vgui_widget* perf = add_section_card(c, "性能");
+	add_switch_row(perf, "优先使用集成显卡（低功耗，重启后生效）",
+		shell.gpu_prefer_low_power, on_gpu_prefer_low_power_value, &shell, false);
+	add_label(perf, "多显卡机器可切换；切换后需要重启播放器。", 12.0f, kMuted);
+
 	vgui_widget* appear = add_section_card(c, "外观");
 	// 配色主题：一排按钮，当前主题用主色按钮高亮。控件颜色在创建时烘进
 	// 去且拾色按主题二选一，切换后必须整树重建（apply_theme_choice 里已
@@ -6136,7 +6167,6 @@ void build_settings(Shell& shell)
 		add_label(appear, "重启生效；减少在途帧可降低延迟，也可能降低高负载下的帧率。",
 			12.0f, kMuted);
 	}
-
 	// 桌面歌词：开关、配色与文字描边。主题强调色在 update_desktop_lyrics
 	// 里逐帧传入；独立歌词色/描边色/文本底色由 Shell 保存并即时套用。
 	vgui_widget* dl = add_section_card(c, "桌面歌词");
@@ -7374,9 +7404,24 @@ void draw_spectrum(vgui_widget*, ovg_ctx_cb* cb, rvg_t* vg,
 		else                      { r = c; b = x; }
 		return Rgb{ r + m, g + m, b + m };
 	};
+	const float seconds = shell.spectrum_flow
+		? static_cast<float>(SDL_GetTicks() % 1'200'000) / 1000.0f : 0.0f;
+	const auto color_at = [&](float t) -> Rgb
+	{
+		if (shell.spectrum_flow)
+		{
+			const float hue = std::fmod(
+				t * 0.55f + seconds * 0.12f + 0.58f, 1.0f);
+			return hsv(hue, 0.82f, 1.0f);
+		}
+		return t < 0.5f ? mix(low, mid, t * 2.0f)
+			: mix(mid, high, (t - 0.5f) * 2.0f);
+	};
 
 	const float pad_x = 28.0f;
 	const float usable = w - 2.0f * pad_x;
+	if (usable <= 1.0f)
+		return;
 	const std::size_t n = std::min<std::size_t>(kBands,
 		static_cast<std::size_t>(std::max(1.0f, usable / 9.0f)));
 	const float gap = 3.0f;
@@ -7386,6 +7431,60 @@ void draw_spectrum(vgui_widget*, ovg_ctx_cb* cb, rvg_t* vg,
 	const float max_h = std::max(8.0f, h - 34.0f);
 	const float radius = std::min(bar_w * 0.45f, 3.5f);
 
+	struct Bar
+	{
+		float bx = 0.0f;
+		float by = 0.0f;
+		float bar_h = 0.0f;
+		float mirror_h = 0.0f;
+		float py = 0.0f;
+		float band_t = 0.0f;
+		bool active = false;
+		bool tip = false;
+		bool peak = false;
+	};
+	std::array<Bar, kBands> bars{};
+	for (std::size_t i = 0; i < n; ++i)
+	{
+		// 频段到柱：用 kBands 个频段里等距取样，保证窗口变窄时不丢两端。
+		// 中央对称样式：频段按「到中心的距离」取——最低频在正中，向两边
+		// 升高。典型音乐能量集中在低中频，拱形自然出现（参考截图样式）。
+		float band_t;  // 0=最低频 1=最高频
+		if (shell.spectrum_centered)
+		{
+			const float c = static_cast<float>(n - 1) * 0.5f;
+			band_t = std::fabs(static_cast<float>(i) - c) /
+				(c > 0.0f ? c : 1.0f);   // 0=中心 1=边缘
+		}
+		else
+		{
+			band_t = n > 1 ? static_cast<float>(i) /
+				static_cast<float>(n - 1) : 0.0f;
+		}
+		const std::size_t src = static_cast<std::size_t>(
+			band_t * static_cast<float>(kBands - 1) + 0.5f);
+		// 轻微 gamma 让中低能量的层次更明显，纯音乐/静音仍归零。
+		const float v = std::pow(std::clamp(
+			shell.spectrum_display[src], 0.0f, 1.0f), 0.78f);
+		Bar& b = bars[i];
+		b.band_t = band_t;
+		b.bar_h = std::max(3.0f, v * max_h);
+		b.bx = x + pad_x + static_cast<float>(i) * (bar_w + gap);
+		b.by = baseline - b.bar_h;
+		b.active = v > 0.02f;
+		b.tip = v > 0.18f;
+		const float held = shell.spectrum_peaks[src] -
+			shell.spectrum_display[src];
+		b.peak = b.active && held > 0.06f;
+		b.mirror_h = std::min(b.bar_h * 0.26f, 14.0f);
+		if (b.peak)
+		{
+			const float pv = std::pow(std::clamp(
+				shell.spectrum_peaks[src], 0.0f, 1.0f), 0.78f);
+			b.py = baseline - std::max(2.0f, pv * max_h) - 5.0f;
+		}
+	}
+
 	// 基线
 	cb->new_path(vg);
 	cb->rectangle(vg, x + pad_x, baseline, usable, 1.0f);
@@ -7393,96 +7492,171 @@ void draw_spectrum(vgui_widget*, ovg_ctx_cb* cb, rvg_t* vg,
 		g_dark_theme ? 0.18f : 0.24f);
 	cb->fill(vg);
 
+	// 合批路径：每层（待机柱/主体/倒影/高光/峰值）一次 path + 一次渐变 fill。
+	// 旧路径每根柱 1~4 次 fill，响度大的歌会把 GPU 拉到待机时的数倍。
+	const bool can_batch = cb->new_pattern_linear &&
+		cb->pattern_add_color_stop && cb->set_source;
+	if (can_batch)
+	{
+		const float center = x + pad_x + usable * 0.5f;
+		const int halves = shell.spectrum_centered ? 2 : 1;
+		for (int half = 0; half < halves; ++half)
+		{
+			const bool left = shell.spectrum_centered && half == 0;
+			const float gx0 = (shell.spectrum_centered && !left)
+				? center : (x + pad_x);
+			const float gx1 = (shell.spectrum_centered && left)
+				? center : (x + pad_x + usable);
+			const auto in_half = [&](const Bar& b)
+			{
+				if (!shell.spectrum_centered)
+					return true;
+				const float mid = b.bx + bar_w * 0.5f;
+				return left ? mid < center : mid >= center;
+			};
+			const auto fill_layer = [&](auto&& emit, float alpha, bool lighten)
+			{
+				cb->new_path(vg);
+				bool any = false;
+				for (std::size_t i = 0; i < n; ++i)
+				{
+					const Bar& b = bars[i];
+					if (in_half(b) && emit(b))
+						any = true;
+				}
+				if (!any)
+					return;
+				auto* pat = cb->new_pattern_linear(vg, gx0, baseline, gx1, baseline);
+				if (!pat)
+				{
+					const Rgb c = color_at(0.5f);
+					cb->set_source_rgba(vg, c.r, c.g, c.b, alpha);
+					cb->fill(vg);
+					return;
+				}
+				const auto stop = [&](float o, Rgb c)
+				{
+					if (lighten)
+					{
+						c.r += (1.0f - c.r) * 0.28f;
+						c.g += (1.0f - c.g) * 0.28f;
+						c.b += (1.0f - c.b) * 0.28f;
+					}
+					cb->pattern_add_color_stop(pat, o, c.r, c.g, c.b, alpha);
+				};
+				if (shell.spectrum_flow)
+				{
+					constexpr int kStops = 16;
+					for (int s = 0; s < kStops; ++s)
+					{
+						const float u = static_cast<float>(s) /
+							static_cast<float>(kStops - 1);
+						const float t = shell.spectrum_centered
+							? (left ? 1.0f - u : u) : u;
+						stop(u, color_at(t));
+					}
+				}
+				else if (shell.spectrum_centered)
+				{
+					if (left)
+					{
+						stop(0.0f, high);
+						stop(0.5f, mid);
+						stop(1.0f, low);
+					}
+					else
+					{
+						stop(0.0f, low);
+						stop(0.5f, mid);
+						stop(1.0f, high);
+					}
+				}
+				else
+				{
+					stop(0.0f, low);
+					stop(0.5f, mid);
+					stop(1.0f, high);
+				}
+				cb->set_source(vg, pat);
+				cb->fill(vg);
+			};
+
+			fill_layer([&](const Bar& b)
+			{
+				if (b.active)
+					return false;
+				cb->rounded_rectangle(vg, b.bx, b.by, bar_w, b.bar_h, radius);
+				return true;
+			}, 0.20f, false);
+			fill_layer([&](const Bar& b)
+			{
+				if (!b.active)
+					return false;
+				cb->rounded_rectangle(vg, b.bx, b.by, bar_w, b.bar_h, radius);
+				return true;
+			}, 0.92f, false);
+			fill_layer([&](const Bar& b)
+			{
+				if (!b.active)
+					return false;
+				cb->rectangle(vg, b.bx, baseline + 4.0f, bar_w, b.mirror_h);
+				return true;
+			}, 0.10f, false);
+			fill_layer([&](const Bar& b)
+			{
+				if (!b.tip)
+					return false;
+				const float tip_h = std::min(3.5f, b.bar_h);
+				cb->rounded_rectangle(vg, b.bx, b.by, bar_w, tip_h,
+					std::min(radius, tip_h * 0.5f));
+				return true;
+			}, 0.95f, true);
+			fill_layer([&](const Bar& b)
+			{
+				if (!b.peak)
+					return false;
+				cb->rounded_rectangle(vg, b.bx, b.py, bar_w, 2.5f, 1.0f);
+				return true;
+			}, 0.55f, false);
+		}
+		return;
+	}
+
+	// 后端不支持渐变时保留逐柱绘制。
 	for (std::size_t i = 0; i < n; ++i)
 	{
-		// 频段到柱：用 kBands 个频段里等距取样，保证窗口变窄时不丢两端。
-		// 中央对称样式：频段按「到中心的距离」取——最低频在正中，向两边
-		// 升高。典型音乐能量集中在低中频，拱形自然出现（参考截图样式）。
-		float pos_t;   // 0=左端 1=右端（线性模式）/ 0=中心 1=两端（对称模式）
-		float band_t;  // 0=最低频 1=最高频
-		if (shell.spectrum_centered)
-		{
-			const float c = static_cast<float>(n - 1) * 0.5f;
-			const float dist = std::fabs(static_cast<float>(i) - c) /
-				(c > 0.0f ? c : 1.0f);   // 0=中心 1=边缘
-			band_t = dist;
-			pos_t = dist;
-		}
-		else
-		{
-			pos_t = n > 1 ? static_cast<float>(i) /
-				static_cast<float>(n - 1) : 0.0f;
-			band_t = pos_t;
-		}
-		const std::size_t src = n == kBands
-			? static_cast<std::size_t>(band_t * static_cast<float>(kBands - 1) + 0.5f)
-			: (n > 1
-				? static_cast<std::size_t>(band_t * static_cast<float>(kBands - 1) + 0.5f)
-				: 0);
-		const float t = band_t;
-		Rgb col = t < 0.5f ? mix(low, mid, t * 2.0f)
-			: mix(mid, high, (t - 0.5f) * 2.0f);
-		// 流光变换：色相随频段位置与时间流动（彩虹波，每秒 12% 相位）。
-		if (shell.spectrum_flow)
-		{
-			const float seconds =
-				static_cast<float>(SDL_GetTicks() % 1'200'000) / 1000.0f;
-			const float hue = std::fmod(
-				band_t * 0.55f + seconds * 0.12f + 0.58f, 1.0f);
-			col = hsv(hue, 0.82f, 1.0f);
-		}
-
-		// 轻微 gamma 让中低能量的层次更明显，纯音乐/静音仍归零。
-		const float v = std::pow(std::clamp(
-			shell.spectrum_display[src], 0.0f, 1.0f), 0.78f);
-		const float bar_h = std::max(3.0f, v * max_h);
-		const float bx = x + pad_x + static_cast<float>(i) * (bar_w + gap);
-		const float by = baseline - bar_h;
-
-		// 主体（无声音时是一排很淡的待机小点，明确这里是频谱区）
+		const Bar& b = bars[i];
+		const Rgb col = color_at(b.band_t);
 		cb->new_path(vg);
-		cb->rounded_rectangle(vg, bx, by, bar_w, bar_h, radius);
+		cb->rounded_rectangle(vg, b.bx, b.by, bar_w, b.bar_h, radius);
 		cb->set_source_rgba(vg, col.r, col.g, col.b,
-			v > 0.02f ? 0.92f : 0.20f);
+			b.active ? 0.92f : 0.20f);
 		cb->fill(vg);
-
-		if (v > 0.02f)
+		if (!b.active)
+			continue;
+		if (b.tip)
 		{
-			// 柱顶高光只在柱子有一定高度时才画，避免矮柱连成一条白线。
-			if (v > 0.18f)
-			{
-				const float tip_h = std::min(3.5f, bar_h);
-				cb->new_path(vg);
-				cb->rounded_rectangle(vg, bx, by, bar_w, tip_h,
-					std::min(radius, tip_h * 0.5f));
-				cb->set_source_rgba(vg,
-					col.r + (1.0f - col.r) * 0.28f,
-					col.g + (1.0f - col.g) * 0.28f,
-					col.b + (1.0f - col.b) * 0.28f, 0.95f);
-				cb->fill(vg);
-			}
-
-			// 峰值帽：只在明显高于当前柱时画，才看得出「保持」。
-			const float held = shell.spectrum_peaks[src] -
-				shell.spectrum_display[src];
-			if (held > 0.06f)
-			{
-				const float pv = std::pow(std::clamp(
-					shell.spectrum_peaks[src], 0.0f, 1.0f), 0.78f);
-				const float py = baseline - std::max(2.0f, pv * max_h) - 5.0f;
-				cb->new_path(vg);
-				cb->rounded_rectangle(vg, bx, py, bar_w, 2.5f, 1.0f);
-				cb->set_source_rgba(vg, col.r, col.g, col.b, 0.55f);
-				cb->fill(vg);
-			}
-
-			// 底部倒影
-			const float mirror_h = std::min(bar_h * 0.26f, 14.0f);
+			const float tip_h = std::min(3.5f, b.bar_h);
 			cb->new_path(vg);
-			cb->rectangle(vg, bx, baseline + 4.0f, bar_w, mirror_h);
-			cb->set_source_rgba(vg, col.r, col.g, col.b, 0.10f);
+			cb->rounded_rectangle(vg, b.bx, b.by, bar_w, tip_h,
+				std::min(radius, tip_h * 0.5f));
+			cb->set_source_rgba(vg,
+				col.r + (1.0f - col.r) * 0.28f,
+				col.g + (1.0f - col.g) * 0.28f,
+				col.b + (1.0f - col.b) * 0.28f, 0.95f);
 			cb->fill(vg);
 		}
+		if (b.peak)
+		{
+			cb->new_path(vg);
+			cb->rounded_rectangle(vg, b.bx, b.py, bar_w, 2.5f, 1.0f);
+			cb->set_source_rgba(vg, col.r, col.g, col.b, 0.55f);
+			cb->fill(vg);
+		}
+		cb->new_path(vg);
+		cb->rectangle(vg, b.bx, baseline + 4.0f, bar_w, b.mirror_h);
+		cb->set_source_rgba(vg, col.r, col.g, col.b, 0.10f);
+		cb->fill(vg);
 	}
 }
 
@@ -8350,13 +8524,21 @@ struct VguiHost::Impl {
 			(playing || spectrum_moving);
 		const Uint64 now = SDL_GetTicks();
 		const bool continuous = playing || spectrum_moving || flow_animation;
-		// 歌词页的频谱/流光要 60fps 才顺滑；其它页面维持 30fps 省 GPU。
 		const bool lyrics_page = shell.current_page == Page::Lyrics &&
 			shell.spectrum_widget;
-		const Uint64 playback_interval = lyrics_page
+		// 逐字歌词（增强 LRC/KRC）和流光配色需要 60fps；频谱、普通 LRC
+		// 和纯音乐按 30fps。
+		bool lyrics_smooth = lyrics_page && shell.spectrum_flow;
+		if (lyrics_page && !lyrics_smooth && !shell.lyrics_leading &&
+			shell.lyrics_active < shell.lyrics.lines.size())
+			lyrics_smooth = !shell.lyrics.lines[shell.lyrics_active].spans.empty();
+		const Uint64 playback_interval = lyrics_page && lyrics_smooth
 			? kMainLyricsPageIntervalMs : kMainPlaybackIntervalMs;
-		const bool playback_frame = continuous &&
-			now - last_main_render_ms >= playback_interval;
+		// deadline 以「上一帧开始时刻」为基准：渲染本身的耗时不会挤进
+		// 下一帧间隔，也不会因为 8ms 轮询取整把 16ms 帧拖成 24/32ms。
+		const Uint64 next_playback_ms = last_main_render_ms + playback_interval;
+		const Uint64 frame_now = SDL_GetTicks();
+		const bool playback_frame = continuous && frame_now >= next_playback_ms;
 
 		bool render_due = app->should_render(window) || size_changed;
 		if (render_due && !size_changed && !playback_frame)
@@ -8391,12 +8573,21 @@ struct VguiHost::Impl {
 
 		if (!render_due && !playback_frame)
 		{
-			// 主窗口没有可见变化：只把桌面歌词这一帧补上，然后降频空转。
+			// 主窗口没有可见变化：只把桌面歌词这一帧补上，然后睡到动画
+			// deadline；连续播放时最多睡 8ms，兼顾输入响应和 60fps 精度。
 			render_desktop_lyrics_only();
-			SDL_Delay(continuous ? 8 : 16);
+			Uint32 wait_ms = 16;
+			if (continuous)
+			{
+				const Uint64 remaining = next_playback_ms > frame_now
+					? next_playback_ms - frame_now : 1;
+				wait_ms = static_cast<Uint32>(std::min<Uint64>(remaining, 8));
+			}
+			SDL_Delay(std::max<Uint32>(wait_ms, 1));
 			return;
 		}
 
+		const Uint64 render_start_ms = SDL_GetTicks();
 		if (!vgpu_acquire_swapchain(app->vgctx, fbo, 1, true))
 		{
 			// 主窗口交换链暂时不可用（遮挡/最小化边缘）时，浮层仍可渲染。
@@ -8441,9 +8632,10 @@ struct VguiHost::Impl {
 			desktop_lyrics->append_draw_data(drawable);
 		drawable.render(app->vgctx);
 
-		// 本帧主窗口已提交：清脏标记并记录时刻，供播放中 30fps 节流使用。
+		// 本帧主窗口已提交：清脏标记并记录帧开始时刻。下一帧 deadline
+		// 从这里加间隔，渲染耗时不会顺延 60/30fps 的节拍。
 		app->note_rendered(window);
-		last_main_render_ms = SDL_GetTicks();
+		last_main_render_ms = render_start_ms;
 	}
 };
 
@@ -8475,6 +8667,22 @@ bool VguiHost::create(const char* title, int width, int height)
 		return false;
 	}
 
+	// playback.json 里的显卡偏好必须在创建 GPU 设备之前读取；显式环境变量
+	// 仍作为调试覆盖，未设置时按设置项选择低功耗/高性能适配器。
+	const std::uint64_t store_t0 = SDL_GetTicks();
+	if (self.shell.store.load())
+	{
+		std::printf("[playback] restored %zu playlists, %zu history entries, "
+			"%zu queued tracks\n",
+			self.shell.store.playlists().size(),
+			self.shell.store.history(0).size(),
+			self.shell.store.session().queue.size());
+	}
+	const std::uint64_t store_t1 = SDL_GetTicks();
+	if (!SDL_GetHint(SDL_HINT_RENDER_GPU_LOW_POWER))
+		SDL_SetHint(SDL_HINT_RENDER_GPU_LOW_POWER,
+			self.shell.store.gpu_prefer_low_power() ? "1" : "0");
+
 	if (!self.app->init_gpu(true) && !self.app->init_gpu(false))
 	{
 		std::fprintf(stderr, "vgui host: failed to create GPU device: %s\n", SDL_GetError());
@@ -8496,15 +8704,6 @@ bool VguiHost::create(const char* title, int width, int height)
 				self.shell.library.storage_path()).c_str());
 	}
 	const std::uint64_t t1 = SDL_GetTicks();
-	// 歌单 / 播放历史 / 上次播放现场（独立的 playback.json）。
-	if (self.shell.store.load())
-	{
-		std::printf("[playback] restored %zu playlists, %zu history entries, "
-			"%zu queued tracks\n",
-			self.shell.store.playlists().size(),
-			self.shell.store.history(0).size(),
-			self.shell.store.session().queue.size());
-	}
 	// 恢复持久化的配色主题：调色板与 shell.dark/theme_index 在建窗与
 	// 首屏构建之前就位。注意 apply_palette 收的是主题下标，不能把
 	// shell.dark（bool）隐式传进去——true 会变成下标 1（亮色）。
@@ -8517,6 +8716,8 @@ bool VguiHost::create(const char* title, int width, int height)
 		self.shell.rg_enabled = self.shell.store.rg_enabled();
 		self.shell.spectrum_centered = self.shell.store.spectrum_centered();
 		self.shell.spectrum_flow = self.shell.store.spectrum_flow();
+		self.shell.gpu_prefer_low_power =
+			self.shell.store.gpu_prefer_low_power();
 		// 桌面歌词开关/锁定态：在首屏构建前恢复，设置页开关与播放栏
 		// 「词」按钮才能显示正确状态。
 		self.shell.desktop_lyrics_on =
@@ -8703,7 +8904,7 @@ bool VguiHost::create(const char* title, int width, int height)
 	// 启动分段耗时：大曲库下用来看瓶颈在磁盘/JSON 还是首屏构建。
 	std::printf("[startup] library=%llums playback=%llums ui=%llums\n",
 		static_cast<unsigned long long>(t1 - t0),
-		static_cast<unsigned long long>(t2 - t1),
+		static_cast<unsigned long long>(store_t1 - store_t0),
 		static_cast<unsigned long long>(t3 - t2));
 	vgui_context_add_key_handler(self.ui, &Impl::on_key, &self);
 

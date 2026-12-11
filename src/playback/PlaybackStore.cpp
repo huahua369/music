@@ -330,6 +330,7 @@ bool PlaybackStore::load()
 	rg_enabled_ = get_or<int>(j, "rg_enabled", 0) != 0;
 	spectrum_centered_ = get_or<int>(j, "spectrum_centered", 0) != 0;
 	spectrum_flow_ = get_or<int>(j, "spectrum_flow", 0) != 0;
+	gpu_prefer_low_power_ = get_or<int>(j, "gpu_prefer_low_power", 0) != 0;
 	// 均衡器：顶层 "eq"。旧文件没有该键时保持默认（关闭、平直）。
 			if (const auto it = j.find("eq");
 				it != j.end() && it->is_object())
@@ -433,6 +434,7 @@ bool PlaybackStore::save() const
 	j["rg_enabled"] = rg_enabled_ ? 1 : 0;
 	j["spectrum_centered"] = spectrum_centered_ ? 1 : 0;
 	j["spectrum_flow"] = spectrum_flow_ ? 1 : 0;
+	j["gpu_prefer_low_power"] = gpu_prefer_low_power_ ? 1 : 0;
 	j["session"] = std::move(s);
 		json e;
 		e["enabled"] = eq_.enabled ? 1 : 0;

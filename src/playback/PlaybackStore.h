@@ -158,6 +158,9 @@ public:
 	// Vulkan/VSYNC 单在途帧试用；只从主文件恢复明确授权。
 	bool gpu_single_frame_trial() const { return gpu_single_frame_trial_; }
 	void set_gpu_single_frame_trial(bool on) { gpu_single_frame_trial_ = on; }
+	// 多显卡机器优先使用低功耗（集成）GPU；启动创建 GPU 设备前读取。
+	bool gpu_prefer_low_power() const { return gpu_prefer_low_power_; }
+	void set_gpu_prefer_low_power(bool on) { gpu_prefer_low_power_ = on; }
 	// ReplayGain 开关；旧文件缺键时为 false。
 	bool rg_enabled() const { return rg_enabled_; }
 	void set_rg_enabled(bool on) { rg_enabled_ = on; }
@@ -194,6 +197,7 @@ private:
 	int theme_index_ = 0;
 	bool reduce_animations_ = false;
 	bool gpu_single_frame_trial_ = false;
+	bool gpu_prefer_low_power_ = false;
 	bool rg_enabled_ = false;
 	bool spectrum_centered_ = false;
 	bool spectrum_flow_ = false;
