@@ -122,6 +122,7 @@ void WaveformPreview::cancel()
 	wanted_ = 0;
 	attempted_ = false;
 	peaks_.clear();
+	++revision_;
 }
 
 void WaveformPreview::update(std::uint64_t playback_id, const std::string& path, double duration_ms)
@@ -139,7 +140,10 @@ void WaveformPreview::update(std::uint64_t playback_id, const std::string& path,
 		{
 			auto result = task_.get();
 			if (!stop_.stop_requested())
+			{
 				peaks_ = std::move(result);
+				++revision_;
+			}
 		}
 		if (!task_.valid() && wanted_ && !attempted_)
 		{

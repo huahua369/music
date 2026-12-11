@@ -1,4 +1,4 @@
-# MIDI wave-one probe (Windows/MSVC)
+# MIDI wave-one probe (Windows x64/MSVC)
 
 Standalone CMake project for the [MIDI implementation plan](doc:d1). It does not change or link into the player. Do not ship the probe or treat the local install tree as a completed redistribution package.
 
@@ -67,11 +67,11 @@ In the `hit` control, sequential rendering prepares PCM without sending audio to
 
 ### Other controls
 
-- Repeat with `Debug` in a distinct build directory. For the x86 linker and MIDI DLL smoke test, use an x86 developer shell, x86 FluidSynth inputs and `-DMIDI_PROTO_AUDIO=OFF` (the project does not require an x86 SDL install for this check).
+- Repeat with `Debug` in a distinct x64 build directory.
 - `bench <long.mid> [bank]` reports parsing, decoder open (including bank load) and the first PCM pull separately. It starts after the DLL loads and does not measure device latency. `selftest` also compares windows around a 179-second seek with a streaming linear reference; it does not allocate the whole recording.
 - `bankcheck <bank>` is a headless screening check for a candidate default bank: it selects bank 0 programs 0–127 and bank 128 program 0 explicitly, without FluidSynth's program-change fallback. It plays key 60 for each melodic preset and keys 35–81 for the standard drum kit, at velocity 96. It requires finite PCM with a peak above `1e-5` within 256 ms. Failure can mean a missing preset, an unmapped key, or simply no signal above threshold in that window. This is not a timbre, full key/velocity coverage, or licensing check. Run `selftest <fixtures> [bank]` to exercise the full PCM fixtures against the candidate separately.
 - On first MIDI use, the probe disables FluidSynth's own output drivers before creating settings, so it does not enumerate unused devices. Audio still runs through SDL; the WAV path never initializes FluidSynth.
-- `verify-install.py <install> <fixtures> <x86-fluid-dll>` checks the x64 install outside its working directory, normal MIDI, and whether WAV still plays if the MIDI DLL, `sndfile.dll`, or the SoundFont is absent or the main DLL is the wrong architecture. It runs against its own temporary copies and uses SDL's dummy driver. `--dependency` and `--runtime` match the respective local DLL names.
+- `verify-install.py <install> <fixtures> <wrong-arch-dll>` checks the x64 install outside its working directory, normal MIDI, and whether WAV still plays if the MIDI DLL, `sndfile.dll`, or the SoundFont is absent or the main DLL is the wrong architecture. Use an existing incompatible DLL as the test input; this does not require a non-x64 build of the player or probe. The script uses temporary copies and SDL's dummy driver. `--dependency` and `--runtime` match the respective local DLL names.
 - `midi-probe play <file.mid> [seek-ms [marker-start-ms [bank]]]` uses SDL's default output. Specify `0 0 <bank>` to play a candidate bank without seeking or checking a late marker. The measured onset is at the SDL device postmix, **not** after the physical speaker; the device is open before the timer starts. The optional marker checks sustained nonzero PCM in a 40 ms window measured from onset (try `play device.mid 0 920` for a marker after sequence end). Omit `SDL_AUDIODRIVER` for the host's default device; use `dummy` for a non-audible control. `play long.mid 179000 850` on the generated three-minute fixture exercises long forward seeking without playing the whole fixture. A path override is for this run only and does not change the default install.
 - To retain asset notices alongside the probe, pass a semicolon-separated `MIDI_SOUNDFONT_NOTICES`. The older release ZIP already contains a different `SDL3.dll` for its own CLI; the prototype does not use that CLI or include that DLL in its test installation.
 

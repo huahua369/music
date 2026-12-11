@@ -1,8 +1,8 @@
 cmake_minimum_required(VERSION 3.24)
 project(music_midi_prototype LANGUAGES CXX)
 
-if(NOT WIN32 OR NOT MSVC)
-    message(FATAL_ERROR "The prototype validates the Windows MSVC packaging path")
+if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
+    message(FATAL_ERROR "The prototype requires the Windows x64 MSVC toolchain")
 endif()
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 

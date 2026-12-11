@@ -965,6 +965,15 @@ struct PlayerBarLayout {
 
 constexpr bool kMainWindowVsync = true;
 
+// 播放中的主窗口重绘上限。普通页面 30fps 已足够；歌词页的频谱与流光
+// 动画对帧率更敏感，保持 60fps 的顺滑观感。
+constexpr Uint64 kMainPlaybackIntervalMs = 33;
+constexpr Uint64 kMainLyricsPageIntervalMs = 16;
+
+// 搜索框保持焦点时，vgui 只为编辑光标的闪烁持续请求帧。窗口在前台时
+// 按这个间隔出帧，光标仍能看出闪动；退到后台则完全停帧，等输入再醒。
+constexpr Uint64 kIdleCaretIntervalMs = 250;
+
 enum class GpuFrameTrialStatus { Unavailable, Default, Single, Recovery, Failed };
 
 GpuFrameTrialStatus configure_gpu_frame_trial(SDL_GPUDevice* device, bool vsync, bool trial)
@@ -1001,6 +1010,7 @@ GpuFrameTrialStatus configure_gpu_frame_trial(SDL_GPUDevice* device, bool vsync,
 struct Shell {
 	music::audio::AudioEngine* audio = nullptr;
 	vgui_context* ui = nullptr;          // 供主题切换重建整棵 UI 用
+	os_window* main_window = nullptr;    // 主窗口，按需渲染时主动请求重绘
 	bool dark = true;
 	int theme_index = 0;   // kThemes 下标（外观卡片按钮 + Ctrl+T 循环）
 	// 主题按钮回调载荷，随设置页重建回收。
@@ -1285,6 +1295,7 @@ struct Shell {
 	double slider_duration_ms = -1.0;
 	std::uint64_t slider_playback_id = 0;
 	music::audio::WaveformPreview waveform;
+	std::uint64_t waveform_revision = 0;
 	std::uint64_t shown_queue_revision = static_cast<std::uint64_t>(-1);
 	std::size_t shown_current = music::playback::PlayQueue::npos;
 	std::uint64_t last_ended_playback_id = 0;
@@ -1487,6 +1498,14 @@ void show_notice(Shell& shell, std::string text, Uint64 duration_ms = 2500)
 {
 	shell.notice = std::move(text);
 	shell.notice_until = SDL_GetTicks() + duration_ms;
+}
+
+// 主窗口按需渲染：不经过 vgui setter 的视觉变化（波形后台完成、seek 落定）
+// 需要显式叫醒一帧，否则暂停时界面可能停在旧画面。
+void request_main_render(Shell& shell, int settle = 0)
+{
+	if (shell.main_window)
+		shell.main_window->request_render(settle);
 }
 
 // ---- 睡眠定时（不持久化：每次启动都是关的）----
@@ -2288,6 +2307,8 @@ void refresh_player(Shell& shell)
 		{
 			shell.seek_hold_until = SDL_GetTicks() + 250;
 			shell.seek_hold_playback_id = shell.pending_seek_playback_id;
+			// 暂停时拖动进度条：位置落定不经过 vgui setter，补一帧刷新滑块。
+			request_main_render(shell);
 		}
 	}
 
@@ -2401,6 +2422,12 @@ void refresh_player(Shell& shell)
 	}
 
 	shell.waveform.update(snap.playback_id, snap.advance_path, snap.duration_ms);
+	if (shell.waveform.revision() != shell.waveform_revision)
+	{
+		shell.waveform_revision = shell.waveform.revision();
+		// 后台波形完成/换曲清空不经过 vgui setter，暂停时也要补一帧。
+		request_main_render(shell);
+	}
 	if (shell.seek_button && !vgui_context_has_pointer_capture(shell.ui))
 		shell.seek_button = 0;
 	shell.slider_playback_id = snap.duration_ms > 0.0 ? snap.playback_id : 0;
@@ -7832,6 +7859,10 @@ void restore_session(Shell& shell)
 struct VguiHost::Impl {
 	app_mgr* app = nullptr;
 	SDL_Tray* tray = nullptr;
+	// 主窗口按需渲染：最近一次成功提交的时刻（播放中限 30fps），以及
+	// 冒烟测试强制逐帧绘制的开关（保持“渲染 N 帧”的原语义）。
+	Uint64 last_main_render_ms = 0;
+	bool smoke_render_all = false;
 	// 托盘菜单项回调载荷（命令编号），随托盘销毁回收。
 	std::vector<std::unique_ptr<int>> tray_targets;
 
@@ -8213,34 +8244,18 @@ struct VguiHost::Impl {
 			return;
 		}
 
-		if (!vgpu_acquire_swapchain(app->vgctx, fbo, 1, true))
+		// 按需渲染：先跑完这一帧的逻辑，再决定要不要获取交换链并重绘。
+		// 尺寸用窗口真实像素同步，未绘制的帧也要保证布局与命中测试正确。
+		int win_w = width;
+		int win_h = height;
+		SDL_GetWindowSizeInPixels(window->window, &win_w, &win_h);
+		bool size_changed = false;
+		if (win_w > 0 && win_h > 0 && (win_w != width || win_h != height))
 		{
-			// 主窗口交换链暂时不可用（遮挡/最小化边缘）时，浮层仍可渲染。
-			update_desktop_lyrics(delta);
-			render_desktop_lyrics_only();
-			return;
-		}
-
-		const int w = static_cast<int>(fbo->display_size.x);
-		const int h = static_cast<int>(fbo->display_size.y);
-		if (w <= 0 || h <= 0)
-		{
-			update_desktop_lyrics(delta);
-			render_desktop_lyrics_only();
-			return;
-		}
-
-		if (w != width || h != height)
-		{
-			width = w;
-			height = h;
-			vgui_context_set_size(ui, w, h);
-		}
-		if (fbo->upsize)
-		{
-			fbo->upsize = false;
-			canvas->width = w;
-			canvas->height = h;
+			width = win_w;
+			height = win_h;
+			vgui_context_set_size(ui, win_w, win_h);
+			size_changed = true;
 		}
 
 		vgui_update(ui, delta);
@@ -8294,7 +8309,7 @@ struct VguiHost::Impl {
 		}
 		if (shell.pending_search_refresh)
 			refresh_search_results(shell);
-		layout_player_bar(shell, w);
+		layout_player_bar(shell, width);
 		refresh_player(shell);
 		smtc_tick();
 		// 睡眠定时：到点前淡出、到点暂停；设置页可见时刷新剩余时间标签。
@@ -8309,6 +8324,110 @@ struct VguiHost::Impl {
 
 		update_desktop_lyrics(delta);
 
+		// 冒烟测试逐帧强制重绘，保持“渲染 N 帧”的既有语义。
+		if (smoke_render_all)
+			window->request_render(0);
+
+		const music::audio::Snapshot snap = audio.snapshot();
+		const bool playing = snap.state == music::audio::PlayerState::Playing ||
+			snap.state == music::audio::PlayerState::Loading;
+		// 歌词页频谱：播放中持续变化；暂停后还需要几帧把柱子和峰值衰减到 0。
+		bool spectrum_moving = false;
+		if (shell.current_page == Page::Lyrics && shell.spectrum_widget)
+		{
+			for (const float v : shell.spectrum_display)
+				if (v > 0.002f) { spectrum_moving = true; break; }
+			if (!spectrum_moving)
+			{
+				for (const float v : shell.spectrum_peaks)
+					if (v > 0.002f) { spectrum_moving = true; break; }
+			}
+		}
+		// 流光配色随时间流动，是歌词页的常驻动画；但只在播放中（或频谱
+		// 还在衰减）时保留，暂停静止后停帧，避免停在歌词页时空耗 GPU。
+		const bool flow_animation = shell.current_page == Page::Lyrics &&
+			shell.spectrum_widget && shell.spectrum_flow &&
+			(playing || spectrum_moving);
+		const Uint64 now = SDL_GetTicks();
+		const bool continuous = playing || spectrum_moving || flow_animation;
+		// 歌词页的频谱/流光要 60fps 才顺滑；其它页面维持 30fps 省 GPU。
+		const bool lyrics_page = shell.current_page == Page::Lyrics &&
+			shell.spectrum_widget;
+		const Uint64 playback_interval = lyrics_page
+			? kMainLyricsPageIntervalMs : kMainPlaybackIntervalMs;
+		const bool playback_frame = continuous &&
+			now - last_main_render_ms >= playback_interval;
+
+		bool render_due = app->should_render(window) || size_changed;
+		if (render_due && !size_changed && !playback_frame)
+		{
+			// should_render 为真但没有任何脏标记：只剩动画在请求帧。
+			// 搜索框保持焦点时，vgui 的编辑光标会一直请求 60fps；这种
+			// 情况下降到 4fps（窗口不在前台则停帧），其它动画（菜单、
+			// 弹窗、提示、拖拽）仍按原节奏立即重绘。
+			const bool dirty = window->needs_render ||
+				window->settle_frames > 0 ||
+				vgui_context_paint_revision(ui) != window->last_paint_revision;
+			if (!dirty)
+			{
+				vgui_widget* focus = vgui_get_focus(ui);
+				const bool idle_caret = focus &&
+					vgui_widget_get_kind(focus) == VGUI_EDIT &&
+					!vgui_modal_active(ui) &&
+					!vgui_context_get_open_menu(ui) &&
+					!vgui_context_tooltip_visible(ui) &&
+					!vgui_context_has_pointer_capture(ui) &&
+					vgui_toast_count(ui) == 0;
+				if (idle_caret)
+				{
+					const bool foreground =
+						(SDL_GetWindowFlags(window->window) &
+							SDL_WINDOW_INPUT_FOCUS) != 0;
+					render_due = foreground &&
+						now - last_main_render_ms >= kIdleCaretIntervalMs;
+				}
+			}
+		}
+
+		if (!render_due && !playback_frame)
+		{
+			// 主窗口没有可见变化：只把桌面歌词这一帧补上，然后降频空转。
+			render_desktop_lyrics_only();
+			SDL_Delay(continuous ? 8 : 16);
+			return;
+		}
+
+		if (!vgpu_acquire_swapchain(app->vgctx, fbo, 1, true))
+		{
+			// 主窗口交换链暂时不可用（遮挡/最小化边缘）时，浮层仍可渲染。
+			// 失败通常是瞬态，睡一拍避免空转把 CPU 打满。
+			render_desktop_lyrics_only();
+			SDL_Delay(8);
+			return;
+		}
+
+		const int w = static_cast<int>(fbo->display_size.x);
+		const int h = static_cast<int>(fbo->display_size.y);
+		if (w <= 0 || h <= 0)
+		{
+			render_desktop_lyrics_only();
+			SDL_Delay(8);
+			return;
+		}
+
+		if (w != width || h != height)
+		{
+			width = w;
+			height = h;
+			vgui_context_set_size(ui, w, h);
+		}
+		if (fbo->upsize)
+		{
+			fbo->upsize = false;
+			canvas->width = w;
+			canvas->height = h;
+		}
+
 		commands->clear(canvas);
 		commands->reset_clip(canvas, 1);
 		vgui_draw(ui, commands, canvas);
@@ -8321,6 +8440,10 @@ struct VguiHost::Impl {
 		if (desktop_lyrics)
 			desktop_lyrics->append_draw_data(drawable);
 		drawable.render(app->vgctx);
+
+		// 本帧主窗口已提交：清脏标记并记录时刻，供播放中 30fps 节流使用。
+		app->note_rendered(window);
+		last_main_render_ms = SDL_GetTicks();
 	}
 };
 
@@ -8442,6 +8565,9 @@ bool VguiHost::create(const char* title, int width, int height)
 	}
 
 	apply_app_icon(self.window);
+	self.shell.main_window = self.window;
+	// 主窗口按需渲染：只有内容变化或动画进行时才获取交换链并提交。
+	self.app->set_render_on_change(true);
 
 	self.width = win_w;
 	self.height = win_h;
@@ -8639,6 +8765,8 @@ int VguiHost::run(int max_frames)
 	if (max_frames > 0)
 	{
 		impl_->shell.persist_enabled = false;
+		// 按需渲染下静止页面不会重绘；冒烟测试保持逐帧提交的既有语义。
+		impl_->smoke_render_all = true;
 		if (!test_player_bar_layout(impl_->fonts))
 			return 1;
 	}

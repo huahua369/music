@@ -12,7 +12,7 @@ Windows 本地音乐播放器（开发中）。技术栈：C++23、SDL3、vgui�
 
 ## 环境要求
 
-- Windows 10/11
+- Windows 10/11 x64（仅构建、验证和发布 x64 版本，见[架构支持范围](docs/decisions/windows-x64-only.md)）
 - Visual Studio 2022/2026，安装“使用 C++ 的桌面开发”
 - CMake 3.24+
 - Ninja
@@ -28,7 +28,7 @@ vgui 位于 `third_party/vgui`，其嵌套子模块 `third_party/ovg` 也会一�
 
 ## 构建
 
-在 Visual Studio 开发者命令提示符中执行：
+在 Visual Studio 的 **x64 Native Tools Command Prompt** 中执行：
 
 ```powershell
 cmake --preset x64-debug
@@ -284,14 +284,19 @@ cmake --build out/build/x64-debug --target music_icon_tool
 
 ## 打包（M7）
 
-Release 构建后用 CPack 出便携 ZIP（music.exe + fontconfig 配置 + 文档与许可证）：
+在仓库根目录从 `x64-release` 构建树生成 Windows x64 便携 ZIP（`music.exe`、文档和许可证）：
 
 ```powershell
+cmake --preset x64-release
+if ($LASTEXITCODE -ne 0) { throw 'x64 Release 配置失败' }
 cmake --build --preset x64-release
-cd outuildd-release
-cpack -G ZIP -B ..\..\package
+if ($LASTEXITCODE -ne 0) { throw 'x64 Release 构建失败' }
+cpack -G ZIP --config out/build/x64-release/CPackConfig.cmake -B out/package
+if ($LASTEXITCODE -ne 0) { throw 'x64 ZIP 打包失败' }
 # 产物 out/package/music-<版本>-win-x64.zip，解压即用
 ```
+
+正式发布前，从新生成的 ZIP 解压 `music.exe`，用 `dumpbin /headers` 确认机器类型为 `8664 (x64)`。不要从旧构建树打包，也不要仅凭 ZIP 文件名确认架构。
 
 崩溃转储：未处理 SEH 异常与 `std::terminate` 会把 minidump 写到 `%APPDATA%\music\MusicPlayer\dumps\`（`--crash-test` 可人工验证）。
 

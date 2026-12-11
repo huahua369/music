@@ -53,9 +53,17 @@ constexpr int kWindowWidth = 960;    // 逻辑点，实际像素由 DPI 缩放
 constexpr int kWindowHeight = 168;
 constexpr float kPi = 3.14159265358979323846f;
 
-// 进度变化的最小重绘间隔。回读是 GPU -> CPU 的整窗拷贝，30fps 足够顺滑，
-// 也能避免在主循环里每帧都做一次下载。
-constexpr Uint64 kMinRenderIntervalMs = 33;
+// 桌面歌词的重绘上限。每次重绘都要录一遍带描边/阴影的矢量文字、渲染
+// 离屏 FBO，再把整窗回读给分层窗口；20fps 足以让逐字填充保持连贯，
+// 也把这条链路的 GPU 占用压到 60fps 主循环的三分之一。
+constexpr Uint64 kMinRenderIntervalMs = 50;
+
+// 进度至少让填充边缘移动这么多物理像素才值得重绘。按 fraction 判断时，
+// 短句上 0.0015 的进度变化还不到一个像素，却会触发整窗渲染与回读。
+constexpr float kMinFillDeltaPx = 1.5f;
+
+// 填充边缘一次后退超过这个像素数视为拖动/seek 回跳：立即重绘，不等间隔。
+constexpr float kSeekJumpPx = 12.0f;
 
 constexpr std::uint32_t kHintText = 0x8CFFFFFF;
 constexpr std::uint32_t kShadow = 0x9E000000;
@@ -341,6 +349,8 @@ struct DesktopLyrics::Impl {
 	bool drawn_lines_empty = true;
 	std::size_t drawn_active = 0;
 	LyricProgress drawn_progress;
+	LyricHighlightSpan drawn_highlight;
+	LyricHighlightSpan painted_highlight;
 	bool drawn_locked = true;
 	std::uint32_t drawn_accent = 0;
 
@@ -595,7 +605,15 @@ struct DesktopLyrics::Impl {
 		if (app && app->device)
 			SDL_WaitForGPUIdle(app->device);
 		vgpu_destroy_fbo(&fbo);
-		fbo = vgpu_create_fbo(gpu_ctx, width, height);
+		// 浮层只有文字与圆角图形。沿用主上下文的 8x MSAA 会让这个每帧
+		// 重绘的离屏目标多出一倍的填充与解析带宽；4x 已能覆盖矢量描边
+		// 的边缘，必要时回退到上下文默认值。
+		int samples = 0;
+		if (app && app->device && SDL_GPUTextureSupportsSampleCount(app->device,
+			vgpu_color_format(gpu_ctx), SDL_GPU_SAMPLECOUNT_4))
+			samples = 4;
+		fbo = vgpu_create_fbo(gpu_ctx, width, height, nullptr, 0,
+			SDL_GPU_TEXTUREFORMAT_INVALID, samples);
 		// 同一张纹理每帧重写时，cycle 让 SDL 轮换内部资源，避免和上一帧
 		// 尚未完成的绘制产生写-写依赖。
 		fbo.cycle_target = true;
@@ -1075,19 +1093,26 @@ struct DesktopLyrics::Impl {
 			active != drawn_active ||
 			locked != drawn_locked ||
 			accent != drawn_accent;
-		const bool progress_moved =
+		// 逐字时间轴的词边界变化是离散跳变，必须立即重绘；词内进度则按
+		// 上次绘制的填充像素区间推算新宽度，边缘移动不足 1.5 像素时跳过。
+		const bool span_changed =
 			progress.begin_byte != drawn_progress.begin_byte ||
-			progress.end_byte != drawn_progress.end_byte ||
-			std::fabs(progress.fraction - drawn_progress.fraction) >= 0.0015f;
-		const bool rewound = progress.begin_byte < drawn_progress.begin_byte ||
-			(progress.begin_byte == drawn_progress.begin_byte &&
-				progress.fraction < drawn_progress.fraction);
+			progress.end_byte != drawn_progress.end_byte;
+		const float fraction = std::clamp(progress.fraction, 0.0f, 1.0f);
+		const float estimated = drawn_highlight.start +
+			(drawn_highlight.end - drawn_highlight.start) * fraction;
+		const float delta_px = estimated - drawn_highlight.width;
+		const bool visible_move = std::fabs(delta_px) >= kMinFillDeltaPx;
+		// 大幅后退通常是 seek，立即跟上；小回跳（位置量化抖动）按间隔节流。
+		const bool back_jump = delta_px <= -kSeekJumpPx;
 		const Uint64 now = SDL_GetTicks();
 		const bool interval_elapsed =
 			now - last_render_ms >= kMinRenderIntervalMs;
 
-		// 只有进度推进时可以节流；切行、锁状态、曲名等变化立即重绘。
-		if (structural || rewound || (progress_moved && interval_elapsed))
+		// 切行、词边界、锁状态、曲名等变化立即重绘；词内进度最多 20fps，
+		// 且填充没有可见移动时（暂停、间奏、停顿）完全不渲染、不回读。
+		if (structural || span_changed || back_jump ||
+			(visible_move && interval_elapsed))
 		{
 			vgui_update(ui, delta);
 			needs_render = true;
@@ -1191,27 +1216,35 @@ struct DesktopLyrics::Impl {
 
 		// 卡拉 OK 填充：未播放部分保持文本底色，进度经过的宽度再画一遍
 		// 歌词色。逐字时间轴只映射到正在演唱的文字边界，不按整行平均推进。
-		if (!lines.empty() && (progress.begin_byte || progress.fraction > 0.0f))
+		// 即使当前填充为 0 也记下区间：下一帧要靠它把 fraction 换算成像素，
+		// 否则行首字（fraction 从 0 开始）会被误判成没有变化。
+		painted_highlight = {};
+		if (!lines.empty())
 		{
-			const float filled = lyric_highlight_width(widget, current, cur_font, cur_w, progress);
-			if (lines[active].rtl && progress.end_byte && filled > 0.5f &&
-				cb->get_clip_rect && cb->clip_rect && cb->set_clip_rect)
+			painted_highlight = lyric_highlight_span(widget, current, cur_font,
+				cur_w, progress);
+			const float filled = painted_highlight.width;
+			if ((progress.begin_byte || progress.fraction > 0.0f) && filled > 0.5f)
 			{
-				int clip[4] = {};
-				cb->get_clip_rect(vg, clip);
-				const int left = static_cast<int>(std::floor(cur_x + cur_w - filled));
-				const int right = static_cast<int>(std::ceil(cur_x + cur_w));
-				const int x0 = std::max(left, clip[0]);
-				const int x1 = std::min(right, clip[0] + clip[2]);
-				if (x1 > x0 && clip[3] > 0)
+				if (lines[active].rtl && progress.end_byte &&
+					cb->get_clip_rect && cb->clip_rect && cb->set_clip_rect)
 				{
-					cb->clip_rect(vg, x0, clip[1], x1 - x0, clip[3]);
-					draw_text(widget, cb, vg, current, cur_x, cur_top, cur_w, cur_h, fill, 0.0f, cur_font);
-					cb->set_clip_rect(vg, clip);
+					int clip[4] = {};
+					cb->get_clip_rect(vg, clip);
+					const int left = static_cast<int>(std::floor(cur_x + cur_w - filled));
+					const int right = static_cast<int>(std::ceil(cur_x + cur_w));
+					const int x0 = std::max(left, clip[0]);
+					const int x1 = std::min(right, clip[0] + clip[2]);
+					if (x1 > x0 && clip[3] > 0)
+					{
+						cb->clip_rect(vg, x0, clip[1], x1 - x0, clip[3]);
+						draw_text(widget, cb, vg, current, cur_x, cur_top, cur_w, cur_h, fill, 0.0f, cur_font);
+						cb->set_clip_rect(vg, clip);
+					}
 				}
+				else
+					draw_text(widget, cb, vg, current, cur_x, cur_top, filled, cur_h, fill, 0.0f, cur_font);
 			}
-			else
-				draw_text(widget, cb, vg, current, cur_x, cur_top, filled, cur_h, fill, 0.0f, cur_font);
 		}
 
 		if (!next.empty())
@@ -1283,6 +1316,7 @@ struct DesktopLyrics::Impl {
 		drawn_lines_empty = lines.empty();
 		drawn_active = active;
 		drawn_progress = progress;
+		drawn_highlight = painted_highlight;
 		drawn_locked = locked;
 		drawn_accent = accent;
 	}

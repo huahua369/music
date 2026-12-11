@@ -11,8 +11,12 @@ endif()
 
 project(music VERSION 0.2.0 LANGUAGES C CXX)
 
-# exe 图标需要 RC 编译器（MSVC 下由 Windows SDK 的 rc.exe 提供）。
 if(WIN32)
+    if(NOT CMAKE_C_COMPILER_ARCHITECTURE_ID STREQUAL "x64"
+       OR NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
+        message(FATAL_ERROR "music supports only Windows x64. Use an x64 developer shell and an x64 preset.")
+    endif()
+    # exe 图标需要 RC 编译器（MSVC 下由 Windows SDK 的 rc.exe 提供）。
     enable_language(RC)
 endif()
 
@@ -35,13 +39,12 @@ else()
     add_compile_options(-finput-charset=UTF-8)
 endif()
 
-IF(CMAKE_SIZEOF_VOID_P EQUAL 8)
-    set(platform_i)
+if(CMAKE_SIZEOF_VOID_P EQUAL 8)
     set(platform_dir x64)
-ELSE()
-    set(platform_i 32)
+else()
+    # 仅保留非 Windows 实验构建的原目录布局。
     set(platform_dir x86)
-ENDIF()
+endif()
 if(CMAKE_BUILD_TYPE MATCHES "Debug")
     set(platform_dir "${platform_dir}d")
 endif()
@@ -170,17 +173,17 @@ if(MUSIC_BUILD_TESTS)
     enable_testing()
 endif()
 
-# ---- 打包（M7）：便携 ZIP（CPack）----
-# 内容：music.exe + 文档与许可证（存在才打包）。
-# 产物：构建目录下 music-<version>-win-x64.zip，命令：cpack -G ZIP -B <目录>。
+# ---- 安装与 Windows x64 便携 ZIP（CPack）----
 install(TARGETS music RUNTIME DESTINATION .)
 install(FILES README.md LICENSE.txt DESTINATION . OPTIONAL)
 if(EXISTS "${MUSIC_SOURCE_DIR}/dist/LICENSES")
     install(DIRECTORY "${MUSIC_SOURCE_DIR}/dist/LICENSES" DESTINATION .)
 endif()
-set(CPACK_GENERATOR "ZIP")
-set(CPACK_PACKAGE_NAME "music")
-set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")
-set(CPACK_PACKAGE_FILE_NAME "music-${PROJECT_VERSION}-win-x64")
-set(CPACK_VERBATIM_VARIABLES YES)
-include(CPack)
+if(WIN32)
+    set(CPACK_GENERATOR "ZIP")
+    set(CPACK_PACKAGE_NAME "music")
+    set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")
+    set(CPACK_PACKAGE_FILE_NAME "music-${PROJECT_VERSION}-win-x64")
+    set(CPACK_VERBATIM_VARIABLES YES)
+    include(CPack)
+endif()
