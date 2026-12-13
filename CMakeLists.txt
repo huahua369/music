@@ -83,9 +83,6 @@ find_path(DRLIBS_INCLUDE_DIR "dr_flac.h" REQUIRED)
 # 面向 float 的交错立体声输出，省掉自己拼 Ogg 页。
 find_package(OpusFile CONFIG REQUIRED)
 
-# 逐字歌词裁剪方向与文字排版共用已经安装的 ICU Unicode 属性。
-find_package(ICU REQUIRED COMPONENTS uc)
-
 # vgui：保留模式 GUI，作为 git 子模块放在 third_party/vgui。
 # vgui 的 SDL3 后端依赖 OVG、HarfBuzz、Fontconfig、Vulkan 等，统一由 vcpkg 提供。
 set(VGUI_BUILD_SAMPLES OFF CACHE BOOL "" FORCE)
@@ -141,8 +138,10 @@ add_executable(music
     "src/ui/Smtc.h")
 
 target_compile_features(music PRIVATE cxx_std_23)
-target_include_directories(music PRIVATE "${MUSIC_SOURCE_DIR}/src" ${DRLIBS_INCLUDE_DIR})
-target_link_libraries(music PRIVATE SDL3::SDL3 vgui::vgui vgui::editor_kit nlohmann_json::nlohmann_json TagLib::tag OpusFile::opusfile ICU::uc ZLIB::ZLIB)
+# vgui 的 mapView.h 暴露了动态加载系统 ICU 的封装（歌词 RTL 方向等），
+# 主程序只 include 声明，不链接 ICU 静态库。
+target_include_directories(music PRIVATE "${MUSIC_SOURCE_DIR}/src" "${MUSIC_SOURCE_DIR}/third_party/vgui/backends" ${DRLIBS_INCLUDE_DIR})
+target_link_libraries(music PRIVATE SDL3::SDL3 vgui::vgui vgui::editor_kit nlohmann_json::nlohmann_json TagLib::tag OpusFile::opusfile ZLIB::ZLIB)
 
 # exe 的 PE 图标资源（assets/icons/app.ico 由 music_icon_tool 生成）。
 if(WIN32)
