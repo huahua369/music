@@ -14,9 +14,9 @@
 #include <taglib/id3v2tag.h>
 #include <taglib/tfilestream.h>
 #include <taglib/tpropertymap.h>
-#include <unicode/uchar.h>
-#include <unicode/utf8.h>
 #include <zlib.h>
+
+#include "mapView.h"
 
 #include <algorithm>
 #include <charconv>
@@ -214,20 +214,9 @@ bool looks_like_time(std::string_view tag)
 
 bool lyric_rtl(std::string_view valid_text)
 {
-	const auto* bytes = reinterpret_cast<const std::uint8_t*>(valid_text.data());
-	for (int32_t i = 0, size = static_cast<int32_t>(valid_text.size()); i < size;)
-	{
-		UChar32 cp;
-		U8_NEXT(bytes, i, size, cp);
-		switch (u_charDirection(cp))
-		{
-		case U_LEFT_TO_RIGHT: return false;
-		case U_RIGHT_TO_LEFT:
-		case U_RIGHT_TO_LEFT_ARABIC: return true;
-		default: break;
-		}
-	}
-	return false;
+	// ICU is reached through vgui's dynamically-loaded system ICU, so the
+	// player keeps no static ICU dependency (no 31 MB icudt data in the exe).
+	return hz::icu_text_is_rtl(valid_text.data(), valid_text.size());
 }
 
 void finish_lyric_body(LyricLine& line, bool usable)
