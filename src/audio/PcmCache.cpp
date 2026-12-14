@@ -124,11 +124,10 @@ std::uint64_t file_size(const fs::path& p)
 
 fs::path from_utf8(std::string_view s)
 {
-#ifdef _WIN32
-	return fs::path(std::wstring(s.begin(), s.end()));
-#else
-	return fs::path(std::string(s));
-#endif
+	// 与 PlaybackStore/LibraryService 一致：按 UTF-8 字节构造路径。
+	// 不能把 UTF-8 字节硬塞进 wstring，否则中文用户目录会被拆成乱码。
+	return fs::path(std::u8string(
+		reinterpret_cast<const char8_t*>(s.data()), s.size()));
 }
 
 // 与 PlaybackStore::default_storage_path 同策略，但不依赖 playback 层。
@@ -136,8 +135,11 @@ fs::path storage_dir()
 {
 	if (const char* base = SDL_GetBasePath())
 	{
+		// SDL_GetBasePath() 返回的是 SDL 内部缓存的 const 指针，由 SDL 在
+		// SDL_Quit() 里统一释放；这里 SDL_free 会造成双重释放，退出时
+		// CRT 在 SDL_QuitFilesystem() 里检测到堆损坏并断点。
+		// 对比 SDL_GetPrefPath()：那个才返回需要调用方 SDL_free 的堆字符串。
 		const fs::path exe_dir = from_utf8(std::string_view(base));
-		SDL_free(const_cast<char*>(base));
 		std::error_code ec;
 		if (fs::exists(exe_dir / "portable.flag", ec))
 			return exe_dir / "data";

@@ -205,6 +205,11 @@ int run_exit_stress_test(const std::string& path)
 		std::printf("[exit-stress] %d/12 ok\n", i);
 		std::fflush(stdout);
 	}
+	// GUI 真正退出时 VguiHost 销毁会经 app_mgr 调 SDL_Quit()，SDL 此时
+	// 释放 SDL_GetBasePath() 的内部缓存。自测必须走到这里才能捕捉
+	// 对该指针的误 SDL_free（双重释放）。
+	SDL_Quit();
+	std::printf("[exit-stress] sdl quit ok\n");
 	std::printf("[exit-stress] ok\n");
 	return 0;
 }

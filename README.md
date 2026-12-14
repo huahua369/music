@@ -252,7 +252,7 @@ $env:SDL_AUDIODRIVER = 'dummy'
 .\out\bin\x64d\music.exe --audio-test .\out\test-tone.wav
 ```
 
-`--audio-test` 会额外打印 `decoded ranges`，便于确认跳转后优先解的是播放头后方。退出压力自测反复在后台解码中停止并销毁引擎，用来覆盖退出时的 worker join / 映射释放：
+`--audio-test` 会额外打印 `decoded ranges`，便于确认跳转后优先解的是播放头后方。退出压力自测反复在后台解码中停止并销毁引擎，最后调用 `SDL_Quit()`，覆盖缓存 worker join / 映射释放以及 SDL 自身路径缓存的释放（曾因误 `SDL_free(SDL_GetBasePath())` 导致退出时堆损坏）：
 
 ```powershell
 .\out\bin\x64d\music.exe --exit-stress-test .\out\long-priority.mid
