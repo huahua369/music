@@ -779,6 +779,22 @@ double Decoder::duration_ms() const
 	return static_cast<double>(total_frames_) * 1000.0 / static_cast<double>(sample_rate_);
 }
 
+std::vector<std::pair<double, double>> Decoder::pcm_decode_ranges() const
+{
+	std::vector<std::pair<double, double>> out;
+	if (!pcm_cache_.valid() || total_frames_ == 0)
+		return out;
+	const auto ranges = pcm_cache_.decoded_ranges();
+	const double total = static_cast<double>(total_frames_);
+	out.reserve(ranges.size());
+	for (const auto& r : ranges)
+	{
+		out.emplace_back(r.first / total,
+			std::min(1.0, static_cast<double>(r.second) / total));
+	}
+	return out;
+}
+
 std::uint64_t Decoder::read_stereo(float* out, std::uint64_t frames)
 {
 	if (!is_open() || !out || frames == 0)

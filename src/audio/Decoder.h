@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <stop_token>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "audio/MidiBackend.h"
@@ -37,6 +38,8 @@ public:
 	bool is_open() const { return kind_ != Kind::None; }
 	// 当前是否命中/建立 PCM 缓存（诊断用）。
 	bool using_pcm_cache() const { return pcm_cache_.valid(); }
+	// PCM 缓存已解码区间，归一化到 0..1；非缓存格式返回空。
+	std::vector<std::pair<double, double>> pcm_decode_ranges() const;
 
 	int sample_rate() const { return sample_rate_; }
 	int channels() const { return channels_; }

@@ -9,6 +9,8 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace music::audio {
 
@@ -28,10 +30,14 @@ public:
 
 		// 读取交错立体声 float32；数据未解码到位时等待后台线程（边解码边播）。
 		std::uint64_t read(float* out, std::uint64_t frames);
-		// 仅移动游标，O(1)；不等待解码。
+		// 仅移动游标，O(1)；不等待解码。后台仍在解码时，把播放头
+		// 位置作为优先区间交给 worker：先解码 [frame, total)，再回头
+		// 补 [0, frame)，让长曲跳转后尽快出声。
 		bool seek(std::uint64_t frame);
 		std::uint64_t total() const;
 		bool valid() const;
+		// 已解码的帧区间（已合并、有序），供进度条绘制解码进度。
+		std::vector<std::pair<std::uint64_t, std::uint64_t>> decoded_ranges() const;
 	};
 
 	// 尝试打开或创建缓存。任何失败返回 impl 为空的 State，调用方按原流式

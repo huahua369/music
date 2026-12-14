@@ -17,6 +17,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <mutex>
 #include <string_view>
 #include <thread>
@@ -28,8 +29,9 @@ namespace fs = std::filesystem;
 namespace music::audio {
 namespace {
 
-// 缓存文件头（固定 64 字节，小端）。written 由后台线程单调发布，读线程
-// 只读取 <= written 的区间；数据从 kHeaderBytes 起交错立体声 float32。
+// 缓存文件头（固定 64 字节，小端）。written 只在整曲写满时置 total_frames，
+// 供下次启动认定缓存完整；播放线程按「已解码区间」读取，数据从
+// kHeaderBytes 起交错立体声 float32。
 struct CacheHeader {
 	char magic[8] = { 'M','U','P','C','M','0','0','1' };
 	std::uint32_t version = 1;
@@ -161,10 +163,15 @@ struct CacheFile {
 	std::size_t mapped_bytes = 0;
 	bool readonly = false;
 
-	std::atomic<std::uint64_t> written{ 0 };
+	std::atomic<std::uint64_t> written{ 0 };  // 仅完整缓存=total_frames，供探测用
+	// 已解码帧区间，按 begin 升序且互不相邻；由 mu 保护。seek 会让后台
+	// 从播放头开始解码，因此区间不再是简单的 [0, written)。
+	std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+	std::atomic<std::uint64_t> priority_request{
+		std::numeric_limits<std::uint64_t>::max() };
 	std::atomic<bool> stop{ false };
 	std::atomic<bool> failed{ false };
-	bool complete = false;
+	std::atomic<bool> complete{ false };
 	std::mutex mu;
 	std::condition_variable cv;
 	std::thread worker;
@@ -186,6 +193,45 @@ std::unordered_map<std::uint64_t, std::shared_ptr<CacheFile>> g_slots;
 // 单曲槽位：同时最多保留当前 key 的映射；crossfade 期间旧 key 仍在
 // Decoder 手中，映射存活，待最后一个 State 释放后回收。
 std::uint64_t g_active_key = 0;
+
+using Range = std::pair<std::uint64_t, std::uint64_t>;
+constexpr std::uint64_t kNoPriority = std::numeric_limits<std::uint64_t>::max();
+
+// 登记一段已解码数据并合并相邻/重叠区间。重复解码同一段（seek 改顺序时
+// 会发生）不会让解码量虚增，读线程仍按区间判断是否就绪。
+void add_decoded_range(CacheFile& f, std::uint64_t begin, std::uint64_t end)
+{
+	if (begin >= end)
+		return;
+	std::lock_guard<std::mutex> lk(f.mu);
+	f.ranges.push_back({ begin, end });
+	std::sort(f.ranges.begin(), f.ranges.end());
+	std::vector<Range> merged;
+	for (const auto& r : f.ranges)
+	{
+		if (!merged.empty() && r.first <= merged.back().second)
+			merged.back().second = std::max(merged.back().second, r.second);
+		else
+			merged.push_back(r);
+	}
+	f.ranges.swap(merged);
+	f.cv.notify_all();
+}
+
+// 从 cursor 起最长连续已解码帧数；读线程一次只copy连续区间。
+std::uint64_t contiguous_ready(const std::vector<Range>& ranges,
+	std::uint64_t cursor)
+{
+	std::uint64_t end = cursor;
+	for (const auto& r : ranges)
+	{
+		if (r.first > end)
+			break;
+		if (r.second > end)
+			end = r.second;
+	}
+	return end - cursor;
+}
 
 std::string cache_filename(std::uint64_t key)
 {
@@ -261,51 +307,91 @@ void decode_worker(CacheFile* file, fs::path source,
 	int /*sample_rate*/, MidiConfig config, bool midi)
 {
 	CacheFile& f = *file;
+	const auto fail = [&f] {
+		f.failed.store(true);
+		f.complete = true;
+		f.cv.notify_all();
+	};
 	Decoder raw;
 	raw.set_pcm_cache_enabled(false);
 	std::string error;
 	if (!raw.open(source, &error))
 	{
-		f.failed.store(true);
-		f.complete = true;
-		f.cv.notify_all();
+		fail();
 		return;
 	}
 	if (midi)
 		raw.set_midi_config(config);
 	if (!raw.prepare(&error))
 	{
-		f.failed.store(true);
-		f.complete = true;
-		f.cv.notify_all();
+		fail();
 		return;
 	}
 
+	// 解码顺序：默认从 0 线性推进；一旦收到 seek 请求，先解码
+	// [frame, total) 让播放头后方尽快就绪，再回头补 [0, frame)。
+	// 期间再次 seek 会在块边界重新定位，已解码区间保留不重复计数。
 	std::vector<float> pcm(kChunkFrames * 2);
-	std::uint64_t written = 0;
-	while (!f.stop.load() && written < f.total_frames)
+	std::uint64_t pos = 0;
+	std::uint64_t priority = 0;
+	bool tail_done = false;
+	while (!f.stop.load() && !f.failed.load())
 	{
-		const std::uint64_t want = std::min<std::uint64_t>(kChunkFrames, f.total_frames - written);
-		const std::uint64_t got = raw.read_stereo(pcm.data(), want);
-		if (got == 0)
+		const std::uint64_t req = f.priority_request.exchange(kNoPriority);
+		if (req != kNoPriority && req < f.total_frames)
 		{
+			priority = req;
+			tail_done = false;
+			pos = req;
+			if (!raw.seek(pos))
+			{
+				fail();
+				return;
+			}
+		}
+
+		const std::uint64_t target = tail_done ? priority : f.total_frames;
+		if (pos >= target)
+		{
+			if (!tail_done)
+			{
+				tail_done = true;
+				pos = 0;
+				if (!raw.seek(0))
+				{
+					fail();
+					return;
+				}
+				continue;
+			}
 			break;
 		}
-		const std::size_t off = kHeaderBytes + static_cast<std::size_t>(written * 2 * sizeof(float));
+
+		const std::uint64_t want = std::min<std::uint64_t>(kChunkFrames, target - pos);
+		const std::uint64_t got = raw.read_stereo(pcm.data(), want);
+		if (got == 0)
+			break;
+		const std::size_t off = kHeaderBytes + static_cast<std::size_t>(pos * 2 * sizeof(float));
 		std::memcpy(f.base + off, pcm.data(), static_cast<std::size_t>(got * 2 * sizeof(float)));
-		written += got;
-		f.written.store(written, std::memory_order_release);
-		f.cv.notify_all();
+		add_decoded_range(f, pos, pos + got);
+		pos += got;
 	}
-	// 写不满整曲（源提前结束/短读）时不能留下「看起来完整」的缓存：
+
+	// 没写满整曲（源提前结束/短读）时不能留下「看起来完整」的缓存：
 	// 标记 failed 让读线程回退到源流式解码，避免播放被截断。
-	if (written < f.total_frames)
+	std::uint64_t covered = 0;
+	{
+		std::lock_guard<std::mutex> lk(f.mu);
+		for (const auto& r : f.ranges)
+			covered += r.second - r.first;
+	}
+	if (covered < f.total_frames)
 		f.failed.store(true);
 
-	// 把 written 记入文件头，供下次进程启动判断缓存是否完整。
+	// 只有整曲写满才把 header 标为完整，供下次进程启动直接命中。
 	auto* header = reinterpret_cast<CacheHeader*>(f.base);
-	header->written = written;
-	f.mf.flush(0, kHeaderBytes + static_cast<std::size_t>(written * 2 * sizeof(float)));
+	header->written = covered == f.total_frames ? f.total_frames : 0;
+	f.mf.flush(0, kHeaderBytes + static_cast<std::size_t>(f.total_frames * 2 * sizeof(float)));
 	f.complete = true;
 	f.cv.notify_all();
 }
@@ -359,16 +445,14 @@ struct PcmCache::State::Impl {
 
 		std::unique_lock<std::mutex> lk(f.mu);
 		// 必须把 complete 纳入唤醒条件：后台解码提前结束（错误/短读）时
-		// written 可能永远到不了 cursor+want，否则读线程会永久阻塞。
+		// 区间可能永远覆盖不到 cursor+want，否则读线程会永久阻塞。
 		f.cv.wait(lk, [&] {
 			return f.stop.load() || f.failed.load() || f.complete ||
-				f.written.load(std::memory_order_acquire) >= cursor + want;
+				contiguous_ready(f.ranges, cursor) >= want;
 			});
-		const std::uint64_t ready = std::min<std::uint64_t>(
-			f.written.load(std::memory_order_acquire), f.total_frames);
+		const std::uint64_t available = contiguous_ready(f.ranges, cursor);
 		lk.unlock();
 
-		const std::uint64_t available = ready > cursor ? ready - cursor : 0;
 		const std::uint64_t give = std::min(want, available);
 		if (give == 0)
 			return 0;
@@ -393,8 +477,13 @@ bool PcmCache::State::seek(std::uint64_t frame)
 {
 	if (!impl || !impl->file)
 		return false;
-	impl->cursor = std::min<std::uint64_t>(frame, impl->file->total_frames);
+	CacheFile& f = *impl->file;
+	impl->cursor = std::min<std::uint64_t>(frame, f.total_frames);
 	impl->fallback_frame = impl->cursor;   // 下次回退时需重新 seek
+	// 后台仍在解码时把播放头作为优先起点：先解出后方区间，避免长曲
+	// 跳转后长时间等待线性解码追上播放头。完整缓存无需重排。
+	if (!f.complete && !f.failed.load() && impl->cursor < f.total_frames)
+		f.priority_request.store(impl->cursor, std::memory_order_release);
 	return true;
 }
 
@@ -406,6 +495,15 @@ std::uint64_t PcmCache::State::total() const
 bool PcmCache::State::valid() const
 {
 	return impl && impl->file != nullptr;
+}
+
+std::vector<std::pair<std::uint64_t, std::uint64_t>>
+PcmCache::State::decoded_ranges() const
+{
+	if (!impl || !impl->file)
+		return {};
+	std::lock_guard<std::mutex> lk(impl->file->mu);
+	return impl->file->ranges;
 }
 
 fs::path PcmCache::directory()
@@ -489,6 +587,8 @@ PcmCache::State PcmCache::open(const fs::path& source, std::uint64_t source_size
 		if (!map_cache(*file, bytes, /*create=*/false))
 			return state;   // 探测通过却映射失败：降级流式播放
 		file->written.store(disk_written);
+		file->ranges.emplace_back(0, total_frames);
+		file->complete.store(true);
 	}
 	else
 	{

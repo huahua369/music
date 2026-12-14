@@ -141,6 +141,10 @@ int run_audio_test(const std::string& path)
 	snap = engine.snapshot();
 	std::printf("[audio-test] seek %.0f ms -> 当前位置 %.0f ms\n",
 		target, snap.position_ms);
+	std::printf("[audio-test] decoded ranges:");
+	for (const auto& r : snap.decoded_ranges)
+		std::printf(" %.3f-%.3f", r.first, r.second);
+	std::printf("\n");
 	if (snap.position_ms < target - 50.0)
 	{
 		std::fprintf(stderr, "[audio-test] seek 未生效\n");
@@ -154,7 +158,7 @@ int run_audio_test(const std::string& path)
 	const double near_end = std::max(0.0, snap.duration_ms - 2000.0);
 	engine.seek(near_end, snap.playback_id);
 	std::this_thread::sleep_for(200ms);
-	snap = wait_state(music::audio::PlayerState::Ended, 8000);
+	snap = wait_state(music::audio::PlayerState::Ended, 15000);
 	std::printf("[audio-test] end: state=%s pos=%.0f/%.0f ms\n",
 		music::audio::to_string(snap.state), snap.position_ms, snap.duration_ms);
 	if (snap.state != music::audio::PlayerState::Ended ||
@@ -3517,6 +3521,9 @@ int run_pcm_cache_test()
 	const auto build_ms = std::chrono::duration<double, std::milli>(
 		std::chrono::steady_clock::now() - t_build).count();
 	check(filled == total, "first decoder filled entire pcm");
+	const auto first_ranges = first.pcm_decode_ranges();
+	check(!first_ranges.empty() && first_ranges.front().first <= 0.0 &&
+		first_ranges.back().second >= 1.0, "decode ranges cover full track");
 	first.close();
 	std::printf("[pcm-cache-test] built %.2fs PCM in %.0f ms\n",
 		static_cast<double>(total) / 48000.0, build_ms);

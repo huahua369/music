@@ -1371,6 +1371,7 @@ Snapshot AudioEngine::snapshot() const
 	result.advance_target_id = self.advance_target_id;
 	result.playback_id = self.playback_id;
 	result.advance_path = self.active_path;
+	result.decoded_ranges = self.decoder.pcm_decode_ranges();
 	return result;
 }
 

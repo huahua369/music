@@ -1311,6 +1311,8 @@ struct Shell {
 	std::uint64_t seek_hold_playback_id = 0;
 	double slider_duration_ms = -1.0;
 	std::uint64_t slider_playback_id = 0;
+	// 引擎下发的 PCM 已解码区间（0..1），进度条据此画解码进度矩形。
+	std::vector<std::pair<double, double>> decode_ranges;
 	music::audio::WaveformPreview waveform;
 	std::uint64_t waveform_revision = 0;
 	std::uint64_t shown_queue_revision = static_cast<std::uint64_t>(-1);
@@ -2438,6 +2440,11 @@ void refresh_player(Shell& shell)
 			active ? shell.icon_pause : shell.icon_play);
 	}
 
+	if (shell.decode_ranges != snap.decoded_ranges)
+	{
+		shell.decode_ranges = snap.decoded_ranges;
+		request_main_render(shell);   // 后台解码推进，补一帧刷新矩形
+	}
 	shell.waveform.update(snap.playback_id, snap.advance_path, snap.duration_ms);
 	if (shell.waveform.revision() != shell.waveform_revision)
 	{
@@ -6922,18 +6929,42 @@ void draw_waveform(vgui_widget*, ovg_ctx_cb* cb, rvg_t* vg,
 	float x, float y, float w, float h, float, void* user)
 {
 	const auto& shell = *static_cast<const Shell*>(user);
-	const auto& peaks = shell.waveform.peaks();
-	if (peaks.empty() || shell.slider_duration_ms <= 0.0)
-		return;
-
 	vgui_style style{};
 	vgui_context_get_style(shell.ui, &style);
 	const float scale = vgui_context_get_ui_scale(shell.ui);
 	const float inset = std::min(w * 0.5f, style.slider.knob_radius);
 	const float span = w - 2.0f * inset;
+	if (span < scale)
+		return;
+
+	// 解码进度：底部一条半透明色带，按已解码区间分段绘制。后台从播放头
+	// 往后解，跳转后会立刻看到播放头右侧亮起，而不是从 0 慢慢推进。
+	if (!shell.decode_ranges.empty() && shell.slider_duration_ms > 0.0)
+	{
+		const float band_h = std::max(2.0f, 2.0f * scale);
+		const float band_y = y + h - band_h;
+		cb->new_path(vg);
+		for (const auto& r : shell.decode_ranges)
+		{
+			const double a = std::clamp(r.first, 0.0, 1.0);
+			const double b = std::clamp(r.second, 0.0, 1.0);
+			if (b <= a)
+				continue;
+			cb->rectangle(vg, x + inset + static_cast<float>(a) * span,
+				band_y, static_cast<float>(b - a) * span, band_h);
+		}
+		cb->set_source_rgba(vg, ((kAccent >> 16) & 0xFF) / 255.0f,
+			((kAccent >> 8) & 0xFF) / 255.0f, (kAccent & 0xFF) / 255.0f, 0.35f);
+		cb->fill(vg);
+	}
+
+	const auto& peaks = shell.waveform.peaks();
+	if (peaks.empty() || shell.slider_duration_ms <= 0.0)
+		return;
+
 	const float baseline = y + (h - style.slider.track_thickness) * 0.5f - scale;
 	const float max_height = baseline - y - scale;
-	if (span < scale || max_height < scale)
+	if (max_height < scale)
 		return;
 
 	const auto bars = std::min(peaks.size(), static_cast<std::size_t>(

@@ -5,6 +5,8 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace music::audio {
 
@@ -39,6 +41,9 @@ struct Snapshot {
 	// 引擎当前实际播放的文件（UTF-8 路径）：自然播放时与 UI 传入的
 	// 一致；交叉淡化转正后是引擎自行淡入的那首，UI 据此对齐队列。
 	std::string advance_path;
+	// PCM 缓存已解码区间（归一化 0..1），供进度条绘制解码进度；
+	// 非缓存格式为空。seek 后第一个区间即播放头后方。
+	std::vector<std::pair<double, double>> decoded_ranges;
 };
 
 // 后台解码 + SDL3 输出。所有命令线程安全，UI 每帧读取 snapshot()。

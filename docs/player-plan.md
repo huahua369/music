@@ -343,15 +343,17 @@
 
 #### 5.3.2 整曲 PCM 缓存（2026-12-14）
 
-FLAC / MP3 / MIDI 首次播放时由后台线程全速解码整曲，写入 `hz::mfile_t` 内存映射的缓存文件；播放线程只读映射。`PcmCache::State` 是每 Decoder 一份的游标，`CacheFile`（映射 + 解码线程）按 key 共享，后台解码器关闭自身缓存避免递归。header 64 字节记录 magic/版本/采样率/总帧数/`written`/key，数据区为交错 float32 立体声；`written` 用原子发布，读线程只消费已写区间，未就绪时等条件变量。
+FLAC / MP3 / MIDI 首次播放时由后台线程全速解码整曲，写入 `hz::mfile_t` 内存映射的缓存文件；播放线程只读映射。`PcmCache::State` 是每 Decoder 一份的游标，`CacheFile`（映射 + 解码线程）按 key 共享，后台解码器关闭自身缓存避免递归。header 64 字节记录 magic/版本/采样率/总帧数/`written`/key，数据区为交错 float32 立体声；`written` 仅在整曲写满时置 `total_frames` 供跨进程探测，播放读取改由 `ranges`（已合并的有序帧区间，mu 保护）判定，未就绪时等条件变量。
 
 - **seek O(1)**：缓存命中后只改游标，不再线性解码 MP3、也不再从头重放 MIDI 事件。
+- **优先解码播放头后方**：后台未解完时 `State::seek()` 把帧号写进 `priority_request`；worker 在块边界 exchange 后重新定位源解码器，先解 `[frame, total)`，再 `seek(0)` 补 `[0, frame)`。期间再次 seek 会重设起点，已完成区间保留；已解码量按合并区间统计，不会因重复解码虚增。
 - **边解码边播**：后台领先播放位置，首播无需等整曲解完；失败时置 `failed`，读线程回退到独立流式 Decoder，缓存不成为播放阻塞点。
+- **UI 解码进度**：`Decoder::pcm_decode_ranges()` 把区间归一化到 0..1，`AudioEngine::Snapshot::decoded_ranges` 每帧带到 UI；进度条 `draw_waveform` 在轨道底部按区间画半透明矩形，后台推进时请求重绘。
 - **key**：源路径 + 文件大小 + 修改时间；MIDI 另含影响声音的调音字段（A4/律制/总音量/16 族 × 11 参数），改调音即失效。
 - **单曲槽位**：换曲时先析构无人播放的旧 `CacheFile`（unmap + join，必须在锁外、非 worker 线程），再删其文件；退出程序时保留最后一个缓存供重启命中。目录只解析一次——`SDL_GetBasePath/GetPrefPath` 非线程安全，后台线程与主线程并发调用会死锁。
 - 缓存目录：便携模式 `data/pcm-cache/`，否则 `playback.json` 同级的 `pcm-cache/`。
 
-自测 `--pcm-cache-test` 覆盖首次建缓存、二次命中逐样本一致、seek 后 PCM 与顺序读一致且耗时 < 50 ms、改调音触发新缓存。长曲验证：`--audio-test` 对 4 分 28 秒 MP3 的中段 seek 与尾部自然结束均通过；该自测原先固定等待 8 秒判结束，对长曲不成立，现改为中段 seek 后再跳到尾部 2 秒处判定。
+自测 `--pcm-cache-test` 覆盖首次建缓存、解码区间覆盖整曲、二次命中逐样本一致、seek 后 PCM 与顺序读一致且耗时 < 50 ms、改调音触发新缓存。长曲验证：`--audio-test` 除打印 seek 位置和 `decoded ranges` 外，对 4 分 28 秒 MP3 与 5 分钟 MIDI 的中段 seek、优先区间、尾部自然结束均通过；5 分钟 MIDI 冷缓存在 50% 处 seek 后区间为 `[0-0.182] [0.500-0.505]`，证实播放头后方先解码。该自测原先固定等待 8 秒判结束，对长曲不成立，现改为中段 seek 后再跳到尾部 2 秒处判定，超时放宽到 15 秒。
 
 ### 5.4 vgui 集成与界面层
 
