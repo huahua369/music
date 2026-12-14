@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "../audio/Dsp.h"
+#include "../audio/MidiTuning.h"
 
 namespace music::playback {
 
@@ -183,6 +184,15 @@ public:
 	const CrossfadeSettings& crossfade() const { return crossfade_; }
 	void set_crossfade(CrossfadeSettings s) { crossfade_ = s; }
 
+	// ---- MIDI 调音（实验）----
+	// 只影响算法合成的试听，不改变当前 FluidSynth 播放后端。
+	const audio::MidiTuningSettings& midi_tuning() const { return midi_tuning_; }
+	void set_midi_tuning(audio::MidiTuningSettings s)
+	{
+		midi_tuning_ = s;
+		audio::clamp_tuning(midi_tuning_);
+	}
+
 private:
 	void ensure_favorite();
 	std::filesystem::path resolve_path() const;
@@ -193,6 +203,7 @@ private:
 	SessionState session_;
 	audio::EqSettings eq_;
 	CrossfadeSettings crossfade_;
+	audio::MidiTuningSettings midi_tuning_;
 	std::uint64_t next_id_ = 1;
 	int theme_index_ = 0;
 	bool reduce_animations_ = false;

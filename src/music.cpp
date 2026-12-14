@@ -13,6 +13,7 @@
 #include "audio/Decoder.h"
 #include "audio/Dsp.h"
 #include "audio/MidiFile.h"
+#include "audio/AlgoSynth.h"
 #include "audio/Spectrum.h"
 #include "audio/Waveform.h"
 #include "library/CoverArt.h"
@@ -2924,6 +2925,150 @@ int run_midi_test()
 	return ok ? 0 : 1;
 }
 
+// MIDI 调音面板自测：参数边界、律制、渲染确定性与差异、WAV 产物、
+// PlaybackStore 往返。全部不依赖 midi-runtime，也不改用户 playback.json。
+int run_midi_tune_test()
+{
+	namespace fs = std::filesystem;
+	using namespace music::audio;
+	bool ok = true;
+	const auto check = [&](bool pass, const char* message)
+	{
+		if (!pass)
+		{
+			ok = false;
+			std::printf("[midi-tune-test] FAILED: %s\n", message);
+		}
+	};
+
+	auto tuning = make_default_tuning();
+	check(tuning.voices.size() == kTimbreFamilyCount,
+		"sixteen voice presets exist");
+	bool named = true;
+	for (int i = 0; i < kTimbreFamilyCount; ++i)
+		named = named && kTimbreFamilyNames[i] && kTimbreFamilyNames[i][0];
+	check(named, "every family has a display name");
+	check(tuning_combination_log10(tuning.voices[0]) > 20.0,
+		"per-family parameter space exceeds 10^20");
+
+	check(std::abs(note_frequency(69, tuning) - 440.0) < 1e-9,
+		"A4 reference is 440 Hz");
+	check(std::abs(note_frequency(81, tuning) - 880.0) < 1e-9,
+		"octave doubles the frequency");
+	tuning.a4_hz = 442.0;
+	check(std::abs(note_frequency(69, tuning) - 442.0) < 1e-9,
+		"adjustable A4 is honored");
+	tuning.a4_hz = 440.0;
+	check(std::isfinite(note_frequency(60, tuning)),
+		"note frequency is finite");
+	const double equal_c = note_frequency(60, tuning);
+	tuning.scale = TuningSystem::Just;
+	const double just_c = note_frequency(60, tuning);
+	tuning.scale = TuningSystem::Pythagorean;
+	const double pyth_c = note_frequency(60, tuning);
+	check(std::abs(equal_c - just_c) > 0.5 && std::abs(equal_c - pyth_c) > 0.1,
+		"tuning systems produce different pitch");
+	tuning.scale = TuningSystem::Equal;
+
+	clamp_tuning(tuning);
+	tuning.a4_hz = 1.0;
+	tuning.master_gain = 9.0;
+	tuning.current_family = 99;
+	tuning.voices[0].harmonics = 999;
+	tuning.voices[0].brightness = -5.0;
+	tuning.voices[0].release_ms = 1e9;
+	tuning.voices[0].pan = 9.0;
+	clamp_tuning(tuning);
+	check(tuning.a4_hz == 400.0 && tuning.master_gain == 1.0 &&
+		tuning.current_family == kTimbreFamilyCount - 1 &&
+		tuning.voices[0].harmonics == 16 &&
+		tuning.voices[0].brightness == 0.0 &&
+		tuning.voices[0].release_ms == 3000.0 &&
+		tuning.voices[0].pan == 1.0,
+		"out-of-range tuning values are clamped");
+
+	tuning = make_default_tuning();
+	std::vector<float> a;
+	std::vector<float> b;
+	render_preview(a, tuning, TimbreFamily::Piano, 4.0);
+	render_preview(b, tuning, TimbreFamily::Piano, 4.0);
+	check(a.size() == 4 * 48000 * 2 && b.size() == a.size(),
+		"preview renders four seconds of stereo float");
+	bool deterministic = a.size() == b.size();
+	for (std::size_t i = 0; deterministic && i < a.size(); ++i)
+		deterministic = a[i] == b[i];
+	check(deterministic, "render is sample-identical across runs");
+
+	std::vector<float> c;
+	render_preview(c, tuning, TimbreFamily::Strings, 4.0);
+	double diff = 0.0;
+	for (std::size_t i = 0; i < a.size() && i < c.size(); ++i)
+		diff += std::abs(static_cast<double>(a[i]) - c[i]);
+	check(diff / static_cast<double>(a.size()) > 0.0005,
+		"different families sound different");
+
+	auto bright = tuning;
+	bright.voices[0].brightness = 1.0;
+	bright.voices[0].harmonics = 16;
+	std::vector<float> d;
+	render_preview(d, bright, TimbreFamily::Piano, 4.0);
+	diff = 0.0;
+	for (std::size_t i = 0; i < a.size() && i < d.size(); ++i)
+		diff += std::abs(static_cast<double>(a[i]) - d[i]);
+	check(diff / static_cast<double>(a.size()) > 0.0005,
+		"brightness and harmonics change the audio");
+
+	bool finite = true;
+	double peak = 0.0;
+	for (float sample : c)
+	{
+		finite = finite && std::isfinite(sample);
+		peak = std::max(peak, std::abs(static_cast<double>(sample)));
+	}
+	check(finite && peak > 0.01 && peak <= 1.0,
+		"rendered samples are finite, audible and bounded");
+
+	const fs::path dir = fs::absolute("out/midi-tune");
+	std::error_code ec;
+	fs::create_directories(dir, ec);
+	int written = 0;
+	for (int i = 0; i < kTimbreFamilyCount; ++i)
+	{
+		const auto family = static_cast<TimbreFamily>(i);
+		const fs::path path = dir / (std::to_string(i + 1) + ".wav");
+		written += write_preview_wav(path, tuning, family) ? 1 : 0;
+		std::printf("[midi-tune-test] 试听 %d/16 %s %s\n", i + 1,
+			kTimbreFamilyNames[i], written ? "ok" : "FAILED");
+	}
+	check(written == kTimbreFamilyCount,
+		"sixteen preview WAV files were written");
+	std::printf("[midi-tune-test] 试听目录: %s\n",
+		music::library::path_to_utf8(dir).c_str());
+	std::printf("[midi-tune-test] 每族组合约 10^%.1f 种\n",
+		tuning_combination_log10(tuning.voices[0]));
+
+	const fs::path json_path = fs::temp_directory_path() /
+		"music-midi-tune-roundtrip.json";
+	music::playback::PlaybackStore store;
+	store.set_storage_path(json_path);
+	store.set_midi_tuning(tuning);
+	check(store.save(), "tuning settings saved to JSON");
+	music::playback::PlaybackStore loaded;
+	loaded.set_storage_path(json_path);
+	check(loaded.load(), "tuning settings loaded from JSON");
+	const auto& back = loaded.midi_tuning();
+	check(std::abs(back.a4_hz - tuning.a4_hz) < 1e-9 &&
+		back.scale == tuning.scale &&
+		back.current_family == tuning.current_family &&
+		back.voices[static_cast<std::size_t>(tuning.current_family)].brightness ==
+			tuning.voices[static_cast<std::size_t>(tuning.current_family)].brightness,
+		"tuning settings survive JSON round-trip");
+	fs::remove(json_path, ec);
+
+	std::printf("[midi-tune-test] %s\n", ok ? "ok" : "FAILED");
+	return ok ? 0 : 1;
+}
+
 // 发布版为 WINDOWS 子系统（无控制台）：从终端启动时 attach 父控制台，
 // 自测参数在场但没有可用的父控制台时分配新控制台——两条路径的测试
 // 输出都可见。返回是否有可用控制台（stdout/stderr 已重开）。
@@ -3025,6 +3170,7 @@ int run_player(const std::vector<std::string>& args)
 	bool spectrum_test = false;
 	bool waveform_test = false;
 	bool midi_test = false;
+	bool midi_tune_test = false;
 	bool crash_test = false;
 	int smoke_frames = 120;
 	const char* audio_test_file = nullptr;
@@ -3051,6 +3197,8 @@ int run_player(const std::vector<std::string>& args)
 			waveform_test = true;
 		else if (arg == "--midi-test")
 			midi_test = true;
+		else if (arg == "--midi-tune-test")
+			midi_tune_test = true;
 		else if (arg == "--crash-test")
 			crash_test = true;
 		else if (arg == "--frames" && i + 1 < args.size())
@@ -3071,7 +3219,7 @@ int run_player(const std::vector<std::string>& args)
 	const bool console_test_mode =
 		smoke_test || store_test || dsp_test || crossfade_test ||
 		gapless_test || lyrics_test || spectrum_test || waveform_test ||
-		midi_test || crash_test;
+		midi_test || midi_tune_test || crash_test;
 	ensure_console(console_test_mode);
 
 	if (crash_test)
@@ -3095,6 +3243,8 @@ int run_player(const std::vector<std::string>& args)
 		return run_waveform_test();
 	if (midi_test)
 		return run_midi_test();
+	if (midi_tune_test)
+		return run_midi_tune_test();
 	if (store_test)
 		return run_store_test();
 	if (dsp_test)

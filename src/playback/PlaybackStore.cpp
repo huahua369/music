@@ -359,6 +359,43 @@ bool PlaybackStore::load()
 					0.5, 12.0);
 				crossfade_ = cf;
 			}
+			// MIDI 调音：顶层 "midi_tuning"。旧文件没有该键时用 16 族默认参数。
+			if (const auto it = j.find("midi_tuning");
+				it != j.end() && it->is_object())
+			{
+				const json& m = *it;
+				audio::MidiTuningSettings t = audio::make_default_tuning();
+				t.a4_hz = get_or<double>(m, "a4", 440.0);
+				t.scale = audio::tuning_system_from_index(
+					get_or<int>(m, "scale", 0));
+				t.master_gain = get_or<double>(m, "gain", 0.8);
+				t.current_family = get_or<int>(m, "family", 0);
+				if (const auto vs = m.find("voices");
+					vs != m.end() && vs->is_array())
+				{
+					for (std::size_t i = 0; i < audio::kTimbreFamilyCount &&
+						i < vs->size(); ++i)
+					{
+						const json& v = (*vs)[i];
+						if (!v.is_object())
+							continue;
+						auto& p = t.voices[i];
+						p.harmonics = get_or<int>(v, "harmonics", p.harmonics);
+						p.brightness = get_or<double>(v, "brightness", p.brightness);
+						p.detune_cents = get_or<double>(v, "detune", p.detune_cents);
+						p.vibrato_depth = get_or<double>(v, "vib_depth", p.vibrato_depth);
+						p.vibrato_rate = get_or<double>(v, "vib_rate", p.vibrato_rate);
+						p.attack_ms = get_or<double>(v, "attack", p.attack_ms);
+						p.decay_ms = get_or<double>(v, "decay", p.decay_ms);
+						p.sustain = get_or<double>(v, "sustain", p.sustain);
+						p.release_ms = get_or<double>(v, "release", p.release_ms);
+						p.pan = get_or<double>(v, "pan", p.pan);
+						p.level = get_or<double>(v, "level", p.level);
+					}
+				}
+				audio::clamp_tuning(t);
+				midi_tuning_ = t;
+			}
 			}
 			else
 			{
@@ -446,6 +483,30 @@ bool PlaybackStore::save() const
 		c["enabled"] = crossfade_.enabled ? 1 : 0;
 		c["seconds"] = crossfade_.seconds;
 		j["crossfade"] = std::move(c);
+		json m;
+		m["a4"] = midi_tuning_.a4_hz;
+		m["scale"] = static_cast<int>(midi_tuning_.scale);
+		m["gain"] = midi_tuning_.master_gain;
+		m["family"] = midi_tuning_.current_family;
+		json voices = json::array();
+		for (const auto& p : midi_tuning_.voices)
+		{
+			json v;
+			v["harmonics"] = p.harmonics;
+			v["brightness"] = p.brightness;
+			v["detune"] = p.detune_cents;
+			v["vib_depth"] = p.vibrato_depth;
+			v["vib_rate"] = p.vibrato_rate;
+			v["attack"] = p.attack_ms;
+			v["decay"] = p.decay_ms;
+			v["sustain"] = p.sustain;
+			v["release"] = p.release_ms;
+			v["pan"] = p.pan;
+			v["level"] = p.level;
+			voices.push_back(std::move(v));
+		}
+		m["voices"] = std::move(voices);
+		j["midi_tuning"] = std::move(m);
 		const std::string text = j.dump(2);
 
 		std::error_code ec;

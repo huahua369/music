@@ -15,6 +15,7 @@
 #include <SDL3/SDL_tray.h>
 
 #include "audio/AudioEngine.h"
+#include "audio/AlgoSynth.h"
 #include "audio/Dsp.h"
 #include "audio/Spectrum.h"
 #include "audio/Waveform.h"
@@ -1151,6 +1152,20 @@ struct Shell {
 	vgui_widget* crossfade_sec_slider = nullptr;
 	vgui_widget* crossfade_sec_label = nullptr;
 	std::string shown_crossfade_sec;
+
+	// ---- MIDI 调音（实验，仅算法试听生效）----
+	// midi_tuning 是工作副本，改动经 apply_midi_tuning 写回 store（内存）。
+	// 控件指针随设置页重建，reset_ui_refs 统一置空。
+	music::audio::MidiTuningSettings midi_tuning;
+	vgui_widget* midi_family_buttons[music::audio::kTimbreFamilyCount] = {};
+	vgui_widget* midi_scale_buttons[3] = {};
+	vgui_widget* midi_param_sliders[music::audio::kVoiceParamCount] = {};
+	vgui_widget* midi_param_labels[music::audio::kVoiceParamCount] = {};
+	std::array<std::string, music::audio::kVoiceParamCount> shown_midi_param;
+	std::string shown_midi_a4;
+	std::string shown_midi_gain;
+	vgui_widget* midi_a4_label = nullptr;
+	vgui_widget* midi_gain_label = nullptr;
 
 	// ---- 睡眠定时（设置页·播放卡片）----
 	vgui_widget* sleep_time_label = nullptr;
@@ -5297,6 +5312,231 @@ void on_crossfade_seconds(vgui_widget* widget, float value, void* user)
 		format_crossfade_sec(value));
 }
 
+// ---- MIDI 调音（实验）----
+
+struct MidiParamControl {
+	const char* label;
+	float min_value;
+	float max_value;
+	float step;
+};
+
+const MidiParamControl kMidiParamControls[music::audio::kVoiceParamCount] = {
+	{ "谐波数", 1.0f, 16.0f, 1.0f },
+	{ "亮度", 0.0f, 1.0f, 0.01f },
+	{ "失谐", 0.0f, 50.0f, 1.0f },
+	{ "颤音深度", 0.0f, 1.0f, 0.01f },
+	{ "颤音速率", 0.0f, 12.0f, 0.1f },
+	{ "起音", 0.0f, 2000.0f, 10.0f },
+	{ "衰减", 0.0f, 2000.0f, 10.0f },
+	{ "延音", 0.0f, 1.0f, 0.01f },
+	{ "释放", 0.0f, 3000.0f, 10.0f },
+	{ "声像", -1.0f, 1.0f, 0.01f },
+	{ "电平", 0.0f, 1.0f, 0.01f },
+};
+
+double midi_param_value(const music::audio::VoiceParams& p, int index)
+{
+	switch (index)
+	{
+	case 0: return static_cast<double>(p.harmonics);
+	case 1: return p.brightness;
+	case 2: return p.detune_cents;
+	case 3: return p.vibrato_depth;
+	case 4: return p.vibrato_rate;
+	case 5: return p.attack_ms;
+	case 6: return p.decay_ms;
+	case 7: return p.sustain;
+	case 8: return p.release_ms;
+	case 9: return p.pan;
+	default: return p.level;
+	}
+}
+
+void set_midi_param_value(music::audio::VoiceParams& p, int index, double value)
+{
+	switch (index)
+	{
+	case 0: p.harmonics = static_cast<int>(value); break;
+	case 1: p.brightness = value; break;
+	case 2: p.detune_cents = value; break;
+	case 3: p.vibrato_depth = value; break;
+	case 4: p.vibrato_rate = value; break;
+	case 5: p.attack_ms = value; break;
+	case 6: p.decay_ms = value; break;
+	case 7: p.sustain = value; break;
+	case 8: p.release_ms = value; break;
+	case 9: p.pan = value; break;
+	default: p.level = value; break;
+	}
+}
+
+std::string format_midi_param(int index, double value)
+{
+	char buf[32];
+	switch (index)
+	{
+	case 0:
+		std::snprintf(buf, sizeof(buf), "%d 谐波", static_cast<int>(value));
+		break;
+	case 2:
+		std::snprintf(buf, sizeof(buf), "%.0f cent", value);
+		break;
+	case 4:
+		std::snprintf(buf, sizeof(buf), "%.1f Hz", value);
+		break;
+	case 5: case 6: case 8:
+		std::snprintf(buf, sizeof(buf), "%.0f ms", value);
+		break;
+	case 9:
+		if (value < -0.02)
+			std::snprintf(buf, sizeof(buf), "左 %.0f%%", -value * 100.0);
+		else if (value > 0.02)
+			std::snprintf(buf, sizeof(buf), "右 %.0f%%", value * 100.0);
+		else
+			std::snprintf(buf, sizeof(buf), "居中");
+		break;
+	default:
+		std::snprintf(buf, sizeof(buf), "%.0f%%", value * 100.0);
+		break;
+	}
+	return buf;
+}
+
+void apply_midi_tuning(Shell& shell)
+{
+	shell.store.set_midi_tuning(shell.midi_tuning);
+}
+
+music::audio::VoiceParams& midi_current_voice(Shell& shell)
+{
+	const int index = std::clamp(shell.midi_tuning.current_family, 0,
+		music::audio::kTimbreFamilyCount - 1);
+	return shell.midi_tuning.voices[static_cast<std::size_t>(index)];
+}
+
+void on_midi_family_click(vgui_widget* widget, const vgui_event* event, void* user)
+{
+	if (!event || event->type != VGUI_EVENT_CLICK)
+		return;
+	auto* shell = static_cast<Shell*>(user);
+	if (!shell)
+		return;
+	for (int i = 0; i < music::audio::kTimbreFamilyCount; ++i)
+	{
+		if (shell->midi_family_buttons[i] == widget)
+		{
+			shell->midi_tuning.current_family = i;
+			apply_midi_tuning(*shell);
+			shell->pending_content_rebuild = true;
+			return;
+		}
+	}
+}
+
+void on_midi_scale_click(vgui_widget* widget, const vgui_event* event, void* user)
+{
+	if (!event || event->type != VGUI_EVENT_CLICK)
+		return;
+	auto* shell = static_cast<Shell*>(user);
+	if (!shell)
+		return;
+	for (int i = 0; i < 3; ++i)
+	{
+		if (shell->midi_scale_buttons[i] == widget)
+		{
+			shell->midi_tuning.scale = music::audio::tuning_system_from_index(i);
+			apply_midi_tuning(*shell);
+			shell->pending_content_rebuild = true;
+			return;
+		}
+	}
+}
+
+void on_midi_param_value(vgui_widget* widget, float value, void* user)
+{
+	auto* shell = static_cast<Shell*>(user);
+	if (!shell)
+		return;
+	for (int i = 0; i < music::audio::kVoiceParamCount; ++i)
+	{
+		if (shell->midi_param_sliders[i] == widget)
+		{
+			set_midi_param_value(midi_current_voice(*shell), i, value);
+			apply_midi_tuning(*shell);
+			set_text(shell->midi_param_labels[i], shell->shown_midi_param[i],
+				format_midi_param(i, value));
+			return;
+		}
+	}
+}
+
+void on_midi_a4_value(vgui_widget* widget, float value, void* user)
+{
+	(void)widget;
+	auto* shell = static_cast<Shell*>(user);
+	if (!shell)
+		return;
+	shell->midi_tuning.a4_hz = value;
+	apply_midi_tuning(*shell);
+	char buf[32];
+	std::snprintf(buf, sizeof(buf), "%.0f Hz", value);
+	set_text(shell->midi_a4_label, shell->shown_midi_a4, buf);
+}
+
+void on_midi_gain_value(vgui_widget* widget, float value, void* user)
+{
+	(void)widget;
+	auto* shell = static_cast<Shell*>(user);
+	if (!shell)
+		return;
+	shell->midi_tuning.master_gain = value;
+	apply_midi_tuning(*shell);
+	char buf[32];
+	std::snprintf(buf, sizeof(buf), "%.0f%%", value * 100.0);
+	set_text(shell->midi_gain_label, shell->shown_midi_gain, buf);
+}
+
+void on_midi_preview_click(vgui_widget* widget, const vgui_event* event, void* user)
+{
+	(void)widget;
+	if (!event || event->type != VGUI_EVENT_CLICK)
+		return;
+	auto* shell = static_cast<Shell*>(user);
+	if (!shell)
+		return;
+	namespace fs = std::filesystem;
+	const fs::path dir = fs::current_path() / "out" / "midi-tune";
+	std::error_code ec;
+	fs::create_directories(dir, ec);
+	// 文件名只用 ASCII：Windows 下窄路径中的 UTF-8 中文会被按本地代码页解释。
+	const fs::path wav = dir / ("preview-" +
+		std::to_string(shell->midi_tuning.current_family + 1) + ".wav");
+	if (music::audio::write_preview_wav(wav, shell->midi_tuning,
+		static_cast<music::audio::TimbreFamily>(shell->midi_tuning.current_family)))
+	{
+		show_notice(*shell, "试听已生成：" + music::library::path_to_utf8(wav), 5000);
+	}
+	else
+	{
+		show_notice(*shell, "试听生成失败，请检查 out/midi-tune 目录", 5000);
+	}
+}
+
+void on_midi_reset_click(vgui_widget* widget, const vgui_event* event, void* user)
+{
+	(void)widget;
+	if (!event || event->type != VGUI_EVENT_CLICK)
+		return;
+	auto* shell = static_cast<Shell*>(user);
+	if (!shell)
+		return;
+	shell->midi_tuning = music::audio::make_default_tuning();
+	apply_midi_tuning(*shell);
+	persist_now(*shell);
+	shell->pending_content_rebuild = true;
+}
+
 // ---- 桌面歌词 ----
 // 播放栏「词」按钮与设置页开关共用：同步浮层可见性、按钮配色并落盘。
 void style_desktop_lyrics_button(Shell& shell)
@@ -6334,6 +6574,133 @@ void build_settings(Shell& shell)
 		shown_gain = format_eq_db(shell.eq.gains_db[static_cast<std::size_t>(i)]);
 		shell.eq_gain_labels[static_cast<std::size_t>(i)] =
 			add_value_label(row, &shown_gain, 72.0f);
+	}
+
+	// MIDI 调音（实验）：16 族 + 每族 11 项参数 + 律制 + A4/主音量 + 试听。
+	// 全部只写内存由 5 秒节流带走；试听按钮生成 WAV，不改播放后端。
+	{
+		vgui_widget* mc = add_section_card(c, "MIDI 调音（实验）");
+		add_label(mc, "仅驱动算法合成试听；正式 MIDI 播放仍由系统音色负责。",
+			12.0f, kMuted);
+		add_label(mc, "16 个音色族 × 每族 11 项参数，可配组合约 10^22 种。",
+			12.0f, kMuted);
+		for (int row = 0; row < 2; ++row)
+		{
+			vgui_widget* r = vgui_widget_add(mc, VGUI_PANEL, nullptr);
+			vgui_widget_set_layout(r, VGUI_LAYOUT_ROW);
+			vgui_widget_set_align_items(r, VGUI_ALIGN_CENTER);
+			vgui_widget_set_gap(r, 6.0f);
+			vgui_widget_set_size(r, 0.0f, 34.0f);
+			make_flat(r);
+			for (int col = 0; col < 8; ++col)
+			{
+				const int i = row * 8 + col;
+				vgui_widget* b = add_outlined_button(r,
+					music::audio::kTimbreFamilyNames[i],
+					on_midi_family_click, &shell);
+				vgui_widget_set_size(b, 68.0f, 30.0f);
+				vgui_widget_set_border(b, kAccent,
+					i == shell.midi_tuning.current_family ? 2.0f : 1.0f);
+				shell.midi_family_buttons[i] = b;
+			}
+		}
+		{
+			vgui_widget* r = vgui_widget_add(mc, VGUI_PANEL, nullptr);
+			vgui_widget_set_layout(r, VGUI_LAYOUT_ROW);
+			vgui_widget_set_align_items(r, VGUI_ALIGN_CENTER);
+			vgui_widget_set_gap(r, 8.0f);
+			vgui_widget_set_size(r, 0.0f, 34.0f);
+			make_flat(r);
+			add_label(r, "律制", 13.0f, kText);
+			for (int i = 0; i < 3; ++i)
+			{
+				vgui_widget* b = add_outlined_button(r,
+					music::audio::tuning_system_name(
+						music::audio::tuning_system_from_index(i)),
+					on_midi_scale_click, &shell);
+				vgui_widget_set_size(b, 88.0f, 30.0f);
+				shell.midi_scale_buttons[i] = b;
+			}
+		}
+		{
+			vgui_widget* r = vgui_widget_add(mc, VGUI_PANEL, nullptr);
+			vgui_widget_set_layout(r, VGUI_LAYOUT_ROW);
+			vgui_widget_set_align_items(r, VGUI_ALIGN_CENTER);
+			vgui_widget_set_gap(r, 12.0f);
+			vgui_widget_set_size(r, 0.0f, 30.0f);
+			make_flat(r);
+			add_label(r, "A4 基准", 13.0f, kText);
+			vgui_widget* s = vgui_widget_add(r, VGUI_SLIDER, nullptr);
+			vgui_widget_set_grow(s, 1.0f);
+			vgui_widget_set_range(s, 400.0f, 500.0f);
+			vgui_widget_set_step(s, 1.0f);
+			vgui_widget_set_value(s, static_cast<float>(shell.midi_tuning.a4_hz));
+			vgui_widget_set_accent(s, kAccent);
+			vgui_widget_on_value(s, on_midi_a4_value, &shell);
+			char buf[32];
+			std::snprintf(buf, sizeof(buf), "%.0f Hz", shell.midi_tuning.a4_hz);
+			shell.shown_midi_a4 = buf;
+			shell.midi_a4_label = add_value_label(r, &shell.shown_midi_a4, 64.0f);
+		}
+		{
+			vgui_widget* r = vgui_widget_add(mc, VGUI_PANEL, nullptr);
+			vgui_widget_set_layout(r, VGUI_LAYOUT_ROW);
+			vgui_widget_set_align_items(r, VGUI_ALIGN_CENTER);
+			vgui_widget_set_gap(r, 12.0f);
+			vgui_widget_set_size(r, 0.0f, 30.0f);
+			make_flat(r);
+			add_label(r, "总音量", 13.0f, kText);
+			vgui_widget* s = vgui_widget_add(r, VGUI_SLIDER, nullptr);
+			vgui_widget_set_grow(s, 1.0f);
+			vgui_widget_set_range(s, 0.0f, 1.0f);
+			vgui_widget_set_step(s, 0.01f);
+			vgui_widget_set_value(s,
+				static_cast<float>(shell.midi_tuning.master_gain));
+			vgui_widget_set_accent(s, kAccent);
+			vgui_widget_on_value(s, on_midi_gain_value, &shell);
+			char buf[32];
+			std::snprintf(buf, sizeof(buf), "%.0f%%",
+				shell.midi_tuning.master_gain * 100.0);
+			shell.shown_midi_gain = buf;
+			shell.midi_gain_label = add_value_label(r, &shell.shown_midi_gain, 64.0f);
+		}
+		const auto& voice = midi_current_voice(shell);
+		for (int i = 0; i < music::audio::kVoiceParamCount; ++i)
+		{
+			vgui_widget* r = vgui_widget_add(mc, VGUI_PANEL, nullptr);
+			vgui_widget_set_layout(r, VGUI_LAYOUT_ROW);
+			vgui_widget_set_align_items(r, VGUI_ALIGN_CENTER);
+			vgui_widget_set_gap(r, 12.0f);
+			vgui_widget_set_size(r, 0.0f, 30.0f);
+			make_flat(r);
+			vgui_widget* name = add_label(r, kMidiParamControls[i].label,
+				13.0f, kText);
+			vgui_widget_set_size(name, 76.0f, 0.0f);
+			const auto& control = kMidiParamControls[i];
+			vgui_widget* s = vgui_widget_add(r, VGUI_SLIDER, nullptr);
+			vgui_widget_set_grow(s, 1.0f);
+			vgui_widget_set_range(s, control.min_value, control.max_value);
+			vgui_widget_set_step(s, control.step);
+			vgui_widget_set_value(s,
+				static_cast<float>(midi_param_value(voice, i)));
+			vgui_widget_set_accent(s, kAccent);
+			vgui_widget_on_value(s, on_midi_param_value, &shell);
+			shell.midi_param_sliders[i] = s;
+			shell.shown_midi_param[i] =
+				format_midi_param(i, midi_param_value(voice, i));
+			shell.midi_param_labels[i] = add_value_label(r,
+				&shell.shown_midi_param[i], 72.0f);
+		}
+		vgui_widget* buttons = vgui_widget_add(mc, VGUI_PANEL, nullptr);
+		vgui_widget_set_layout(buttons, VGUI_LAYOUT_ROW);
+		vgui_widget_set_justify(buttons, VGUI_JUSTIFY_END);
+		vgui_widget_set_gap(buttons, 8.0f);
+		vgui_widget_set_size(buttons, 0.0f, 36.0f);
+		make_flat(buttons);
+		add_outlined_button(buttons, "生成试听 WAV",
+			on_midi_preview_click, &shell);
+		add_outlined_button(buttons, "恢复默认",
+			on_midi_reset_click, &shell);
 	}
 
 	vgui_widget* about = add_section_card(c, "关于");
@@ -7882,6 +8249,16 @@ void reset_ui_refs(Shell& shell)
 		r.active = false;
 	}
 	shell.extra_rows.clear();
+	for (auto*& w : shell.midi_family_buttons)
+		w = nullptr;
+	for (auto*& w : shell.midi_scale_buttons)
+		w = nullptr;
+	for (auto*& w : shell.midi_param_sliders)
+		w = nullptr;
+	for (auto*& w : shell.midi_param_labels)
+		w = nullptr;
+	shell.midi_a4_label = nullptr;
+	shell.midi_gain_label = nullptr;
 	shell.empty_card = nullptr;
 	shell.queue_panel = nullptr;
 	shell.queue_count = nullptr;
@@ -8938,6 +9315,8 @@ bool VguiHost::create(const char* title, int width, int height)
 	self.shell.crossfade = self.shell.store.crossfade();
 	self.audio.set_crossfade(self.shell.crossfade.enabled,
 		self.shell.crossfade.seconds);
+	// MIDI 调音是实验性的试听参数，只载入内存，不驱动播放后端。
+	self.shell.midi_tuning = self.shell.store.midi_tuning();
 	self.window->viewport->ui = self.ui;
 	self.running = true;
 	self.created = true;
