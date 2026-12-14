@@ -13,6 +13,8 @@
 #include "audio/Decoder.h"
 #include "audio/Dsp.h"
 #include "audio/MidiFile.h"
+#include "audio/MidiSynth.h"
+#include "audio/AlgoMidiRenderer.h"
 #include "audio/AlgoSynth.h"
 #include "audio/Spectrum.h"
 #include "audio/Waveform.h"
@@ -3069,6 +3071,165 @@ int run_midi_tune_test()
 	return ok ? 0 : 1;
 }
 
+// MIDI 可切换后端回归：算法后端在无音色库时必须能渲染真实 SMF，
+// seek 可重复、调音改变声音；音色库后端在运行时可用时同样跑通。
+int run_midi_backend_test()
+{
+	namespace fs = std::filesystem;
+	using namespace music::audio;
+	bool ok = true;
+	const auto check = [&ok](bool pass, const char* message)
+	{
+		if (!pass)
+		{
+			ok = false;
+			std::printf("[midi-backend-test] FAILED: %s\n", message);
+		}
+	};
+
+	const MidiConfig defaults = make_default_midi_config();
+	check(defaults.backend == MidiBackendKind::Auto, "default backend is Auto");
+	check(std::string(midi_backend_name(MidiBackendKind::Algorithm)) == "算法合成",
+		"backend name roundtrip");
+	check(midi_backend_from_index(1) == MidiBackendKind::Algorithm &&
+		midi_backend_from_index(2) == MidiBackendKind::FluidSynth &&
+		midi_backend_from_index(0) == MidiBackendKind::Auto &&
+		midi_backend_from_index(99) == MidiBackendKind::Auto,
+		"backend index clamps to Auto");
+
+	const fs::path dir = fs::absolute("out/midi-test");
+	std::error_code ec;
+	fs::create_directories(dir, ec);
+	const fs::path midi_path = dir / "backend.mid";
+	{
+		// 480 PPQN、120 BPM：0 拍落下 C4/E4/G4 三音，2 拍抬键，后接 EOT。
+		// 每条消息都写显式 delta + 显式 status，避免 running-status 歧义。
+		const auto vlq = [](std::vector<std::uint8_t>& v, std::uint32_t x)
+		{
+			std::uint8_t b[4]; int n = 0;
+			b[n++] = static_cast<std::uint8_t>(x & 0x7f);
+			while ((x >>= 7) != 0)
+				b[n++] = static_cast<std::uint8_t>(0x80 | (x & 0x7f));
+			while (n > 0) v.push_back(b[--n]);
+		};
+		std::vector<std::uint8_t> track;
+		vlq(track, 0);
+		track.insert(track.end(), { 0xff, 0x51, 0x03, 0x07, 0xa1, 0x20 });  // 120 BPM
+		vlq(track, 0);
+		track.insert(track.end(), { 0xc0, 0x00 });            // 钢琴族
+		vlq(track, 0);
+		track.insert(track.end(), { 0x90, 0x3c, 0x64 });
+		vlq(track, 0);
+		track.insert(track.end(), { 0x90, 0x40, 0x5a });
+		vlq(track, 0);
+		track.insert(track.end(), { 0x90, 0x43, 0x50 });
+		vlq(track, 960);
+		track.insert(track.end(), { 0x80, 0x3c, 0x00 });
+		vlq(track, 0);
+		track.insert(track.end(), { 0x80, 0x40, 0x00 });
+		vlq(track, 0);
+		track.insert(track.end(), { 0x80, 0x43, 0x00 });
+		vlq(track, 0);
+		track.insert(track.end(), { 0xff, 0x2f, 0x00 });      // EOT
+		std::vector<std::uint8_t> file{ 'M','T','h','d', 0,0,0,6, 0,0,0,1, 0x01,0xe0 };
+		file.insert(file.end(), { 'M','T','r','k' });
+		const auto be32 = [&file](std::uint32_t x)
+		{
+			file.push_back(static_cast<std::uint8_t>(x >> 24));
+			file.push_back(static_cast<std::uint8_t>(x >> 16));
+			file.push_back(static_cast<std::uint8_t>(x >> 8));
+			file.push_back(static_cast<std::uint8_t>(x));
+		};
+		be32(static_cast<std::uint32_t>(track.size()));
+		std::ofstream out(midi_path, std::ios::binary | std::ios::trunc);
+		file.insert(file.end(), track.begin(), track.end());
+		out.write(reinterpret_cast<const char*>(file.data()),
+			static_cast<std::streamsize>(file.size()));
+	}
+
+	const MidiSequence sequence = read_midi_file(midi_path);
+	check(!sequence.events.empty() && sequence.end_frame > 0, "fixture sequence parsed");
+
+	// 算法后端：真实渲染、可听峰值、seek 确定性、调音改变声音。
+	{
+		MidiConfig cfg = make_default_midi_config();
+		cfg.backend = MidiBackendKind::Algorithm;
+		auto renderer = create_midi_renderer(cfg.backend);
+		check(renderer != nullptr, "algorithm backend created");
+		check(renderer->open(sequence, cfg, nullptr), "algorithm backend opens");
+		check(renderer->is_open() && renderer->total_frames() == sequence.end_frame + kMidiTailFrames,
+			"algorithm backend reports full duration");
+		std::vector<float> first(2 * 48000, 0.0f);
+		check(renderer->read(first.data(), 48000) == 48000, "algorithm backend renders one second");
+		float peak = 0.0f;
+		for (float v : first)
+			peak = std::max(peak, std::abs(v));
+		check(peak > 1e-4f, "algorithm backend produces audible output");
+		std::printf("[midi-backend-test] algorithm peak=%.4f\n", peak);
+
+		// 向前 seek 后再回到 0，应逐样本复现。
+		check(renderer->seek(24000), "algorithm seeks forward");
+		check(renderer->seek(0), "algorithm seeks back to zero");
+		std::vector<float> again(2 * 48000, 0.0f);
+		check(renderer->read(again.data(), 48000) == 48000, "algorithm re-renders after seek");
+		bool identical = true;
+		for (std::size_t i = 0; i < first.size(); ++i)
+			if (first[i] != again[i]) { identical = false; break; }
+		check(identical, "algorithm seek is sample-identical");
+
+		// 改 A4 后声音必须不同。
+		auto* algo = static_cast<AlgoMidiRenderer*>(renderer.get());
+		MidiConfig changed = cfg;
+		changed.tuning.a4_hz = 500.0;
+		changed.tuning.scale = TuningSystem::Pythagorean;
+		algo->update_tuning(changed.tuning);
+		check(algo->seek(0), "algorithm reseek after tuning change");
+		std::vector<float> retuned(2 * 24000);
+		check(algo->read(retuned.data(), 24000) == 24000, "algorithm renders after tuning change");
+		bool differs = false;
+		for (std::size_t i = 0; i < retuned.size(); ++i)
+		{
+			if (std::abs(retuned[i] - first[i]) > 1e-5f) { differs = true; break; }
+		}
+		check(differs, "tuning change alters rendered audio");
+		renderer->close();
+
+		// Decoder 走显式算法配置也能出声。
+		Decoder decoder;
+		decoder.set_midi_config(cfg);
+		std::string error;
+		check(decoder.open(midi_path, &error), "decoder opens with algorithm config");
+		check(decoder.prepare(&error), "decoder prepares algorithm backend");
+		std::vector<float> pcm(2 * 24000);
+		check(decoder.read_stereo(pcm.data(), 24000) > 0, "decoder renders via algorithm backend");
+		check(decoder.seek(0), "decoder seek uses algorithm backend");
+		decoder.close();
+	}
+
+	// 音色库后端：运行时可用时必须跑通（本机验证环境具备）。
+	if (midi_runtime_available())
+	{
+		MidiConfig sf = defaults;
+		sf.backend = MidiBackendKind::FluidSynth;
+		auto renderer = create_midi_renderer(sf.backend);
+		check(renderer != nullptr, "soundfont backend created");
+		std::string error;
+		check(renderer->open(sequence, sf, &error),
+			"soundfont backend opens");
+		std::vector<float> pcm(2 * 24000);
+		check(renderer->read(pcm.data(), 24000) > 0, "soundfont backend renders");
+		check(renderer->seek(0), "soundfont backend seeks");
+		std::printf("[midi-backend-test] soundfont runtime available: yes\n");
+	}
+	else
+	{
+		std::printf("[midi-backend-test] soundfont runtime available: no (skipped)\n");
+	}
+
+	std::printf("[midi-backend-test] %s\n", ok ? "ok" : "FAILED");
+	return ok ? 0 : 1;
+}
+
 // 发布版为 WINDOWS 子系统（无控制台）：从终端启动时 attach 父控制台，
 // 自测参数在场但没有可用的父控制台时分配新控制台——两条路径的测试
 // 输出都可见。返回是否有可用控制台（stdout/stderr 已重开）。
@@ -3171,6 +3332,7 @@ int run_player(const std::vector<std::string>& args)
 	bool waveform_test = false;
 	bool midi_test = false;
 	bool midi_tune_test = false;
+	bool midi_backend_test = false;
 	bool crash_test = false;
 	int smoke_frames = 120;
 	const char* audio_test_file = nullptr;
@@ -3199,6 +3361,8 @@ int run_player(const std::vector<std::string>& args)
 			midi_test = true;
 		else if (arg == "--midi-tune-test")
 			midi_tune_test = true;
+		else if (arg == "--midi-backend-test")
+			midi_backend_test = true;
 		else if (arg == "--crash-test")
 			crash_test = true;
 		else if (arg == "--frames" && i + 1 < args.size())
@@ -3219,7 +3383,7 @@ int run_player(const std::vector<std::string>& args)
 	const bool console_test_mode =
 		smoke_test || store_test || dsp_test || crossfade_test ||
 		gapless_test || lyrics_test || spectrum_test || waveform_test ||
-		midi_test || midi_tune_test || crash_test;
+		midi_test || midi_tune_test || midi_backend_test || crash_test;
 	ensure_console(console_test_mode);
 
 	if (crash_test)
@@ -3245,6 +3409,8 @@ int run_player(const std::vector<std::string>& args)
 		return run_midi_test();
 	if (midi_tune_test)
 		return run_midi_tune_test();
+	if (midi_backend_test)
+		return run_midi_backend_test();
 	if (store_test)
 		return run_store_test();
 	if (dsp_test)

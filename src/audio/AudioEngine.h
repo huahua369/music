@@ -9,6 +9,7 @@
 namespace music::audio {
 
 struct EqSettings;
+struct MidiConfig;
 
 enum class PlayerState {
 	Stopped,
@@ -78,6 +79,10 @@ public:
 	// 均衡器设置（十段 peaking + 前级增益）。线程安全；应用到的是其后
 	// 解码出的音频（缓冲里已有的最多 1.5 秒旧设置）。
 	void set_equalizer(const EqSettings& settings);
+
+	// MIDI 渲染后端与调音参数。线程安全；作用于其后 prepare 的 MIDI 曲目
+	// （当前已打开、正在播放的曲目不受影响，切歌/重置后生效）。
+	void set_midi_config(const MidiConfig& settings);
 
 	// 交叉淡化设置：开启后，当前曲目临近结尾时把 set_next_file 指定的
 	// 下一首提前淡入（双流混音，两首采样率不同也可用），淡出完成后

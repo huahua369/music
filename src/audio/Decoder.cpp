@@ -93,11 +93,11 @@ struct MfHandle {
 	bool com_owned = false;     // 本实例调用过 CoInitializeEx
 };
 
-// MIDI 句柄：SMF 事件流与 FluidSynth 渲染器。open() 只解析 SMF（曲库扫描
+// MIDI 句柄：SMF 事件流与可切换渲染后端。open() 只解析 SMF（曲库扫描
 // 可以廉价拿到时长），prepare() 才创建渲染器，避免扫描时加载 40 MB 音色。
 struct MidiHandle {
 	MidiSequence sequence;
-	std::unique_ptr<MidiRenderer> renderer;
+	std::unique_ptr<IMidiRenderer> renderer;
 };
 
 int opus_stream_read(void* stream, unsigned char* ptr, int nbytes)
@@ -318,9 +318,9 @@ bool Decoder::prepare(std::string* error)
 	if (midi->renderer && midi->renderer->is_open())
 		return true;
 
-	// 运行时/音色缺失只在 MIDI 播放时暴露；WAV/MP3 等格式不经过这里。
-	auto renderer = std::make_unique<MidiRenderer>();
-	if (!renderer->open(midi->sequence, error))
+	// 后端选择与音色/调音由 midi_config_ 决定；WAV/MP3 等格式不经过这里。
+	auto renderer = create_midi_renderer(midi_config_.backend);
+	if (!renderer->open(midi->sequence, midi_config_, error))
 		return false;
 	midi->renderer = std::move(renderer);
 	return true;

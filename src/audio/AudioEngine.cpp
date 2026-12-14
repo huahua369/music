@@ -3,6 +3,7 @@
 
 #include "Decoder.h"
 #include "Dsp.h"
+#include "MidiBackend.h"
 #include "Spectrum.h"
 
 #include <SDL3/SDL.h>
@@ -88,6 +89,7 @@ struct AudioEngine::Impl {
 	float volume = 0.8f;
 	EqSettings eq_next;              // 新的均衡器设置，worker 应用后清脏标记
 	bool eq_dirty = false;
+	MidiConfig midi_config;          // MIDI 后端与调音；worker 在 prepare 前读取
 
 	// 快照（受 mutex 保护）
 	PlayerState state = PlayerState::Stopped;
@@ -571,8 +573,10 @@ void AudioEngine::Impl::run()
 			state = PlayerState::Loading;
 
 			// 打开文件与解析时长可能较慢（尤其 MP3），不要持锁阻塞 UI。
+			const MidiConfig midi_snapshot = midi_config;
 			lock.unlock();
 			Decoder next;
+			next.set_midi_config(midi_snapshot);
 			std::string decode_error;
 			bool ok = false;
 			double next_duration = 0.0;
@@ -785,8 +789,10 @@ void AudioEngine::Impl::run()
 			{
 				const std::string fade_target = next_path;
 				// 打开下一首可能较慢（MP3 解析），不要持锁阻塞 UI。
+				const MidiConfig fade_midi_snapshot = midi_config;
 				lock.unlock();
 				Decoder nd;
+				nd.set_midi_config(fade_midi_snapshot);
 				std::string nd_error;
 				bool nd_ok = false;
 				double nd_duration = 0.0;
@@ -894,8 +900,10 @@ void AudioEngine::Impl::run()
 			if (!next_decoder.is_open() && !next_path.empty())
 			{
 				const std::string gapless_target = next_path;
+				const MidiConfig gap_midi_snapshot = midi_config;
 				lock.unlock();
 				Decoder nd;
+				nd.set_midi_config(gap_midi_snapshot);
 				std::string nd_error;
 				bool nd_ok = false;
 				try
@@ -1337,6 +1345,14 @@ void AudioEngine::set_equalizer(const EqSettings& settings)
 	std::lock_guard lock(self.mutex);
 	self.eq_next = settings;
 	self.eq_dirty = true;
+	self.cv.notify_all();
+}
+
+void AudioEngine::set_midi_config(const MidiConfig& settings)
+{
+	Impl& self = *impl_;
+	std::lock_guard lock(self.mutex);
+	self.midi_config = settings;
 	self.cv.notify_all();
 }
 

@@ -2,6 +2,7 @@
 // 默认音色固定为 midi-runtime/default.sf3，加载前校验 SHA-256。缺少运行时
 // 或音色时只影响 MIDI，其它格式照常播放。
 #include "audio/MidiSynth.h"
+#include "audio/AlgoMidiRenderer.h"
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -433,8 +434,19 @@ MidiRenderer::~MidiRenderer()
 	close();
 }
 
-bool MidiRenderer::open(const MidiSequence& sequence, std::string* error)
+bool midi_runtime_available()
 {
+	std::string error;
+	const FluidApi* api = api_instance(&error);
+	if (!api)
+		return false;
+	return verify_default_bank(midi_runtime_dir() / L"default.sf3", &error);
+}
+
+bool MidiRenderer::open(const MidiSequence& sequence, const MidiConfig& config,
+	std::string* error)
+{
+	(void)config;   // 音色库后端使用固定 SF3；调音参数只对算法后端生效。
 	if (impl_ && impl_->synth)
 		return true;
 
@@ -504,6 +516,42 @@ bool MidiRenderer::seek(std::uint64_t frame)
 			return false;
 	}
 	return true;
+}
+
+const char* midi_backend_name(MidiBackendKind kind)
+{
+	switch (kind)
+	{
+	case MidiBackendKind::Algorithm: return "算法合成";
+	case MidiBackendKind::FluidSynth: return "音色库 (FluidSynth)";
+	default: return "自动";
+	}
+}
+
+MidiBackendKind midi_backend_from_index(int index)
+{
+	if (index == 1)
+		return MidiBackendKind::Algorithm;
+	if (index == 2)
+		return MidiBackendKind::FluidSynth;
+	return MidiBackendKind::Auto;
+}
+
+MidiConfig make_default_midi_config()
+{
+	return MidiConfig{};
+}
+
+std::unique_ptr<IMidiRenderer> create_midi_renderer(MidiBackendKind kind)
+{
+	if (kind == MidiBackendKind::Algorithm)
+		return std::make_unique<AlgoMidiRenderer>();
+	if (kind == MidiBackendKind::FluidSynth)
+		return std::make_unique<MidiRenderer>();
+	// Auto：运行时完整时优先音色库（听感更好），否则算法合成。
+	if (midi_runtime_available())
+		return std::make_unique<MidiRenderer>();
+	return std::make_unique<AlgoMidiRenderer>();
 }
 
 } // namespace music::audio
