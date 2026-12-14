@@ -5339,31 +5339,75 @@ std::string format_eq_number(double db)
 	return buf;
 }
 
-// 解析编辑框输入的 dB：宽松 strtod，失败返回 false；结果夹到 ±12 dB。
-bool parse_eq_number(const char* text, double& out)
+// 编辑框只允许十进制 dB 数字：可选前导负号、数字、一个小数点。
+// 其它字符（含字母、中文、第二个负号/小数点）直接丢弃；超出 ±12 dB
+// 的文本回写成夹取后的值。'-'、'.'、'-.' 视为输入中的前缀，不更新数值。
+bool sanitize_eq_number(const char* text, std::string& clean,
+	double& value, bool& complete)
 {
-	if (!text || !*text)
-		return false;
+	clean.clear();
+	value = 0.0;
+	complete = false;
+	if (!text)
+		return true;
+
+	bool negative = false;
+	bool dot = false;
+	for (const char* p = text; *p; ++p)
+	{
+		const char c = *p;
+		if (c == '-' && !negative && clean.empty())
+		{
+			negative = true;
+			clean.push_back(c);
+		}
+		else if (c >= '0' && c <= '9')
+		{
+			clean.push_back(c);
+		}
+		else if (c == '.' && !dot)
+		{
+			dot = true;
+			clean.push_back(c);
+		}
+	}
+
+	const bool has_digit = std::any_of(clean.begin(), clean.end(),
+		[](char c) { return c >= '0' && c <= '9'; });
+	if (!has_digit)
+		return true;   // 空 / "-" / "." / "-."：保留前缀，等用户继续输入
+
 	char* end = nullptr;
-	const double v = std::strtod(text, &end);
-	if (end == text)
-		return false;
-	out = std::clamp(v, -12.0, 12.0);
+	const double parsed = std::strtod(clean.c_str(), &end);
+	if (end == clean.c_str() || *end != '\0')
+		return true;   // 理论上不会发生，保守跳过
+	const double clamped = std::clamp(parsed, -12.0, 12.0);
+	if (clamped != parsed)
+		clean = format_eq_number(clamped);
+	value = clamped;
+	complete = true;
 	return true;
 }
 
-// 数值框编辑：解析后写工作副本、即时应用到引擎，并同步对应竖排滑杆。
-// 注意不回写编辑框自身文本（用户正在输入，回写会打断光标）。
+// 数值框编辑：先过滤非法字符/越界值，再写工作副本、即时应用到引擎，
+// 并同步对应竖排滑杆。完整数字不回写文本，避免打断光标；只有被过滤
+// 或夹取时才用 vgui_edit_set_text 改写（它不会再次触发文本回调）。
 void on_eq_edit_text(vgui_widget* widget, const char* text, void* user)
 {
-	(void)widget;
 	auto* target = static_cast<std::pair<Shell*, int>*>(user);
 	if (!target || !target->first)
 		return;
 	Shell& shell = *target->first;
+
+	std::string clean;
 	double db = 0.0;
-	if (!parse_eq_number(text, db))
+	bool complete = false;
+	sanitize_eq_number(text, clean, db, complete);
+	if (text && clean != text)
+		vgui_edit_set_text(widget, clean.c_str());
+	if (!complete)
 		return;
+
 	const int band = target->second;
 	const std::string shown = format_eq_number(db);
 	if (band < 0)
@@ -6683,6 +6727,14 @@ void build_settings(Shell& shell)
 		std::to_string(kMaxCoverTextures) + " 张 · 已回收 " +
 		std::to_string(shell.cover_evicted) + " 张";
 	add_label(lib, cache.c_str(), 12.0f, kMuted);
+	// CPU 侧解码图像同样有上限：纹理被回收后再次显示不必重解 PNG。
+	const auto& covers = shell.library.covers();
+	const std::string mem_cache = "封面内存缓存 " +
+		std::to_string(covers.memory_live()) + " 张 · 上限 " +
+		std::to_string(music::library::CoverCache::kMaxMemoryImages) +
+		" 张 · 已回收 " + std::to_string(covers.memory_evicted()) +
+		" 张";
+	add_label(lib, mem_cache.c_str(), 12.0f, kMuted);
 
 	// 缺失曲目单独统计：目录被移动或移动硬盘没接时记录会保留并标 missing，
 	// 用户看到数字才知道为什么列表里有几行是琥珀色的。
@@ -7242,6 +7294,13 @@ void draw_waveform(vgui_widget*, ovg_ctx_cb* cb, rvg_t* vg,
 	{
 		const float band_h = std::max(2.0f, 2.0f * scale);
 		const float band_y = y + h - band_h;
+		// 必须复用 vgui_draw_slider 的 value→x 映射：填充从控件左边缘起，
+		// 到滑钮中心结束；滑钮中心的可动范围两端各内缩 knob_radius。
+		// 之前色带从 x+inset 起画，比播放填充左端少了一个滑钮半径。
+		const auto knob_x = [&](double fraction)
+		{
+			return x + inset + static_cast<float>(fraction) * span;
+		};
 		cb->new_path(vg);
 		for (const auto& r : shell.decode_ranges)
 		{
@@ -7249,8 +7308,11 @@ void draw_waveform(vgui_widget*, ovg_ctx_cb* cb, rvg_t* vg,
 			const double b = std::clamp(r.second, 0.0, 1.0);
 			if (b <= a)
 				continue;
-			cb->rectangle(vg, x + inset + static_cast<float>(a) * span,
-				band_y, static_cast<float>(b - a) * span, band_h);
+			// 只有从 0 开始的区间才补齐左侧内缩，和滑块 0 位置的填充对齐；
+			// 跳转后的后续区间仍从各自的滑钮中心起画，避免误标已解码范围。
+			const float begin_x = a <= 0.0 ? x : knob_x(a);
+			const float end_x = knob_x(b);
+			cb->rectangle(vg, begin_x, band_y, end_x - begin_x, band_h);
 		}
 		cb->set_source_rgba(vg, ((kAccent >> 16) & 0xFF) / 255.0f,
 			((kAccent >> 8) & 0xFF) / 255.0f, (kAccent & 0xFF) / 255.0f, 0.35f);
@@ -9710,7 +9772,25 @@ int VguiHost::run(int max_frames)
 		// 数值框与 modal 生命周期。对话框会在帧循环里被正常渲染。
 		const char* eq_test = SDL_getenv("MUSIC_EQ_DIALOG_TEST");
 		if (eq_test && *eq_test == '1')
+		{
+			// 数值框过滤回归：非法字符剔除、越界夹取、输入中前缀保留。
+			std::string clean;
+			double value = 0.0;
+			bool complete = false;
+			sanitize_eq_number("1a.25", clean, value, complete);
+			const bool filter_ok = clean == "1.25" && complete &&
+				std::abs(value - 1.25) < 1e-9;
+			sanitize_eq_number("99", clean, value, complete);
+			const bool clamp_ok = clean == "12.0" && complete && value == 12.0;
+			sanitize_eq_number("-", clean, value, complete);
+			const bool prefix_ok = clean == "-" && !complete;
+			std::printf("[eq-dialog-test] filter=%s clamp=%s prefix=%s\n",
+				filter_ok ? "ok" : "FAIL", clamp_ok ? "ok" : "FAIL",
+				prefix_ok ? "ok" : "FAIL");
+			if (!filter_ok || !clamp_ok || !prefix_ok)
+				return 1;
 			open_eq_dialog(impl_->shell);
+		}
 	}
 
 	// 封面纹理缓存压测（仅冒烟测试 + MUSIC_UI_STRESS=1）：反复切页，

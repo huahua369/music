@@ -46,6 +46,7 @@
 #include <cctype>
 #include <cstdio>
 #include <fstream>
+#include <iterator>
 #include <string>
 
 namespace music::library {
@@ -345,9 +346,12 @@ std::string CoverCache::ensure(const std::string& audio_utf8,
 	{
 		// 无封面（或图片本身损坏）写哨兵，避免每次扫描重复解码标签。
 		write_file(none, reinterpret_cast<const std::uint8_t*>("0"), 1);
+		invalidate(key);
 		++missing_;
 		return {};
 	}
+	// 文件已重写：即使 key 相同也不能继续用旧的解码结果。
+	invalidate(key);
 	++generated_;
 	return key;
 }
@@ -370,9 +374,79 @@ fs::path CoverCache::path_of(std::string_view key) const
 RgbaImage CoverCache::load(std::string_view key) const
 {
 	RgbaImage img;
-	if (valid_key(key))
-		load_rgba(path_of(key), img);
-	return img;
+	if (!valid_key(key))
+		return img;
+
+	{
+		std::lock_guard<std::mutex> lock(memory_mutex_);
+		const auto it = memory_index_.find(std::string(key));
+		if (it != memory_index_.end())
+		{
+			memory_lru_.splice(memory_lru_.begin(), memory_lru_, it->second);
+			++memory_hits_;
+			return it->second->second;
+		}
+		++memory_misses_;
+	}
+
+	if (!load_rgba(path_of(key), img))
+		return img;
+
+	std::lock_guard<std::mutex> lock(memory_mutex_);
+	// 读盘期间另一个线程可能已经填过同一 key，再查一次避免重复条目。
+	if (const auto it = memory_index_.find(std::string(key));
+		it != memory_index_.end())
+	{
+		memory_lru_.splice(memory_lru_.begin(), memory_lru_, it->second);
+		++memory_hits_;
+		return it->second->second;
+	}
+	memory_lru_.emplace_front(std::string(key), img);
+	memory_index_.emplace(std::string(key), memory_lru_.begin());
+	while (memory_lru_.size() > kMaxMemoryImages)
+	{
+		const auto last = std::prev(memory_lru_.end());
+		memory_index_.erase(last->first);
+		memory_lru_.pop_back();
+		++memory_evicted_;
+	}
+	return memory_lru_.front().second;
+}
+
+void CoverCache::invalidate(std::string_view key) const
+{
+	if (!valid_key(key))
+		return;
+	std::lock_guard<std::mutex> lock(memory_mutex_);
+	const auto it = memory_index_.find(std::string(key));
+	if (it == memory_index_.end())
+		return;
+	memory_lru_.erase(it->second);
+	memory_index_.erase(it);
+}
+
+std::size_t CoverCache::memory_live() const
+{
+	std::lock_guard<std::mutex> lock(memory_mutex_);
+	return memory_lru_.size();
+}
+
+std::size_t CoverCache::memory_evicted() const
+{
+	std::lock_guard<std::mutex> lock(memory_mutex_);
+	return memory_evicted_;
+}
+
+std::size_t CoverCache::memory_hits() const
+{
+	std::lock_guard<std::mutex> lock(memory_mutex_);
+	return memory_hits_;
+}
+
+std::size_t CoverCache::memory_misses() const
+{
+	std::lock_guard<std::mutex> lock(memory_mutex_);
+	return memory_misses_;
 }
 
 } // namespace music::library

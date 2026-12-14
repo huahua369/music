@@ -83,7 +83,7 @@
 | 全量/增量扫描 | P0 | 按路径 + 文件大小 + mtime 判断变化 |
 | 元数据读取 | P0 | 标题、艺术家、专辑、专辑艺术家、音轨号、碟号、年份、流派、时长 |
 | 内嵌封面 | P0 | ID3 APIC、FLAC Picture、MP4 covr / Vorbis Picture；回退到 `folder.jpg` / `cover.jpg`（已落地） |
-| 封面缓存 | P0 | 256px PNG 磁盘缓存（已落地）；LRU 内存淘汰待做 |
+| 封面缓存 | P0 | 256px PNG 磁盘缓存 + 64 张解码 RGBA 内存 LRU（均已落地） |
 | 搜索 | P0 | 歌曲/专辑/艺术家/歌单，支持中文与英文 |
 | 排序/筛选 | P0 | 标题、艺术家、专辑、时长、添加时间、播放次数 |
 | 专辑/艺术家页 | P0 | 专辑网格、专辑详情、艺术家详情 |
@@ -348,7 +348,7 @@ FLAC / MP3 / MIDI 首次播放时由后台线程全速解码整曲，写入 `hz:
 - **seek O(1)**：缓存命中后只改游标，不再线性解码 MP3、也不再从头重放 MIDI 事件。
 - **优先解码播放头后方**：后台未解完时 `State::seek()` 把帧号写进 `priority_request`；worker 在块边界 exchange 后重新定位源解码器，先解 `[frame, total)`，再 `seek(0)` 补 `[0, frame)`。期间再次 seek 会重设起点，已完成区间保留；已解码量按合并区间统计，不会因重复解码虚增。
 - **边解码边播**：后台领先播放位置，首播无需等整曲解完；失败时置 `failed`，读线程回退到独立流式 Decoder，缓存不成为播放阻塞点。
-- **UI 解码进度**：`Decoder::pcm_decode_ranges()` 把区间归一化到 0..1，`AudioEngine::Snapshot::decoded_ranges` 每帧带到 UI；进度条 `draw_waveform` 在轨道底部按区间画半透明矩形，后台推进时请求重绘。
+- **UI 解码进度**：`Decoder::pcm_decode_ranges()` 把区间归一化到 0..1，`AudioEngine::Snapshot::decoded_ranges` 每帧带到 UI；进度条 `draw_waveform` 在轨道底部按区间画半透明矩形，后台推进时请求重绘。色带端点复用滑块的 `value → 滑钮中心` 映射，从 0 开始的区间补齐左侧 `knob_radius`，与播放进度填充长度一致。
 - **key**：源路径 + 文件大小 + 修改时间；MIDI 另含影响声音的调音字段（A4/律制/总音量/16 族 × 11 参数），改调音即失效。
 - **单曲槽位**：换曲时先析构无人播放的旧 `CacheFile`（unmap + join，必须在锁外、非 worker 线程），再删其文件；退出程序时保留最后一个缓存供重启命中。目录只解析一次——`SDL_GetBasePath/GetPrefPath` 非线程安全，后台线程与主线程并发调用会死锁。
 - 缓存目录：便携模式 `data/pcm-cache/`，否则 `playback.json` 同级的 `pcm-cache/`。
@@ -780,6 +780,12 @@ vulkan-memory-allocator、icu、harfbuzz[icu]、fontconfig、entt、clipper2
 > - **uitool 加 `dclick`**：跨进程的两次 `click` 各有 150ms 前台切换 + Sleep，SDL 的多击判定会失效（双击永远不触发）——同进程连发两对 down/up 解决。
 > - 实测（Release、便携模式）：启动加载 ~1.3s（parse 1037ms / fields 217ms / sort 51ms）；歌曲页 116ms、专辑页 15ms、详情 4ms、艺术家 4ms、搜索「album 1999」50 命中 27ms；`MUSIC_LIB_PROFILE=1` 输出各阶段打点。回归全绿（store / tag-samples / opus / 全量曲库 / 五格式音频 / 双配置 smoke）。
 
+> **M4 第十四刀（2026-12-14）**：封面解码图像内存 LRU（P0 收尾）。
+> - `CoverCache::load()` 原先每次都读磁盘 PNG 并走 stb_image 解码；纹理被回收后翻回旧专辑就要重解一遍。现在进程内维护 `list + unordered_map` 的 LRU（表头最近使用，O(1) 命中/淘汰），上限 64 张 256×256 RGBA ≈ 16 MiB，与 GPU 纹理软上限对齐；磁盘缓存仍是权威副本，随时可丢弃重建。
+> - `set_root()` 换库时整表清空，`ensure()` 重建 PNG 与 `invalidate(key)` 都按 key 丢弃旧解码结果；`load()` 读盘期间加互斥，二次查表避免并发重复插入。命中/未命中/累计淘汰计数开放给设置页与断言。
+> - 设置页「曲库」卡片在原「封面纹理缓存」下补一行「封面内存缓存 N 张 · 上限 64 张 · 已回收 K 张」；`--library-test` 生成 72 张 256px PNG，断言常驻 64 / 淘汰 8、重复读取命中不读盘、最早那批淘汰后仍可从磁盘重载且像素正确、覆盖写盘后 `invalidate` 能读到新图。Debug/Release 均通过，UI `--smoke-test` 渲染 120 帧无异常。
+> - **v0.2.2 收尾**：进度条解码色带改用滑块相同的 `value → 滑钮中心` 映射，从 0 开始的区间补齐左侧 `knob_radius`，与播放填充长度一致；均衡器 dB 数值框只接受十进制数字/单小数点/前导负号并夹取到 ±12 dB，`MUSIC_EQ_DIALOG_TEST=1` 增加过滤与夹取断言；`--library-test` 的临时目录改走 `weakly_canonical`，消除 Windows 盘符大小写导致的 `find_by_path` 误判。双配置 10 项核心自测 + 三种冒烟模式 + 多格式曲库测试全绿。
+
 ### M0：工程基础（2–3 天）
 
 - 整理 CMake：`music_core` / `music` / `music_tests`，C++23 统一。
@@ -898,7 +904,8 @@ vulkan-memory-allocator、icu、harfbuzz[icu]、fontconfig、entt、clipper2
 | --- | --- |
 | UI 帧时间 | < 16.6 ms（复杂页面 < 25 ms） |
 | 音频回调 | < 2 ms（48 kHz / 256 帧） |
-| 封面纹理内存 | LRU 上限 64 张（256×256 RGBA ≈ 16 MB），播放栏封面常驻 |
+| 封面纹理内存 | GPU LRU 上限 64 张（256×256 RGBA ≈ 16 MB），播放栏封面常驻 |
+| 封面解码内存 | CPU LRU 上限 64 张 RGBA（≈ 16 MB），磁盘 PNG 为权威副本 |
 | 列表行对象 | 仅可视区域 + 少量缓冲 |
 | 启动时 DB 查询 | < 100 ms（先显示骨架，再异步加载） |
 | 扫描吞吐 | ≥ 300 文件/秒（SSD，读取元数据） |

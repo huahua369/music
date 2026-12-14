@@ -975,12 +975,87 @@ int run_library_test(const std::string& dir)
 		sidecar_ok ? "yes" : "no");
 	std::filesystem::remove_all(sidecar_dir, ec);
 
+	// ---- 封面内存 LRU：解码图像常驻上限 + 命中 / 淘汰 / 重载 / 失效 ----
+	bool cover_lru_ok = false;
+	{
+		const auto lru_dir = std::filesystem::absolute("out/cover-lru-test");
+		std::filesystem::remove_all(lru_dir, ec);
+		std::filesystem::create_directories(lru_dir, ec);
+		mlib::CoverCache lru;
+		lru.set_root(lru_dir);
+
+		constexpr std::size_t extra = 8;
+		const std::size_t count_lru =
+			mlib::CoverCache::kMaxMemoryImages + extra;
+		const auto key_of = [](std::size_t i)
+		{
+			char buf[32] = {};
+			std::snprintf(buf, sizeof(buf), "%016llx.png",
+				static_cast<unsigned long long>(i));
+			return std::string(buf);
+		};
+		mlib::RgbaImage tile;
+		tile.width = tile.height = mlib::CoverCache::kThumbSize;
+		tile.pixels.assign(
+			static_cast<std::size_t>(tile.width) * tile.height * 4, 0);
+		bool written = true;
+		for (std::size_t i = 1; i <= count_lru && written; ++i)
+		{
+			std::fill(tile.pixels.begin(), tile.pixels.end(), 0);
+			for (std::size_t p = 0; p < tile.pixels.size(); p += 4)
+			{
+				tile.pixels[p] = static_cast<std::uint8_t>(i);
+				tile.pixels[p + 3] = 255;
+			}
+			written = mlib::write_png(lru_dir / key_of(i), tile);
+		}
+
+		const std::size_t hits0 = lru.memory_hits();
+		const std::size_t misses0 = lru.memory_misses();
+		mlib::RgbaImage last;
+		for (std::size_t i = 1; i <= count_lru && written; ++i)
+			last = lru.load(key_of(i));
+		const std::size_t live_after_fill = lru.memory_live();
+		const std::size_t evicted_after_fill = lru.memory_evicted();
+		// 刚读过的那张应命中，且淘汰数不变。
+		const mlib::RgbaImage again = lru.load(key_of(count_lru));
+		// 最早那批已淘汰，仍能正确地从磁盘重载。
+		const mlib::RgbaImage reloaded = lru.load(key_of(1));
+		// 磁盘缓存重建后必须丢弃旧解码结果。
+		for (std::size_t p = 0; p < tile.pixels.size(); p += 4)
+			tile.pixels[p] = 77;
+		written = written && mlib::write_png(lru_dir / key_of(count_lru), tile);
+		lru.invalidate(key_of(count_lru));
+		const mlib::RgbaImage refreshed = lru.load(key_of(count_lru));
+
+		cover_lru_ok = written &&
+			live_after_fill == mlib::CoverCache::kMaxMemoryImages &&
+			evicted_after_fill == extra &&
+			!last.empty() && !again.empty() && !reloaded.empty() &&
+			last.pixels[0] == static_cast<std::uint8_t>(count_lru) &&
+			again.pixels[0] == static_cast<std::uint8_t>(count_lru) &&
+			reloaded.pixels[0] == 1 && refreshed.pixels[0] == 77 &&
+			lru.memory_hits() == hits0 + 1 &&
+			lru.memory_misses() == misses0 + count_lru + 2 &&
+			lru.memory_evicted() == evicted_after_fill + 1;
+		std::printf("[library-test] cover-lru: files=%zu live=%zu evicted=%zu "
+			"hits=%zu misses=%zu ok=%s\n",
+			count_lru, live_after_fill, lru.memory_evicted(),
+			lru.memory_hits() - hits0, lru.memory_misses() - misses0,
+			cover_lru_ok ? "yes" : "no");
+		std::filesystem::remove_all(lru_dir, ec);
+	}
+
 	// ---- 重新定位：换路径但记录不丢，非法目标全部拒绝 ----
 	// 用独立实例 + 独立 JSON：临时目录的曲目不能混进主测试的曲库统计里。
 	bool relocate_ok = false;
 	{
-		const auto from_dir = std::filesystem::absolute("out/library-relocate-a");
-		const auto to_dir = std::filesystem::absolute("out/library-relocate-b");
+		// 必须和 add_folder() 的 weakly_canonical 口径一致，否则 Windows 下
+		// 盘符大小写不同会让 find_by_path 把同一路径当成两条记录。
+		const auto from_dir = std::filesystem::weakly_canonical(
+			std::filesystem::absolute("out/library-relocate-a"));
+		const auto to_dir = std::filesystem::weakly_canonical(
+			std::filesystem::absolute("out/library-relocate-b"));
 		const auto rel_json = std::filesystem::absolute("out/library-relocate.json");
 		std::filesystem::remove_all(from_dir, ec);
 		std::filesystem::remove_all(to_dir, ec);
@@ -1362,7 +1437,7 @@ int run_library_test(const std::string& dir)
 	const bool backup_ok = test_library_backup_rotation(storage.parent_path());
 	const bool ok = json_size > 0 && loaded && count2 == count1 &&
 		s2.added == 0 && lib2.tracks().size() == count1 && kept &&
-		metadata_ok && cover_ok && sidecar_ok && relocate_ok &&
+		metadata_ok && cover_ok && sidecar_ok && cover_lru_ok && relocate_ok &&
 		async_ok && nested_ok && depth_ok && remove_ok && report_ok && backup_ok;
 	std::printf("[library-test] %s\n", ok ? "ok" : "FAILED");
 	return ok ? 0 : 1;
