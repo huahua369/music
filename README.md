@@ -152,40 +152,36 @@ cmd.exe /d /c "set MUSIC_GPU_DEFAULT_FRAMES=1&& .\music.exe"
 
 实现范围与验收见 [Vulkan 单在途帧试用约定](docs/decisions/gpu-frame-trial.md)。
 
-## MIDI 播放后端与调音（实验）
+## MIDI 播放与调音（实验）
 
-MIDI 现在有**可切换的渲染后端**（设置 → MIDI 调音（实验）→ 播放后端）：
+MIDI 固定使用**自研算法合成**：`MidiBackend.h` 定义 `IMidiRenderer`，`AlgoMidiRenderer` 是唯一实现。代码里没有 FluidSynth、SoundFont、动态加载或 `midi-runtime/`；发布包只含 exe、文档与许可证。冷启动即时，任意方向 seek 只重放事件，无需重建音色。输出统一为 48 kHz 交错立体声 float32，EQ / 频谱 / 交叉淡化 / 歌词页频谱全部复用。通道 10（GM 打击乐）走鼓组合成，其余通道按 GM program / 8 映射到 16 族。
 
-- **算法合成**（默认）：自研事件驱动合成器，不加载 SoundFont、不依赖任何第三方 MIDI 库或运行时文件；调音参数直接作用于播放。冷启动即时，任意方向 seek 只重放事件，无需重建音色。`playback.json` 缺键或配置无法识别时也回退到此后端。
-- **自动**：检测到完整 `midi-runtime/`（FluidSynth + 固定 SF3）就用音色库，否则回退到算法合成。
-- **音色库**：原 FluidSynth + MuseScore_General SF3 路径，听感更接近采样；需用户自备完整运行时（发布包不含）。
-
-**发布包不含 `midi-runtime/`**：默认算法合成零运行时依赖，因此 MIDI 不再因 SF3 的 LGPL/MIT 合规或冷启动/seek 延迟门槛阻塞发行。音色库后端保留为可选（动态加载、不进 `music.exe` 导入表），仅当用户显式选择且自备运行时时启用。已从正式发布 ZIP 解压到干净目录实测 `demo.mid` 播放/暂停/seek/自然结束全通过。
-
-两个后端共用同一接口（`MidiBackend.h` 的 `IMidiRenderer`），输出统一为 48 kHz 交错立体声 float32，EQ / 频谱 / 交叉淡化用 / 歌词页频谱全部复用。通道 10（GM 打击乐）走鼓组合成，其余通道按 GM program / 8 映射到 16 族。
+此前 A/B 试听确认算法音色可接受，因此音色库路径已从代码与发布包中整体移除，不再有可切换后端或用户自备运行时。
 
 调音参数与试听：
 
 - 16 个音色族对应 GM 的十六组（钢琴、电钢琴、风琴、吉他、贝斯、弦乐、铜管、簧片、长笛、合成主音、合成铺底、合成效果、民族、打击乐、音效、鼓组），每族保留独立参数。
 - 每族 11 项可调参数：谐波数、亮度、失谐（cent）、颤音深度/速率、起音/衰减/延音/释放、声像、电平；全局还有 A4 基准（400–500 Hz）、十二平均律/纯律/五度相生与总音量。
 - 按滑杆档位计算，每族约 **10^22.4** 种组合，16 族合计约 10^23.6 种；默认值按各乐器族的听感分别设定。
-- 参数写入 `playback.json` 的 `midi_tuning`，后端选择写入 `midi_backend`（0 自动 / 1 算法 / 2 音色库），与均衡器一样由 5 秒节流写盘带走。后端与调音作用于其后播放的 MIDI 曲目。已有的显式选择照旧尊重，不强制迁移；仅缺键/无法识别时取默认算法合成。
+- 参数写入 `playback.json` 的 `midi_tuning`，与均衡器一样由 5 秒节流写盘带走。旧版本写过的 `midi_backend` 键会被读取时忽略、保存时不再写回；调音作用于其后播放的 MIDI 曲目。
 - 用法：设置 → MIDI 调音（实验）→ 选族、调参 → 「生成试听 WAV」，产物在 `out/midi-tune/preview-<族号>.wav`。文件名故意只用 ASCII：Windows 下窄路径里的 UTF-8 中文会被按本地代码页解释。
 
 算法音色是公式合成，听感偏电子，钢琴独奏类曲目会明显区别于采样音色——这是取舍，不是缺陷。推荐先按族试听再决定是否长期使用。
 
-**两种后端 A/B 对比**：`--midi-ab-test` 用一段 4 小节 C–G–Am–F 的多声部示范 MIDI（钢琴旋律 + 弦乐 + 贝斯 + 鼓）分别经两种后端渲染，产物在 `out/midi-ab/`：`A-algorithm.wav`（算法合成）与 `B-soundfont.wav`（音色库）。两条都归一化到 -1 dBFS 同一峰值，避免响度差干扰判断；需要完整 `midi-runtime/` 才生成 B 轨。同一份 `demo.mid` 也可在播放器里打开，切换「播放后端」实时对比。
+**算法试听素材**：`--midi-demo-test` 用一段 4 小节 C–G–Am–F 的多声部示范 MIDI（钢琴旋律 + 弦乐 + 贝斯 + 鼓）渲染 `out/midi-demo/algorithm.wav` 与 `demo.mid`，WAV 归一化到 -1 dBFS；同一份 MIDI 也可在播放器里直接打开试听。
 
 ```powershell
-.\out\bin\x64\music.exe --midi-ab-test
+.\out\bin\x64\music.exe --midi-demo-test
 ```
 
-无头自测：`--midi-tune-test` 校验参数钳制、律制音高差异、渲染确定性、族间/参数间音频差异、JSON 往返并生成 16 个试听 WAV；`--midi-backend-test` 校验后端名/索引往返、算法后端在无音色库时渲染真实 SMF、seek 可重复、调音改变声音、Decoder 走显式算法配置出声，以及运行时可用时音色库后端同样跑通：
+无头自测：`--midi-tune-test` 校验参数钳制、律制音高差异、渲染确定性、族间/参数间音频差异、JSON 往返并生成 16 个试听 WAV；`--midi-algo-test` 校验算法渲染真实 SMF、seek 逐样本一致、调音改变声音、Decoder 从打开到播放全程无外部依赖：
 
 ```powershell
 .\out\bin\x64d\music.exe --midi-tune-test
-.\out\bin\x64d\music.exe --midi-backend-test
+.\out\bin\x64d\music.exe --midi-algo-test
 ```
+
+旧标志 `--midi-backend-test` / `--midi-ab-test` 仍作为兼容别名接受，输出已改为算法后端自测与示范渲染。
 
 ## 测试
 

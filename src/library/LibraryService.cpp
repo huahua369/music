@@ -39,7 +39,7 @@ void report_push(std::vector<Track>& rows, std::size_t& truncated, const Track& 
 		++truncated;
 }
 
-// MIDI 走独立元数据路径：只解析 SMF，不触发 FluidSynth 音色加载。
+// MIDI 走独立元数据路径：只解析 SMF，不创建渲染器。
 bool midi_extension(const std::filesystem::path& path)
 {
 	std::string ext = path_to_utf8(path.extension());
@@ -317,7 +317,7 @@ private:
 std::vector<std::string> supported_extensions()
 {
 	// 只收录当前 Decoder 能播放的格式（与 Decoder::open 的分支保持一致）。
-	// MIDI 由 midi-runtime/ 下的 FluidSynth 动态渲染，缺运行时只影响 MIDI。
+	// MIDI 由自研算法合成渲染，无外部运行时依赖。
 	// .m4a/.wma 走 Media Foundation（系统自带媒体源与解码器）。裸
 	// ADTS .aac 文件罕见且 MF 的 ADTS 媒体源实测会在第 ~3 帧后提前报
 	// EOS，残缺支持比不支持更糟，故不收录。

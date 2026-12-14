@@ -396,11 +396,7 @@ bool PlaybackStore::load()
 				audio::clamp_tuning(t);
 				midi_tuning_ = t;
 			}
-			// MIDI 渲染后端：顶层 "midi_backend"（0 自动 / 1 算法 / 2 音色库）。
-			// 缺键时取新的默认算法合成；算法后端无需任何运行时资产。
-			// 已有的显式选择（含旧版写入的 0=自动）照旧尊重，不强制迁移。
-			midi_backend_ = audio::midi_backend_from_index(
-				get_or<int>(j, "midi_backend", 1));
+			// 旧版本可能写有 "midi_backend"；现在 MIDI 固定算法合成，忽略该键。
 			}
 			else
 			{
@@ -512,7 +508,6 @@ bool PlaybackStore::save() const
 		}
 		m["voices"] = std::move(voices);
 		j["midi_tuning"] = std::move(m);
-		j["midi_backend"] = static_cast<int>(midi_backend_);
 		const std::string text = j.dump(2);
 
 		std::error_code ec;

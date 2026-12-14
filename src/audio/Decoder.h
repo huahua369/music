@@ -26,9 +26,8 @@ public:
 	// 波形使用正在播放的、已知时长的副本，避免重复扫描 MP3 帧数。
 	bool open_for_waveform(const std::filesystem::path& path, double duration_ms, std::stop_token stop);
 	// MIDI 的 open() 只解析 SMF（曲库扫描可以廉价拿到时长），prepare() 才
-	// 创建渲染后端；其它格式为空操作。播放前必须先 prepare，否则
-	// read_stereo 只会返回 0。渲染后端与调音参数由 set_midi_config 指定，
-	// 不设置时默认 Auto（有音色库用音色库，否则算法合成）。
+	// 创建算法渲染器；其它格式为空操作。播放前必须先 prepare，否则
+	// read_stereo 只会返回 0。调音参数由 set_midi_config 指定，不设置时默认音色。
 	void set_midi_config(const MidiConfig& config) { midi_config_ = config; }
 	bool prepare(std::string* error = nullptr);
 	void close();

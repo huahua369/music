@@ -3,7 +3,6 @@
 #include "Decoder.h"
 
 #include "audio/MidiFile.h"
-#include "audio/MidiSynth.h"
 
 #include <algorithm>
 #include <cctype>
@@ -318,8 +317,8 @@ bool Decoder::prepare(std::string* error)
 	if (midi->renderer && midi->renderer->is_open())
 		return true;
 
-	// 后端选择与音色/调音由 midi_config_ 决定；WAV/MP3 等格式不经过这里。
-	auto renderer = create_midi_renderer(midi_config_.backend);
+	// MIDI 固定走算法合成；调音由 midi_config_ 决定。WAV/MP3 等不经过这里。
+	auto renderer = create_midi_renderer();
 	if (!renderer->open(midi->sequence, midi_config_, error))
 		return false;
 	midi->renderer = std::move(renderer);
@@ -738,7 +737,7 @@ std::uint64_t Decoder::read_stereo(float* out, std::uint64_t frames)
 	if (!is_open() || !out || frames == 0)
 		return 0;
 
-	// MIDI：FluidSynth 直接渲染交错 float32；未 prepare 时不产出声音。
+	// MIDI：算法合成直接渲染交错 float32；未 prepare 时不产出声音。
 	if (kind_ == Kind::Midi)
 	{
 		auto* midi = static_cast<MidiHandle*>(file_);

@@ -1153,12 +1153,10 @@ struct Shell {
 	vgui_widget* crossfade_sec_label = nullptr;
 	std::string shown_crossfade_sec;
 
-	// ---- MIDI 调音与后端（实验）----
+	// ---- MIDI 调音（实验）----
 	// midi_tuning 是工作副本，改动经 apply_midi_tuning 写回 store（内存）
 	// 并推送给播放引擎；控件指针随设置页重建，reset_ui_refs 统一置空。
 	music::audio::MidiTuningSettings midi_tuning;
-	music::audio::MidiBackendKind midi_backend = music::audio::MidiBackendKind::Algorithm;
-	vgui_widget* midi_backend_buttons[3] = {};
 	vgui_widget* midi_family_buttons[music::audio::kTimbreFamilyCount] = {};
 	vgui_widget* midi_scale_buttons[3] = {};
 	vgui_widget* midi_param_sliders[music::audio::kVoiceParamCount] = {};
@@ -5408,29 +5406,9 @@ std::string format_midi_param(int index, double value)
 void apply_midi_tuning(Shell& shell)
 {
 	shell.store.set_midi_tuning(shell.midi_tuning);
-	shell.store.set_midi_backend(shell.midi_backend);
-	// 推送到播放引擎：后端与调音参数作用于其后 prepare 的 MIDI 曲目。
+	// 推送到播放引擎：调音参数作用于其后 prepare 的 MIDI 曲目。
 	if (shell.audio)
 		shell.audio->set_midi_config(shell.store.midi_config());
-}
-
-void on_midi_backend_click(vgui_widget* widget, const vgui_event* event, void* user)
-{
-	if (!event || event->type != VGUI_EVENT_CLICK)
-		return;
-	auto* shell = static_cast<Shell*>(user);
-	if (!shell)
-		return;
-	for (int i = 0; i < 3; ++i)
-	{
-		if (shell->midi_backend_buttons[i] == widget)
-		{
-			shell->midi_backend = music::audio::midi_backend_from_index(i);
-			apply_midi_tuning(*shell);
-			shell->pending_content_rebuild = true;
-			return;
-		}
-	}
 }
 
 music::audio::VoiceParams& midi_current_voice(Shell& shell)
@@ -6601,34 +6579,14 @@ void build_settings(Shell& shell)
 			add_value_label(row, &shown_gain, 72.0f);
 	}
 
-	// MIDI 调音（实验）：后端切换 + 16 族 + 每族 11 项参数 + 律制 +
+	// MIDI 调音（实验）：16 族 + 每族 11 项参数 + 律制 +
 	// A4/主音量 + 试听。设置写内存由 5 秒节流带走并推送给播放引擎。
 	{
 		vgui_widget* mc = add_section_card(c, "MIDI 调音（实验）");
-		add_label(mc, "算法合成不依赖音色库，参数直接作用于播放；音色库需额外运行时。",
+		add_label(mc, "自研算法合成零运行时依赖，参数直接作用于播放。",
 			12.0f, kMuted);
 		add_label(mc, "16 个音色族 × 每族 11 项参数，可配组合约 10^22 种。",
 			12.0f, kMuted);
-		{
-			vgui_widget* r = vgui_widget_add(mc, VGUI_PANEL, nullptr);
-			vgui_widget_set_layout(r, VGUI_LAYOUT_ROW);
-			vgui_widget_set_align_items(r, VGUI_ALIGN_CENTER);
-			vgui_widget_set_gap(r, 8.0f);
-			vgui_widget_set_size(r, 0.0f, 34.0f);
-			make_flat(r);
-			add_label(r, "播放后端", 13.0f, kText);
-			const char* const kBackendLabels[3] = { "自动", "算法合成", "音色库" };
-			for (int i = 0; i < 3; ++i)
-			{
-				vgui_widget* b = add_outlined_button(r, kBackendLabels[i],
-					on_midi_backend_click, &shell);
-				vgui_widget_set_size(b, 84.0f, 30.0f);
-				const bool active = music::audio::midi_backend_from_index(i) ==
-					shell.midi_backend;
-				vgui_widget_set_border(b, kAccent, active ? 2.0f : 1.0f);
-				shell.midi_backend_buttons[i] = b;
-			}
-		}
 		for (int row = 0; row < 2; ++row)
 		{
 			vgui_widget* r = vgui_widget_add(mc, VGUI_PANEL, nullptr);
@@ -8294,8 +8252,6 @@ void reset_ui_refs(Shell& shell)
 		r.active = false;
 	}
 	shell.extra_rows.clear();
-	for (auto*& w : shell.midi_backend_buttons)
-		w = nullptr;
 	for (auto*& w : shell.midi_family_buttons)
 		w = nullptr;
 	for (auto*& w : shell.midi_scale_buttons)
@@ -9362,9 +9318,8 @@ bool VguiHost::create(const char* title, int width, int height)
 	self.shell.crossfade = self.shell.store.crossfade();
 	self.audio.set_crossfade(self.shell.crossfade.enabled,
 		self.shell.crossfade.seconds);
-	// MIDI 调音与后端随 playback.json 恢复，交给引擎供其后播放的 MIDI 使用。
+	// MIDI 调音随 playback.json 恢复，交给引擎供其后播放的 MIDI 使用。
 	self.shell.midi_tuning = self.shell.store.midi_tuning();
-	self.shell.midi_backend = self.shell.store.midi_backend();
 	self.audio.set_midi_config(self.shell.store.midi_config());
 	self.window->viewport->ui = self.ui;
 	self.running = true;

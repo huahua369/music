@@ -13,7 +13,6 @@
 #include "audio/Decoder.h"
 #include "audio/Dsp.h"
 #include "audio/MidiFile.h"
-#include "audio/MidiSynth.h"
 #include "audio/AlgoMidiRenderer.h"
 #include "audio/AlgoSynth.h"
 #include "audio/Spectrum.h"
@@ -2880,7 +2879,7 @@ int run_midi_test()
 	expect_error(write_file("no-eot.mid", make_file(0, 480, { no_eot })),
 		MidiErrorKind::malformed, "track without End of Track is rejected");
 
-	// 曲库元数据：只解析 SMF，不需要 midi-runtime。
+	// 曲库元数据：只解析 SMF，不创建渲染器。
 	const auto track = music::library::read_midi_metadata(midi_path);
 	check(track.format == ".mid" && !track.path.empty(), "library records MIDI format");
 	check(track.title == title, "library takes the SMF track name");
@@ -2928,7 +2927,7 @@ int run_midi_test()
 }
 
 // MIDI 调音面板自测：参数边界、律制、渲染确定性与差异、WAV 产物、
-// PlaybackStore 往返。全部不依赖 midi-runtime，也不改用户 playback.json。
+// PlaybackStore 往返。全部不依赖外部运行时，也不改用户 playback.json。
 int run_midi_tune_test()
 {
 	namespace fs = std::filesystem;
@@ -3071,9 +3070,9 @@ int run_midi_tune_test()
 	return ok ? 0 : 1;
 }
 
-// MIDI 可切换后端回归：算法后端在无音色库时必须能渲染真实 SMF，
-// seek 可重复、调音改变声音；音色库后端在运行时可用时同样跑通。
-int run_midi_backend_test()
+// MIDI 算法后端回归：零第三方运行时也能渲染真实 SMF，seek 可重复、
+// 调音改变声音，Decoder 不依赖外部运行时也能出声。
+int run_midi_algo_test()
 {
 	namespace fs = std::filesystem;
 	using namespace music::audio;
@@ -3083,25 +3082,14 @@ int run_midi_backend_test()
 		if (!pass)
 		{
 			ok = false;
-			std::printf("[midi-backend-test] FAILED: %s\n", message);
+			std::printf("[midi-algo-test] FAILED: %s\n", message);
 		}
 	};
-
-	const MidiConfig defaults = make_default_midi_config();
-	check(defaults.backend == MidiBackendKind::Algorithm,
-		"default backend is algorithm synthesis");
-	check(std::string(midi_backend_name(MidiBackendKind::Algorithm)) == "算法合成",
-		"backend name roundtrip");
-	check(midi_backend_from_index(1) == MidiBackendKind::Algorithm &&
-		midi_backend_from_index(2) == MidiBackendKind::FluidSynth &&
-		midi_backend_from_index(0) == MidiBackendKind::Auto &&
-		midi_backend_from_index(99) == MidiBackendKind::Algorithm,
-		"backend index clamps to algorithm");
 
 	const fs::path dir = fs::absolute("out/midi-test");
 	std::error_code ec;
 	fs::create_directories(dir, ec);
-	const fs::path midi_path = dir / "backend.mid";
+	const fs::path midi_path = dir / "algo.mid";
 	{
 		// 480 PPQN、120 BPM：0 拍落下 C4/E4/G4 三音，2 拍抬键，后接 EOT。
 		// 每条消息都写显式 delta + 显式 status，避免 running-status 歧义。
@@ -3154,8 +3142,7 @@ int run_midi_backend_test()
 	// 算法后端：真实渲染、可听峰值、seek 确定性、调音改变声音。
 	{
 		MidiConfig cfg = make_default_midi_config();
-		cfg.backend = MidiBackendKind::Algorithm;
-		auto renderer = create_midi_renderer(cfg.backend);
+		auto renderer = create_midi_renderer();
 		check(renderer != nullptr, "algorithm backend created");
 		check(renderer->open(sequence, cfg, nullptr), "algorithm backend opens");
 		check(renderer->is_open() && renderer->total_frames() == sequence.end_frame + kMidiTailFrames,
@@ -3166,7 +3153,7 @@ int run_midi_backend_test()
 		for (float v : first)
 			peak = std::max(peak, std::abs(v));
 		check(peak > 1e-4f, "algorithm backend produces audible output");
-		std::printf("[midi-backend-test] algorithm peak=%.4f\n", peak);
+		std::printf("[midi-algo-test] algorithm peak=%.4f\n", peak);
 
 		// 向前 seek 后再回到 0，应逐样本复现。
 		check(renderer->seek(24000), "algorithm seeks forward");
@@ -3195,7 +3182,7 @@ int run_midi_backend_test()
 		check(differs, "tuning change alters rendered audio");
 		renderer->close();
 
-		// Decoder 走显式算法配置也能出声。
+		// Decoder 无需任何运行时也能出声。
 		Decoder decoder;
 		decoder.set_midi_config(cfg);
 		std::string error;
@@ -3207,34 +3194,14 @@ int run_midi_backend_test()
 		decoder.close();
 	}
 
-	// 音色库后端：运行时可用时必须跑通（本机验证环境具备）。
-	if (midi_runtime_available())
-	{
-		MidiConfig sf = defaults;
-		sf.backend = MidiBackendKind::FluidSynth;
-		auto renderer = create_midi_renderer(sf.backend);
-		check(renderer != nullptr, "soundfont backend created");
-		std::string error;
-		check(renderer->open(sequence, sf, &error),
-			"soundfont backend opens");
-		std::vector<float> pcm(2 * 24000);
-		check(renderer->read(pcm.data(), 24000) > 0, "soundfont backend renders");
-		check(renderer->seek(0), "soundfont backend seeks");
-		std::printf("[midi-backend-test] soundfont runtime available: yes\n");
-	}
-	else
-	{
-		std::printf("[midi-backend-test] soundfont runtime available: no (skipped)\n");
-	}
-
-	std::printf("[midi-backend-test] %s\n", ok ? "ok" : "FAILED");
+	std::printf("[midi-algo-test] %s\n", ok ? "ok" : "FAILED");
 	return ok ? 0 : 1;
 }
 
-// A/B 试听素材：一段 4 小节 C-G-Am-F 的多声部示范 MIDI（钢琴旋律 +
-// 弦乐铺底 + 贝斯 + 鼓），分别用算法合成与音色库后端渲染成 WAV，供人工
-// A/B 对比。同一份 demo.mid 也能在播放器里打开后切换后端实时试听。
-int run_midi_ab_test()
+// 算法试听素材：一段 4 小节 C-G-Am-F 的多声部示范 MIDI（钢琴旋律 +
+// 弦乐铺底 + 贝斯 + 鼓），用自研算法合成渲染成 WAV。产物在 out/midi-demo，
+// demo.mid 也可直接在播放器里打开试听。
+int run_midi_demo_test()
 {
 	namespace fs = std::filesystem;
 	using namespace music::audio;
@@ -3244,17 +3211,17 @@ int run_midi_ab_test()
 		if (!pass)
 		{
 			ok = false;
-			std::printf("[midi-ab-test] FAILED: %s\n", message);
+			std::printf("[midi-demo-test] FAILED: %s\n", message);
 		}
 	};
 
-	const fs::path dir = fs::absolute("out/midi-ab");
+	const fs::path dir = fs::absolute("out/midi-demo");
 	std::error_code ec;
 	fs::create_directories(dir, ec);
 	const fs::path midi_path = dir / "demo.mid";
 
-	struct AbEvent { std::uint64_t tick; std::vector<std::uint8_t> bytes; };
-	std::vector<AbEvent> events;
+	struct DemoEvent { std::uint64_t tick; std::vector<std::uint8_t> bytes; };
+	std::vector<DemoEvent> events;
 	const auto add = [&events](std::uint64_t tick, std::initializer_list<std::uint8_t> b)
 	{ events.push_back({ tick, std::vector<std::uint8_t>(b) }); };
 	const auto note_on = [&add](int ch, int note, int vel, std::uint64_t t)
@@ -3307,7 +3274,7 @@ int run_midi_ab_test()
 	add(7680, { 0xFF, 0x2F, 0x00 });   // EOT
 
 	std::stable_sort(events.begin(), events.end(),
-		[](const AbEvent& a, const AbEvent& b) { return a.tick < b.tick; });
+		[](const DemoEvent& a, const DemoEvent& b) { return a.tick < b.tick; });
 
 	const auto vlq = [](std::vector<std::uint8_t>& v, std::uint32_t x)
 	{
@@ -3346,18 +3313,17 @@ int run_midi_ab_test()
 	}
 	catch (const std::exception& ex)
 	{
-		std::printf("[midi-ab-test] 解析失败: %s\n", ex.what());
+		std::printf("[midi-demo-test] 解析失败: %s\n", ex.what());
 		return 1;
 	}
 	check(!seq.events.empty() && seq.end_frame > 0, "demo sequence parsed");
-	std::printf("[midi-ab-test] demo: %.2fs, %zu events\n",
+	std::printf("[midi-demo-test] demo: %.2fs, %zu events\n",
 		midi_duration_ms(seq) / 1000.0, seq.events.size());
 
-	const auto render = [&](MidiBackendKind kind, const char* fname)
+	const auto render = [&](const char* fname)
 	{
 		MidiConfig cfg = make_default_midi_config();
-		cfg.backend = kind;
-		auto renderer = create_midi_renderer(kind);
+		auto renderer = create_midi_renderer();
 		if (!renderer)
 		{
 			check(false, "renderer created");
@@ -3366,8 +3332,7 @@ int run_midi_ab_test()
 		std::string err;
 		if (!renderer->open(seq, cfg, &err))
 		{
-			std::printf("[midi-ab-test] %s 打开失败: %s\n",
-				midi_backend_name(kind), err.c_str());
+			std::printf("[midi-demo-test] 算法合成打开失败: %s\n", err.c_str());
 			check(false, "renderer opens");
 			return;
 		}
@@ -3387,8 +3352,8 @@ int run_midi_ab_test()
 			raw_peak = std::max(raw_peak, std::abs(v));
 		check(got > 0 && raw_peak > 1e-4f, "audible output");
 
-		// 响度归一化到同一峰值，避免「谁响谁好听」干扰 A/B 判断。
-		constexpr float kTargetPeak = 0.89f;   // -1 dBFS，留峰值余量
+		// 响度归一化到 -1 dBFS，留出峰值余量。
+		constexpr float kTargetPeak = 0.89f;
 		const float gain = raw_peak > 0.0f
 			? kTargetPeak / raw_peak : 1.0f;
 		const bool wrote = write_pcm16_wav_frames(
@@ -3402,19 +3367,14 @@ int run_midi_ab_test()
 					static_cast<std::int16_t>(v * 32767.0f));
 			});
 		check(wrote, "wav written");
-		std::printf("[midi-ab-test] %s: %.2fs raw=%.4f gain=%.2fx -> %s\n",
-			midi_backend_name(kind),
+		std::printf("[midi-demo-test] 算法合成: %.2fs raw=%.4f gain=%.2fx -> %s\n",
 			static_cast<double>(got) / static_cast<double>(kMidiSampleRate),
 			raw_peak, gain, fname);
 	};
 
-	render(MidiBackendKind::Algorithm, "A-algorithm.wav");
-	if (midi_runtime_available())
-		render(MidiBackendKind::FluidSynth, "B-soundfont.wav");
-	else
-		std::printf("[midi-ab-test] 音色库运行时不可用，跳过 B 轨（A 轨已生成）\n");
+	render("algorithm.wav");
 
-	std::printf("[midi-ab-test] %s\n", ok ? "ok" : "FAILED");
+	std::printf("[midi-demo-test] %s\n", ok ? "ok" : "FAILED");
 	return ok ? 0 : 1;
 }
 
@@ -3520,8 +3480,8 @@ int run_player(const std::vector<std::string>& args)
 	bool waveform_test = false;
 	bool midi_test = false;
 	bool midi_tune_test = false;
-	bool midi_backend_test = false;
-	bool midi_ab_test = false;
+	bool midi_algo_test = false;
+	bool midi_demo_test = false;
 	bool crash_test = false;
 	int smoke_frames = 120;
 	const char* audio_test_file = nullptr;
@@ -3550,10 +3510,10 @@ int run_player(const std::vector<std::string>& args)
 			midi_test = true;
 		else if (arg == "--midi-tune-test")
 			midi_tune_test = true;
-		else if (arg == "--midi-backend-test")
-			midi_backend_test = true;
-		else if (arg == "--midi-ab-test")
-			midi_ab_test = true;
+		else if (arg == "--midi-algo-test" || arg == "--midi-backend-test")
+			midi_algo_test = true;
+		else if (arg == "--midi-demo-test" || arg == "--midi-ab-test")
+			midi_demo_test = true;
 		else if (arg == "--crash-test")
 			crash_test = true;
 		else if (arg == "--frames" && i + 1 < args.size())
@@ -3574,7 +3534,7 @@ int run_player(const std::vector<std::string>& args)
 	const bool console_test_mode =
 		smoke_test || store_test || dsp_test || crossfade_test ||
 		gapless_test || lyrics_test || spectrum_test || waveform_test ||
-		midi_test || midi_tune_test || midi_backend_test || midi_ab_test || crash_test;
+		midi_test || midi_tune_test || midi_algo_test || midi_demo_test || crash_test;
 	ensure_console(console_test_mode);
 
 	if (crash_test)
@@ -3600,10 +3560,10 @@ int run_player(const std::vector<std::string>& args)
 		return run_midi_test();
 	if (midi_tune_test)
 		return run_midi_tune_test();
-	if (midi_backend_test)
-		return run_midi_backend_test();
-	if (midi_ab_test)
-		return run_midi_ab_test();
+	if (midi_algo_test)
+		return run_midi_algo_test();
+	if (midi_demo_test)
+		return run_midi_demo_test();
 	if (store_test)
 		return run_store_test();
 	if (dsp_test)

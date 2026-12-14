@@ -331,15 +331,15 @@
 
 设备输出统一为 **float32 / 立体声 / 设备首选采样率（通常 48 kHz）**，源文件差异在解码线程消化。
 
-#### 5.3.1 MIDI 可切换后端与调音（2026-12-14）
+#### 5.3.1 MIDI 算法合成与调音（2026-12-14）
 
-算法合成已从试听升级为正式播放后端。`MidiBackend.h` 定义 `IMidiRenderer`（open/read/seek/total_frames/close）与 `MidiConfig { backend, tuning }`，两种实现共用接口：`MidiRenderer`（FluidSynth 2.6.3 + 固定 SF3，经 `LoadLibrary` 动态加载）与 `AlgoMidiRenderer`（事件驱动的自研合成器）。`MidiBackendKind` 三态：**算法**（默认，零运行时依赖）/ **自动**（有完整运行时用音色库，否则算法合成）/ **音色库**（用户自备运行时）。配置链路为 UI → `PlaybackStore`（`midi_backend` + `midi_tuning`）→ `AudioEngine::set_midi_config` → worker 线程在每处 `Decoder::prepare()` 前下发 → `create_midi_renderer` 工厂。算法后端按 GM program/8 映射 16 族（通道 10 为鼓组），每音一个 voice 保存相位/起始帧/抬键帧/力度，渲染时叠加谐波、套 ADSR 与一阶低通，曲末统一淡出；seek 从头重放事件，纯公式合成没有音色加载，任意方向跳转成本只与事件/帧数相关。`AlgoMidiRenderer::update_tuning` 支持调参热更新。
+算法合成是 MIDI 唯一渲染后端，音色库路径已从代码与原型工具中整体移除。`MidiBackend.h` 定义 `IMidiRenderer`（open/read/seek/total_frames/close）与 `MidiConfig { tuning }`，`AlgoMidiRenderer` 是唯一实现，由 `create_midi_renderer()` 创建；没有动态加载、`LoadLibrary`、`midi-runtime/` 或任何音色文件。配置链路为 UI → `PlaybackStore`（`midi_tuning`）→ `AudioEngine::set_midi_config` → worker 线程在每处 `Decoder::prepare()` 前下发。旧配置的 `midi_backend` 键读取时忽略、保存时移除。
 
-`MidiTuning` 定义 16 族 × 11 项音色参数与 A4/律制/总音量，`AlgoSynth` 保留纯函数式试听 WAV 渲染；`PlaybackStore` 持久化到 `midi_tuning` / `midi_backend`。自测 `--midi-tune-test` 覆盖参数边界、律制差异、渲染确定性、族间/参数间音频差异、JSON 往返和 16 个 WAV 产物；`--midi-backend-test` 覆盖后端名/索引、算法后端在无运行时时渲染真实 SMF、seek 逐样本一致、调音改变声音、Decoder 显式算法配置出声，以及运行时可用时音色库后端跑通。当前每族可配组合约 10^22.4 种。
+算法按 GM program/8 映射 16 族（通道 10 为鼓组），每音一个 voice 保存相位/起始帧/抬键帧/力度，渲染时叠加谐波、套 ADSR 与一阶低通，曲末统一淡出；seek 从头重放事件，纯公式合成没有音色加载，任意方向跳转成本只与事件/帧数相关。`AlgoMidiRenderer::update_tuning` 支持调参热更新。`MidiTuning` 定义 16 族 × 11 项音色参数与 A4/律制/总音量，`AlgoSynth` 保留纯函数式试听 WAV 渲染。当前每族可配组合约 10^22.4 种。
 
-**A/B 与发行决策（2026-12-14）**：`--midi-ab-test` 用 4 小节多声部示范 MIDI 分别经两后端渲染 `out/midi-ab/A-algorithm.wav` / `B-soundfont.wav`（均归一化到 -1 dBFS 同峰值以便公平对比），同一份 `demo.mid` 可在播放器内切换后端实时试听。用户 A/B 后确认算法音色可接受，**算法合成升为默认**，缺键/越界一律钳制到算法；已有显式选择不迁移。**发布包正式去音色库化**：CPack 明确不安装 `midi-runtime/`，包内只有 exe + 文档 + 许可证；从正式 ZIP 解压到干净目录实测 MIDI 播放/暂停/seek/自然结束全通过，MIDI 发行阻塞解除。音色库后端保留为可选（动态加载、不进导入表）。
+自测 `--midi-tune-test` 覆盖参数边界、律制差异、渲染确定性、族间/参数间音频差异、JSON 往返和 16 个 WAV 产物；`--midi-algo-test` 覆盖真实 SMF 渲染、seek 逐样本一致、调音改变声音、Decoder 全程无外部依赖。`--midi-demo-test` 用 4 小节多声部示范 MIDI 生成 `out/midi-demo/demo.mid` 与 `algorithm.wav`（归一化到 -1 dBFS）。旧标志 `--midi-backend-test` / `--midi-ab-test` 保留为兼容别名。
 
-**取舍与剩余工作**：算法音色是公式合成，听感偏电子，钢琴独奏类会明显区别于采样；延迟门槛（冷首播 <150 ms / 未准备 seek <100 ms）应在产品侧对算法后端重测并记入决策文档。音色库路径的延迟门槛、SF3 SHA-256 与合规结论仅对「显式选音色库并自备运行时」成立，不影响默认发布。
+**发行决策（2026-12-14）**：用户 A/B 试听后确认算法音色可接受，音色库代码随即移除。发布包只有 exe + 文档 + 许可证，不再有可选后端、自备运行时、SF3 SHA-256 或 Gervill 权利链问题；MIDI 发行阻塞解除。算法音色是公式合成，听感偏电子，钢琴独奏类会明显区别于采样——这是已接受的取舍。产品侧如需量化延迟，可补测冷首播与任意 seek 的实际耗时，但不再有外部音色加载路径。
 
 ### 5.4 vgui 集成与界面层
 

@@ -5,7 +5,7 @@
 // 抬键帧与力度；渲染时按块推进相位叠加谐波，套 ADSR 与一阶低通，最后做
 // 曲末淡出。seek 支持任意方向：重建所有 voice 后把 [0, target) 的事件
 // 重新调度、丢弃渲染帧即可——纯公式合成没有外部音色加载，代价只与事件数
-// 和目标帧数有关，通常远快于 FluidSynth 重建 SF3。
+// 和目标帧数有关，不需要加载或重建任何外部音色。
 #include "audio/AlgoMidiRenderer.h"
 
 #include <algorithm>

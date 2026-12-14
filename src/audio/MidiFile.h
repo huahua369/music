@@ -8,7 +8,7 @@
 
 namespace music::audio {
 
-// MIDI 统一按 48 kHz 立体声渲染：FluidSynth 直接输出 float32 交错帧，
+// MIDI 统一按 48 kHz 立体声渲染：渲染器直接输出 float32 交错帧，
 // 与播放引擎的帧域一致（SMF 时间 → 帧的换算也固定在这个采样率上）。
 inline constexpr int kMidiSampleRate = 48000;
 // 曲末留 0.5 秒释放尾巴：EOT 时统一收掉长音，避免硬切。
@@ -38,7 +38,7 @@ struct MidiSequence {
 };
 
 // 解析标准 MIDI 文件（格式 0/1，PPQN 时基，≤32 MiB）。collect_events=false
-// 时只算时长与标题：曲库扫描走这条路径，不创建 FluidSynth，也不受音源是否
+// 时只算时长与标题：曲库扫描走这条路径，不创建渲染器，也不受音色是否
 // 安装影响。失败抛 MidiError。
 MidiSequence read_midi_file(const std::filesystem::path& path, bool collect_events = true);
 

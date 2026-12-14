@@ -10,7 +10,7 @@ namespace music::audio {
 
 // 算法合成后端：把 SMF 事件流按帧调度到自研合成器，复调、音色族映射、
 // 音量/声像/延音/弯音、曲末释放与精确 seek 全部在进程内完成，不加载
-// 任何外部库或音色文件。输出与 FluidSynth 后端一致：48 kHz 交错立体声。
+// 任何外部库或音色文件。输出统一为 48 kHz 交错立体声。
 class AlgoMidiRenderer final : public IMidiRenderer {
 public:
 	AlgoMidiRenderer();

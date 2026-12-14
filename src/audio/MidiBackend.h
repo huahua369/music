@@ -1,10 +1,7 @@
 #pragma once
 
-// MIDI 渲染后端抽象：播放器只依赖这个接口，具体后端可以是自研算法合成
-// （零运行时依赖）或 FluidSynth + SF3（需要 midi-runtime 目录）。
-//
-// 算法合成是默认选择：零运行时依赖，发布包不携带 midi-runtime 也能播放
-// MIDI。Auto 仍保留为可选：检测到完整运行时就用音色库，否则回退算法合成。
+// MIDI 渲染后端：播放器固定使用自研算法合成，不加载任何第三方 MIDI 库、
+// 动态链接库或音色文件。零运行时依赖，发布包不需要附随 MIDI 资产。
 
 #include "audio/MidiFile.h"
 #include "audio/MidiTuning.h"
@@ -15,18 +12,8 @@
 
 namespace music::audio {
 
-enum class MidiBackendKind : int {
-	Auto = 0,          // 有完整运行时用音色库，否则算法合成
-	Algorithm = 1,     // 纯公式合成，不依赖第三方库与音色文件
-	FluidSynth = 2,    // FluidSynth 2.6.3 + default.sf3
-};
-
-const char* midi_backend_name(MidiBackendKind kind);
-MidiBackendKind midi_backend_from_index(int index);
-
-// 渲染配置。默认算法合成 + 16 族默认调音参数。
+// 渲染配置。默认 16 族调音参数；MIDI 播放始终走算法合成。
 struct MidiConfig {
-	MidiBackendKind backend = MidiBackendKind::Algorithm;
 	MidiTuningSettings tuning{};
 
 	MidiConfig() { tuning = make_default_tuning(); }
@@ -51,7 +38,7 @@ public:
 	virtual bool seek(std::uint64_t frame) = 0;
 };
 
-// 按配置创建后端：Auto 会探测运行时是否可用。
-std::unique_ptr<IMidiRenderer> create_midi_renderer(MidiBackendKind kind);
+// 创建算法合成渲染器；配置中的 tuning 在 open 时生效。
+std::unique_ptr<IMidiRenderer> create_midi_renderer();
 
 } // namespace music::audio

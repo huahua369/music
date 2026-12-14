@@ -103,8 +103,7 @@ add_executable(music
     "src/audio/Decoder.h"
     "src/audio/MidiFile.cpp"
     "src/audio/MidiFile.h"
-    "src/audio/MidiSynth.cpp"
-    "src/audio/MidiSynth.h"
+    "src/audio/MidiBackend.cpp"
     "src/audio/MidiBackend.h"
     "src/audio/MidiTuning.cpp"
     "src/audio/MidiTuning.h"
@@ -153,8 +152,6 @@ target_link_libraries(music PRIVATE SDL3::SDL3 vgui::vgui vgui::editor_kit nlohm
 # exe 的 PE 图标资源（assets/icons/app.ico 由 music_icon_tool 生成）。
 if(WIN32)
     target_sources(music PRIVATE "assets/app.rc")
-    # SHA-256 校验默认音色（midi-runtime/default.sf3），只用系统 BCrypt。
-    target_link_libraries(music PRIVATE bcrypt)
 endif()
 
 # 图标生成器：与运行时窗口图标共用 src/ui/AppIcon.h，需要时手动构建：
@@ -188,17 +185,15 @@ if(MUSIC_BUILD_TESTS)
 endif()
 
 # ---- 安装与 Windows x64 便携 ZIP（CPack）----
-# 发布策略：默认 MIDI 后端是自研算法合成，零运行时依赖，因此发布包只含
-# music.exe + 文档 + 许可证，不随包携带 midi-runtime（FluidSynth DLL、
-# libsndfile、default.sf3）。音色库后端仍保留为可选：用户在设置页显式选择
-# 且自备运行时即可用；不选择时不会加载任何 MIDI DLL。此举同时绕开 SF3 的
-# LGPL/MIT 合规与冷启动/seek 延迟门槛，MIDI 不再因音色库阻塞发行。
+# 发布策略：MIDI 固定使用自研算法合成，零第三方运行时依赖；发布包只含
+# music.exe + 文档 + 许可证。实现中没有音色库后端，也没有可加载的 MIDI DLL
+# 或音色文件，因此不存在错架构 DLL、SF3 许可与冷启动/seek 阻塞。
 install(TARGETS music RUNTIME DESTINATION .)
 install(FILES README.md LICENSE.txt DESTINATION . OPTIONAL)
 if(EXISTS "${MUSIC_SOURCE_DIR}/dist/LICENSES")
     install(DIRECTORY "${MUSIC_SOURCE_DIR}/dist/LICENSES" DESTINATION .)
 endif()
-# 故意不 install midi-runtime/：见上方策略说明。
+# 不安装 MIDI 运行时目录：代码已移除，不再需要该目录。
 if(WIN32)
     set(CPACK_GENERATOR "ZIP")
     set(CPACK_PACKAGE_NAME "music")

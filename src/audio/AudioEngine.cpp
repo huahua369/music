@@ -89,7 +89,7 @@ struct AudioEngine::Impl {
 	float volume = 0.8f;
 	EqSettings eq_next;              // 新的均衡器设置，worker 应用后清脏标记
 	bool eq_dirty = false;
-	MidiConfig midi_config;          // MIDI 后端与调音；worker 在 prepare 前读取
+	MidiConfig midi_config;          // MIDI 调音；worker 在 prepare 前读取
 
 	// 快照（受 mutex 保护）
 	PlayerState state = PlayerState::Stopped;

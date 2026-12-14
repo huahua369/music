@@ -185,21 +185,18 @@ public:
 	const CrossfadeSettings& crossfade() const { return crossfade_; }
 	void set_crossfade(CrossfadeSettings s) { crossfade_ = s; }
 
-	// ---- MIDI 调音与后端（实验）----
-	// 后端选择与调音参数一起决定算法合成的播放效果；音色库后端忽略调音。
+	// ---- MIDI 调音（实验）----
+	// 调音参数直接决定算法合成的播放效果。
 	const audio::MidiTuningSettings& midi_tuning() const { return midi_tuning_; }
 	void set_midi_tuning(audio::MidiTuningSettings s)
 	{
 		midi_tuning_ = s;
 		audio::clamp_tuning(midi_tuning_);
 	}
-	audio::MidiBackendKind midi_backend() const { return midi_backend_; }
-	void set_midi_backend(audio::MidiBackendKind kind) { midi_backend_ = kind; }
-	// 组装供播放引擎使用的完整配置。
+	// 组装供播放引擎使用的 MIDI 调音配置。
 	audio::MidiConfig midi_config() const
 	{
 		audio::MidiConfig c;
-		c.backend = midi_backend_;
 		c.tuning = midi_tuning_;
 		return c;
 	}
@@ -215,7 +212,6 @@ private:
 	audio::EqSettings eq_;
 	CrossfadeSettings crossfade_;
 	audio::MidiTuningSettings midi_tuning_;
-	audio::MidiBackendKind midi_backend_ = audio::MidiBackendKind::Algorithm;
 	std::uint64_t next_id_ = 1;
 	int theme_index_ = 0;
 	bool reduce_animations_ = false;
