@@ -1133,6 +1133,25 @@ struct Shell {
 	// 预设按钮的回调载荷（Shell* + 预设指针），随设置页重建回收。
 	std::vector<std::unique_ptr<std::pair<Shell*, const EqPreset*>>>
 		eq_preset_targets;
+
+	// ---- 均衡器弹出对话框（竖排滑杆 + 数值编辑框）----
+	// 对话框预设载荷独立持有，不随设置页重建回收。
+	// 对话框是游离面板，只创建一次、经 modal 显示，生命周期独立于设置页。
+	vgui_widget* eq_dialog = nullptr;
+	vgui_widget* eq_dialog_enable = nullptr;         // 启用开关
+	vgui_widget* eq_dialog_preamp_slider = nullptr;  // 竖直滑杆
+	vgui_widget* eq_dialog_preamp_edit = nullptr;    // 底端数值框
+	vgui_widget* eq_dialog_band_sliders[music::audio::kEqBands] = {};
+	vgui_widget* eq_dialog_band_edits[music::audio::kEqBands] = {};
+	std::array<std::string, music::audio::kEqBands> eq_dialog_shown_band;
+	std::string eq_dialog_shown_preamp;
+	// 数值框回调载荷：Shell* + 频段序号（-1 = 前级）。
+	std::vector<std::unique_ptr<std::pair<Shell*, int>>> eq_dialog_edit_targets;
+	std::vector<std::unique_ptr<std::pair<Shell*, const EqPreset*>>>
+		eq_dialog_preset_targets;
+	// 播放器栏均衡器入口按钮。
+	vgui_widget* eq_launcher_button = nullptr;
+	vgui_widget* eq_launcher_icon = nullptr;
 	// 设置页内层滚动面板与其滚动位置：点预设会整页重建，不保存的话
 	// 视口会跳回顶部，用户得重新滚下来。
 	vgui_widget* settings_scroll = nullptr;
@@ -5199,6 +5218,9 @@ const EqPreset kEqPresets[] = {
 	{ "人声",   0.0, { -2, -1, 0, 2, 4, 4, 3, 1, 0, -1 } },
 };
 
+// 前置声明：对话框刷新被设置页的预设/开关回调复用。
+void refresh_eq_dialog(Shell& shell);
+
 // 均衡器设置变化：写 store（内存）+ 通知引擎（重算系数，保留滤波状态）。
 // 落盘由帧循环 5 秒节流与退出强制写带走，滑杆拖动不触发 IO。
 void apply_eq(Shell& shell)
@@ -5304,6 +5326,308 @@ void on_eq_preset(vgui_widget* widget, const vgui_event* event, void* user)
 	apply_eq(shell);
 	// 就地同步滑杆、增益标签与提示行，不再整页重建。
 	refresh_eq_widgets(shell);
+	refresh_eq_dialog(shell);
+}
+
+// ---- 均衡器弹出对话框（竖排图形 EQ + 数值编辑框）----
+
+// 把 dB 值格式化成编辑框里显示的纯数字（不带单位，便于直接编辑）。
+std::string format_eq_number(double db)
+{
+	char buf[24];
+	std::snprintf(buf, sizeof(buf), "%.1f", db);
+	return buf;
+}
+
+// 解析编辑框输入的 dB：宽松 strtod，失败返回 false；结果夹到 ±12 dB。
+bool parse_eq_number(const char* text, double& out)
+{
+	if (!text || !*text)
+		return false;
+	char* end = nullptr;
+	const double v = std::strtod(text, &end);
+	if (end == text)
+		return false;
+	out = std::clamp(v, -12.0, 12.0);
+	return true;
+}
+
+// 数值框编辑：解析后写工作副本、即时应用到引擎，并同步对应竖排滑杆。
+// 注意不回写编辑框自身文本（用户正在输入，回写会打断光标）。
+void on_eq_edit_text(vgui_widget* widget, const char* text, void* user)
+{
+	(void)widget;
+	auto* target = static_cast<std::pair<Shell*, int>*>(user);
+	if (!target || !target->first)
+		return;
+	Shell& shell = *target->first;
+	double db = 0.0;
+	if (!parse_eq_number(text, db))
+		return;
+	const int band = target->second;
+	const std::string shown = format_eq_number(db);
+	if (band < 0)
+	{
+		shell.eq.preamp_db = db;
+		shell.eq_dialog_shown_preamp = shown;
+		vgui_widget_set_value(shell.eq_dialog_preamp_slider,
+			static_cast<float>(db));
+	}
+	else if (band < music::audio::kEqBands)
+	{
+		shell.eq.gains_db[static_cast<std::size_t>(band)] = db;
+		shell.eq_dialog_shown_band[static_cast<std::size_t>(band)] = shown;
+		vgui_widget_set_value(shell.eq_dialog_band_sliders[band],
+			static_cast<float>(db));
+	}
+	apply_eq(shell);
+	// 设置页若仍显示，也同步过去（指针为空时 set_text 自动跳过）。
+	refresh_eq_widgets(shell);
+}
+
+// 竖排滑杆：从 widget 反查频段序号，写工作副本并同步底端数值框。
+void on_eq_dialog_slider_value(vgui_widget* widget, float value, void* user)
+{
+	auto* shell = static_cast<Shell*>(user);
+	if (!shell)
+		return;
+	if (widget == shell->eq_dialog_preamp_slider)
+	{
+		shell->eq.preamp_db = value;
+		set_text(shell->eq_dialog_preamp_edit, shell->eq_dialog_shown_preamp,
+			format_eq_number(value));
+	}
+	else
+	{
+		for (int i = 0; i < music::audio::kEqBands; ++i)
+		{
+			if (shell->eq_dialog_band_sliders[i] != widget)
+				continue;
+			shell->eq.gains_db[static_cast<std::size_t>(i)] = value;
+			set_text(shell->eq_dialog_band_edits[i],
+				shell->eq_dialog_shown_band[static_cast<std::size_t>(i)],
+				format_eq_number(value));
+			break;
+		}
+	}
+	apply_eq(*shell);
+	refresh_eq_widgets(*shell);
+}
+
+// 对话框内的启用开关：与设置页开关等价，就地刷新两个页面。
+void on_eq_dialog_enable_value(vgui_widget* widget, float value, void* user)
+{
+	(void)widget;
+	auto* shell = static_cast<Shell*>(user);
+	if (!shell)
+		return;
+	shell->eq.enabled = value > 0.5f;
+	apply_eq(*shell);
+	refresh_eq_widgets(*shell);
+	refresh_eq_dialog(*shell);
+}
+
+// 把 shell.eq 同步到对话框的竖排滑杆、数值框与启用开关。
+void refresh_eq_dialog(Shell& shell)
+{
+	if (!shell.eq_dialog)
+		return;
+	if (shell.eq_dialog_enable)
+		vgui_widget_set_value(shell.eq_dialog_enable,
+			shell.eq.enabled ? 1.0f : 0.0f);
+	// 播放器栏入口图标随启用状态高亮（设置页重建后需重新取指针）。
+	if (shell.eq_launcher_icon)
+		vgui_widget_set_text_color(shell.eq_launcher_icon,
+			shell.eq.enabled ? kAccent : kMuted);
+	if (shell.eq_dialog_preamp_slider)
+	{
+		vgui_widget_set_value(shell.eq_dialog_preamp_slider,
+			static_cast<float>(shell.eq.preamp_db));
+		set_text(shell.eq_dialog_preamp_edit, shell.eq_dialog_shown_preamp,
+			format_eq_number(shell.eq.preamp_db));
+	}
+	for (int i = 0; i < music::audio::kEqBands; ++i)
+	{
+		const auto idx = static_cast<std::size_t>(i);
+		if (shell.eq_dialog_band_sliders[i])
+			vgui_widget_set_value(shell.eq_dialog_band_sliders[i],
+				static_cast<float>(shell.eq.gains_db[idx]));
+		set_text(shell.eq_dialog_band_edits[i], shell.eq_dialog_shown_band[idx],
+			format_eq_number(shell.eq.gains_db[idx]));
+	}
+}
+
+// 对话框内一列：频点标签 + 竖直滑杆 + 底端数值框。
+void add_eq_dialog_column(Shell& shell, vgui_widget* parent,
+	const char* title, int band, vgui_widget** out_slider,
+	vgui_widget** out_edit)
+{
+	vgui_widget* col = vgui_widget_add(parent, VGUI_PANEL, nullptr);
+	vgui_widget_set_layout(col, VGUI_LAYOUT_COLUMN);
+	vgui_widget_set_align_items(col, VGUI_ALIGN_CENTER);
+	vgui_widget_set_justify(col, VGUI_JUSTIFY_CENTER);
+	vgui_widget_set_size(col, 56.0f, 0.0f);
+	make_flat(col);
+
+	vgui_widget* cap = add_label(col, title, 11.0f, kMuted);
+	vgui_widget_set_text_align(cap, 0.5f, 0.5f);
+	vgui_widget_set_input_enabled(cap, 0);
+
+	vgui_widget* slider = vgui_widget_add(col, VGUI_SLIDER, nullptr);
+	vgui_widget_set_vertical(slider, 1);
+	vgui_widget_set_size(slider, 26.0f, 180.0f);
+	vgui_widget_set_range(slider, -12.0f, 12.0f);
+	vgui_widget_set_step(slider, 0.5f);
+	vgui_widget_set_value(slider, band < 0
+		? static_cast<float>(shell.eq.preamp_db)
+		: static_cast<float>(shell.eq.gains_db[static_cast<std::size_t>(band)]));
+	vgui_widget_set_accent(slider, kAccent);
+	vgui_widget_on_value(slider, on_eq_dialog_slider_value, &shell);
+
+	vgui_widget* edit = vgui_widget_add(col, VGUI_EDIT, nullptr);
+	vgui_widget_set_size(edit, 50.0f, 26.0f);
+	vgui_widget_set_rounding(edit, 6.0f);
+	vgui_widget_set_background(edit, pick(0xFF10141C, 0xFFFFFFFF));
+	vgui_widget_set_border(edit, kBorder, 1.0f);
+	vgui_widget_set_text_align(edit, 0.5f, 0.5f);
+	auto* target = new std::pair<Shell*, int>{ &shell, band };
+	shell.eq_dialog_edit_targets.emplace_back(target);
+	const std::string shown = format_eq_number(band < 0
+		? shell.eq.preamp_db
+		: shell.eq.gains_db[static_cast<std::size_t>(band)]);
+	if (band < 0)
+		shell.eq_dialog_shown_preamp = shown;
+	else
+		shell.eq_dialog_shown_band[static_cast<std::size_t>(band)] = shown;
+	vgui_edit_set_text(edit, shown.c_str());
+	vgui_widget_on_text(edit, on_eq_edit_text, target);
+
+	*out_slider = slider;
+	*out_edit = edit;
+}
+
+void on_eq_dialog_close(vgui_widget* widget, const vgui_event* event,
+	void* user)
+{
+	(void)widget;
+	if (!event || event->type != VGUI_EVENT_CLICK || !user)
+		return;
+	vgui_modal_close(static_cast<Shell*>(user)->ui, VGUI_MODAL_RESULT_CANCEL);
+}
+
+// 首次打开时构建均衡器对话框（游离面板，只建一次）。
+void build_eq_dialog(Shell& shell)
+{
+	if (shell.eq_dialog)
+		return;
+	vgui_widget* panel = vgui_widget_create(shell.ui, VGUI_PANEL, nullptr);
+	if (!panel)
+		return;
+	vgui_widget_set_id(panel, "music.eq.dialog");
+	vgui_widget_set_layout(panel, VGUI_LAYOUT_COLUMN);
+	vgui_widget_set_align_items(panel, VGUI_ALIGN_STRETCH);
+	vgui_widget_set_size(panel, 780.0f, 430.0f);
+	vgui_widget_set_padding(panel, 18.0f, 14.0f, 18.0f, 14.0f);
+	vgui_widget_set_gap(panel, 10.0f);
+	vgui_widget_set_background(panel, kCard);
+	vgui_widget_set_rounding(panel, kRadiusCard);
+	vgui_widget_set_border(panel, kBorder, 1.0f);
+	shell.eq_dialog = panel;
+
+	vgui_widget* title = add_label(panel, "均衡器", 18.0f, kText);
+	vgui_widget_set_font_weight(title, VGUI_FONT_WEIGHT_SEMI_BOLD);
+	add_label(panel, "拖动竖排滑杆或直接在下方输入 dB 数值，改动即时生效",
+		12.0f, kMuted);
+
+	vgui_widget* enable_row = vgui_widget_add(panel, VGUI_PANEL, nullptr);
+	vgui_widget_set_layout(enable_row, VGUI_LAYOUT_ROW);
+	vgui_widget_set_align_items(enable_row, VGUI_ALIGN_CENTER);
+	vgui_widget_set_justify(enable_row, VGUI_JUSTIFY_SPACE_BETWEEN);
+	vgui_widget_set_size(enable_row, 0.0f, 44.0f);
+	make_flat(enable_row);
+	add_label(enable_row, "启用均衡器", 14.0f, kText);
+	shell.eq_dialog_enable = vgui_widget_add(enable_row, VGUI_SWITCH, nullptr);
+	vgui_widget_set_size(shell.eq_dialog_enable, 44.0f, 24.0f);
+	vgui_widget_set_value(shell.eq_dialog_enable,
+		shell.eq.enabled ? 1.0f : 0.0f);
+	vgui_widget_on_value(shell.eq_dialog_enable,
+		on_eq_dialog_enable_value, &shell);
+
+	// 预设按钮一行。
+	vgui_widget* presets = vgui_widget_add(panel, VGUI_PANEL, nullptr);
+	vgui_widget_set_layout(presets, VGUI_LAYOUT_ROW);
+	vgui_widget_set_align_items(presets, VGUI_ALIGN_CENTER);
+	vgui_widget_set_gap(presets, 6.0f);
+	vgui_widget_set_size(presets, 0.0f, 34.0f);
+	make_flat(presets);
+	for (const auto& preset : kEqPresets)
+	{
+		auto* target = new std::pair<Shell*, const EqPreset*>{ &shell, &preset };
+		shell.eq_dialog_preset_targets.emplace_back(target);
+		vgui_widget* button = add_outlined_button(presets, preset.name,
+			on_eq_preset, target);
+		vgui_widget_set_size(button, 78.0f, 28.0f);
+	}
+
+	// 竖排区：前级 + 10 个频段，每列「标签 / 竖直滑杆 / 数值框」。
+	vgui_widget* columns = vgui_widget_add(panel, VGUI_PANEL, nullptr);
+	vgui_widget_set_layout(columns, VGUI_LAYOUT_ROW);
+	vgui_widget_set_align_items(columns, VGUI_ALIGN_CENTER);
+	vgui_widget_set_justify(columns, VGUI_JUSTIFY_CENTER);
+	vgui_widget_set_gap(columns, 4.0f);
+	vgui_widget_set_size(columns, 0.0f, 0.0f);
+	make_flat(columns);
+	add_eq_dialog_column(shell, columns, "前级", -1,
+		&shell.eq_dialog_preamp_slider, &shell.eq_dialog_preamp_edit);
+	for (int i = 0; i < music::audio::kEqBands; ++i)
+	{
+		const double f = music::audio::kEqBandFreqs[static_cast<std::size_t>(i)];
+		char freq[16];
+		std::snprintf(freq, sizeof(freq), f >= 1000.0 ? "%.0fk" : "%.0f",
+			f >= 1000.0 ? f / 1000.0 : f);
+		add_eq_dialog_column(shell, columns, freq, i,
+			&shell.eq_dialog_band_sliders[i],
+			&shell.eq_dialog_band_edits[i]);
+	}
+
+	vgui_widget* footer = vgui_widget_add(panel, VGUI_PANEL, nullptr);
+	vgui_widget_set_layout(footer, VGUI_LAYOUT_ROW);
+	vgui_widget_set_justify(footer, VGUI_JUSTIFY_END);
+	vgui_widget_set_size(footer, 0.0f, 34.0f);
+	make_flat(footer);
+	add_outlined_button(footer, "关闭", on_eq_dialog_close, &shell);
+	refresh_eq_dialog(shell);
+}
+
+// 打开均衡器对话框：从播放器栏或设置页入口调用。
+void open_eq_dialog(Shell& shell)
+{
+	if (vgui_modal_active(shell.ui))
+		return;
+	build_eq_dialog(shell);
+	if (!shell.eq_dialog)
+		return;
+	refresh_eq_dialog(shell);
+	vgui_modal_options options;
+	vgui_modal_options_default(&options);
+	options.close_on_escape = 1;
+	options.close_on_backdrop = 1;
+	options.dim_background = 1;
+	options.destroy_on_close = 0;
+	options.escape_result = VGUI_MODAL_RESULT_CANCEL;
+	options.backdrop_result = VGUI_MODAL_RESULT_CANCEL;
+	if (vgui_modal_show(shell.ui, shell.eq_dialog, &options))
+		vgui_modal_set_drag_handle(shell.ui, shell.eq_dialog);
+}
+
+// 播放器栏均衡器图标点击：弹出配置对话框。
+void on_eq_launcher_click(vgui_widget* widget, const vgui_event* event,
+	void* user)
+{
+	(void)widget;
+	if (!event || event->type != VGUI_EVENT_CLICK || !user)
+		return;
+	open_eq_dialog(*static_cast<Shell*>(user));
 }
 
 // 交叉淡化设置变化：写 store（内存）+ 通知引擎。滑杆拖动靠 5 秒节流
@@ -6539,81 +6863,21 @@ void build_settings(Shell& shell)
 			new SleepMinutesTarget{ &shell, minutes });
 	}
 
-	// 均衡器：启用开关 + 预设 + 前级 + 十段滑杆。滑杆拖动只改内存与
-	// 引擎系数，落盘走 5 秒节流。
+	// 均衡器：参数已移入弹出对话框（竖排滑杆 + 数值框），这里只留入口。
 	vgui_widget* eqc = add_section_card(c, "均衡器");
-	add_switch_row(eqc, "启用均衡器（十段图形均衡）", shell.eq.enabled,
-		on_eq_enable_value, &shell, false);
 	shell.eq_status_label = add_label(eqc, shell.eq.enabled
 		? "当前生效：输出先过前级增益，再逐段滤波"
 		: "已关闭：音频直通输出，不做任何处理", 12.0f, kMuted);
-
-	// 预设按钮排一行。不用 WRAP：它按初始宽度预留换行高度，会留出一大块
-	// 空白；八个短按钮定宽后一行必然放得下。
-	vgui_widget* presets = vgui_widget_add(eqc, VGUI_PANEL, nullptr);
-	vgui_widget_set_layout(presets, VGUI_LAYOUT_ROW);
-	vgui_widget_set_align_items(presets, VGUI_ALIGN_CENTER);
-	vgui_widget_set_gap(presets, 6.0f);
-	vgui_widget_set_size(presets, 0.0f, 34.0f);
-	for (const auto& preset : kEqPresets)
-	{
-		auto* target = new std::pair<Shell*, const EqPreset*>{ &shell, &preset };
-		shell.eq_preset_targets.emplace_back(target);
-		vgui_widget* button = add_outlined_button(presets, preset.name,
-			on_eq_preset, target);
-		vgui_widget_set_size(button, 78.0f, 28.0f);
-	}
-
-	// 前级：整体抬/压，通常用来给「低音增强」这类多段提升配负值防削波。
-	vgui_widget* pre_row = vgui_widget_add(eqc, VGUI_PANEL, nullptr);
-	vgui_widget_set_layout(pre_row, VGUI_LAYOUT_ROW);
-	vgui_widget_set_align_items(pre_row, VGUI_ALIGN_CENTER);
-	vgui_widget_set_gap(pre_row, 12.0f);
-	vgui_widget_set_size(pre_row, 0.0f, 30.0f);
-	make_flat(pre_row);
-	add_label(pre_row, "前级", 13.0f, kText);
-	shell.eq_preamp_slider = vgui_widget_add(pre_row, VGUI_SLIDER, nullptr);
-	vgui_widget_set_grow(shell.eq_preamp_slider, 1.0f);
-	vgui_widget_set_range(shell.eq_preamp_slider, -12.0f, 12.0f);
-	vgui_widget_set_step(shell.eq_preamp_slider, 0.5f);
-	vgui_widget_set_value(shell.eq_preamp_slider,
-		static_cast<float>(shell.eq.preamp_db));
-	vgui_widget_set_accent(shell.eq_preamp_slider, kAccent);
-	vgui_widget_on_value(shell.eq_preamp_slider, on_eq_preamp_value, &shell);
-	shell.shown_eq_preamp = format_eq_db(shell.eq.preamp_db);
-	shell.eq_preamp_label = add_value_label(pre_row,
-		&shell.shown_eq_preamp, 72.0f);
-
-	// 十段：每行「频点 — 滑杆 — 增益」。频点标签定宽对齐，增益标签
-	// 同步显示当前值。
-	for (int i = 0; i < music::audio::kEqBands; ++i)
-	{
-		vgui_widget* row = vgui_widget_add(eqc, VGUI_PANEL, nullptr);
-		vgui_widget_set_layout(row, VGUI_LAYOUT_ROW);
-		vgui_widget_set_align_items(row, VGUI_ALIGN_CENTER);
-		vgui_widget_set_gap(row, 12.0f);
-		vgui_widget_set_size(row, 0.0f, 30.0f);
-		make_flat(row);
-		char freq[16];
-		const double f = music::audio::kEqBandFreqs[static_cast<std::size_t>(i)];
-		std::snprintf(freq, sizeof(freq), f >= 1000.0 ? "%.0f kHz" : "%.0f Hz",
-			f >= 1000.0 ? f / 1000.0 : f);
-		vgui_widget* fl = add_label(row, freq, 13.0f, kText);
-		vgui_widget_set_size(fl, 64.0f, 0.0f);
-		vgui_widget* slider = vgui_widget_add(row, VGUI_SLIDER, nullptr);
-		vgui_widget_set_grow(slider, 1.0f);
-		vgui_widget_set_range(slider, -12.0f, 12.0f);
-		vgui_widget_set_step(slider, 0.5f);
-		vgui_widget_set_value(slider,
-			static_cast<float>(shell.eq.gains_db[static_cast<std::size_t>(i)]));
-		vgui_widget_set_accent(slider, kAccent);
-		vgui_widget_on_value(slider, on_eq_band_value, &shell);
-		shell.eq_band_sliders[static_cast<std::size_t>(i)] = slider;
-		std::string& shown_gain = shell.shown_eq_gain[static_cast<std::size_t>(i)];
-		shown_gain = format_eq_db(shell.eq.gains_db[static_cast<std::size_t>(i)]);
-		shell.eq_gain_labels[static_cast<std::size_t>(i)] =
-			add_value_label(row, &shown_gain, 72.0f);
-	}
+	add_label(eqc, "十段图形均衡与前级增益：竖排滑杆可直接拖动，"
+		"每段底端数值框支持精确输入，改动即时生效", 12.0f, kMuted);
+	vgui_widget* eq_open_row = vgui_widget_add(eqc, VGUI_PANEL, nullptr);
+	vgui_widget_set_layout(eq_open_row, VGUI_LAYOUT_ROW);
+	vgui_widget_set_align_items(eq_open_row, VGUI_ALIGN_CENTER);
+	vgui_widget_set_justify(eq_open_row, VGUI_JUSTIFY_END);
+	vgui_widget_set_size(eq_open_row, 0.0f, 34.0f);
+	make_flat(eq_open_row);
+	add_outlined_button(eq_open_row, "打开均衡器…", on_eq_launcher_click,
+		&shell);
 
 	// MIDI 调音（实验）：16 族 + 每族 11 项参数 + 律制 +
 	// A4/主音量 + 试听。设置写内存由 5 秒节流带走并推送给播放引擎。
@@ -7074,6 +7338,10 @@ void layout_player_bar(Shell& shell, int pixel_width)
 	vgui_widget_set_size(bar.volume_box, compact ? 72.0f : 150.0f, 0.0f);
 	vgui_widget_set_gap(bar.volume_box, compact ? 4.0f : 10.0f);
 	vgui_widget_set_size(shell.volume, compact ? 50.0f : 110.0f, 20.0f);
+	// 均衡器入口占 36px：中等及窄窗口隐藏它，保证进度条与播放控制不被挤压；
+	// 设置页始终保留「打开均衡器…」入口。
+	if (shell.eq_launcher_button)
+		vgui_widget_set_visible(shell.eq_launcher_button, width >= 900.0f ? 1 : 0);
 }
 
 void build_player_bar(vgui_context* ui, Shell& shell)
@@ -7251,6 +7519,25 @@ void build_player_bar(vgui_context* ui, Shell& shell)
 	vgui_widget_set_tooltip(lyrics_box, "桌面歌词（Ctrl+Shift+L）");
 	vgui_widget_on_event(lyrics_box, on_desktop_lyrics_click, &shell);
 	style_desktop_lyrics_button(shell);
+
+	// ---- 右：均衡器入口（点击弹出竖排配置对话框）----
+	vgui_widget* eq_box = vgui_widget_add(bar, VGUI_PANEL, nullptr);
+	vgui_widget_set_layout(eq_box, VGUI_LAYOUT_ROW);
+	vgui_widget_set_align_items(eq_box, VGUI_ALIGN_CENTER);
+	vgui_widget_set_justify(eq_box, VGUI_JUSTIFY_CENTER);
+	vgui_widget_set_size(eq_box, 36.0f, 36.0f);
+	vgui_widget_set_rounding(eq_box, 8.0f);
+	vgui_widget_set_background(eq_box, kTransparent);
+	vgui_widget_set_border(eq_box, kTransparent, 0.0f);
+	shell.eq_launcher_button = eq_box;
+	shell.eq_launcher_icon = add_label(eq_box, "均", 15.0f,
+		shell.eq.enabled ? kAccent : kMuted);
+	vgui_widget_set_size(shell.eq_launcher_icon, 24.0f, 24.0f);
+	vgui_widget_set_text_align(shell.eq_launcher_icon, 0.5f, 0.5f);
+	vgui_widget_set_input_enabled(shell.eq_launcher_icon, 0);
+	vgui_widget_set_cursor(eq_box, VGUI_CURSOR_HAND);
+	vgui_widget_set_tooltip(eq_box, "均衡器设置");
+	vgui_widget_on_event(eq_box, on_eq_launcher_click, &shell);
 
 	// ---- 右：音量（喇叭图标 + 细滑条）----
 	vgui_widget* vol_box = layout.volume_box = vgui_widget_add(bar, VGUI_PANEL, nullptr);
@@ -9419,6 +9706,11 @@ int VguiHost::run(int max_frames)
 		impl_->smoke_render_all = true;
 		if (!test_player_bar_layout(impl_->fonts))
 			return 1;
+		// MUSIC_EQ_DIALOG_TEST=1：构建并打开均衡器对话框，覆盖竖排滑杆、
+		// 数值框与 modal 生命周期。对话框会在帧循环里被正常渲染。
+		const char* eq_test = SDL_getenv("MUSIC_EQ_DIALOG_TEST");
+		if (eq_test && *eq_test == '1')
+			open_eq_dialog(impl_->shell);
 	}
 
 	// 封面纹理缓存压测（仅冒烟测试 + MUSIC_UI_STRESS=1）：反复切页，
