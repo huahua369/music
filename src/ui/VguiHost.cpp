@@ -1127,6 +1127,7 @@ struct Shell {
 	vgui_widget* eq_gain_labels[music::audio::kEqBands] = {};
 	vgui_widget* eq_preamp_slider = nullptr;
 	vgui_widget* eq_preamp_label = nullptr;
+	vgui_widget* eq_status_label = nullptr;   // 「当前生效 / 已关闭」提示行
 	std::array<std::string, music::audio::kEqBands> shown_eq_gain;
 	std::string shown_eq_preamp;
 	// 预设按钮的回调载荷（Shell* + 预设指针），随设置页重建回收。
@@ -5214,16 +5215,44 @@ std::string format_eq_db(double db)
 	return buf;
 }
 
+// 把 shell.eq 的当前值同步到设置页已有的滑杆与标签上。预设切换 / 启用
+// 开关走这里就地刷新，避免整页重建（设置页控件多，重建会带来明显卡顿）。
+void refresh_eq_widgets(Shell& shell)
+{
+	vgui_widget_set_value(shell.eq_preamp_slider,
+		static_cast<float>(shell.eq.preamp_db));
+	set_text(shell.eq_preamp_label, shell.shown_eq_preamp,
+		format_eq_db(shell.eq.preamp_db));
+	for (int i = 0; i < music::audio::kEqBands; ++i)
+	{
+		const auto idx = static_cast<std::size_t>(i);
+		vgui_widget_set_value(shell.eq_band_sliders[i],
+			static_cast<float>(shell.eq.gains_db[idx]));
+		set_text(shell.eq_gain_labels[i], shell.shown_eq_gain[idx],
+			format_eq_db(shell.eq.gains_db[idx]));
+	}
+	if (shell.eq_status_label)
+	{
+		const char* text = shell.eq.enabled
+			? "当前生效：输出先过前级增益，再逐段滤波"
+			: "已关闭：音频直通输出，不做任何处理";
+		vgui_widget_set_text(shell.eq_status_label, text);
+	}
+}
+
 void on_eq_enable_value(vgui_widget* widget, float value, void* user)
 {
 	(void)widget;
 	auto* shell = static_cast<Shell*>(user);
 	if (!shell)
 		return;
+	const bool was = shell->eq.enabled;
 	shell->eq.enabled = value > 0.5f;
+	if (was == shell->eq.enabled)
+		return;
 	apply_eq(*shell);
-	// 切换后提示行的文案要跟着变（「直通」/「生效中」）。
-	shell->pending_content_rebuild = true;
+	// 就地更新提示行，不再整页重建。
+	refresh_eq_widgets(*shell);
 }
 
 void on_eq_preamp_value(vgui_widget* widget, float value, void* user)
@@ -5273,8 +5302,8 @@ void on_eq_preset(vgui_widget* widget, const vgui_event* event, void* user)
 	shell.eq.gains_db = preset.gains_db;
 	shell.eq.enabled = true;
 	apply_eq(shell);
-	// 滑杆与标签要全部挪到新位置，整页重建最省事。
-	shell.pending_content_rebuild = true;
+	// 就地同步滑杆、增益标签与提示行，不再整页重建。
+	refresh_eq_widgets(shell);
 }
 
 // 交叉淡化设置变化：写 store（内存）+ 通知引擎。滑杆拖动靠 5 秒节流
@@ -6515,7 +6544,7 @@ void build_settings(Shell& shell)
 	vgui_widget* eqc = add_section_card(c, "均衡器");
 	add_switch_row(eqc, "启用均衡器（十段图形均衡）", shell.eq.enabled,
 		on_eq_enable_value, &shell, false);
-	add_label(eqc, shell.eq.enabled
+	shell.eq_status_label = add_label(eqc, shell.eq.enabled
 		? "当前生效：输出先过前级增益，再逐段滤波"
 		: "已关闭：音频直通输出，不做任何处理", 12.0f, kMuted);
 
@@ -6781,6 +6810,12 @@ void rebuild_content(Shell& shell)
 	shell.album_card_targets.clear();
 	// 均衡器预设按钮的载荷同理。
 	shell.eq_preset_targets.clear();
+	// 均衡器控件随内容区一起销毁，清空悬垂指针。
+	shell.eq_status_label = nullptr;
+	shell.eq_preamp_slider = nullptr;
+	shell.eq_preamp_label = nullptr;
+	for (auto*& s : shell.eq_band_sliders) s = nullptr;
+	for (auto*& l : shell.eq_gain_labels) l = nullptr;
 	// 主题按钮的载荷同理。
 	shell.theme_targets.clear();
 	// 桌面歌词配色行：拾色器是 detached 弹窗，必须显式销毁；行载荷随

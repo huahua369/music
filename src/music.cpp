@@ -115,6 +115,31 @@ int run_audio_test(const std::string& path)
 		return 1;
 	}
 
+	// EQ 即时生效：播放中改参数会丢弃旧缓冲并从听感位置重填。
+	// 关键不变量是位置连续——不能因为清流 + seek 而向前跳约 1.5 秒。
+	{
+		using music::audio::EqSettings;
+		const double pos_before = engine.snapshot().position_ms;
+		EqSettings eq;
+		eq.enabled = true;
+		eq.gains_db[5] = 6.0;
+		engine.set_equalizer(eq);
+		std::this_thread::sleep_for(120ms);
+		const auto eq_snap = engine.snapshot();
+		const double jump = eq_snap.position_ms - pos_before;
+		std::printf("[audio-test] EQ 切换后位置漂移 %+.0f ms, state=%s\n",
+			jump, music::audio::to_string(eq_snap.state));
+		if (eq_snap.state != music::audio::PlayerState::Playing ||
+			jump > 350.0 || jump < -120.0)
+		{
+			std::fprintf(stderr, "[audio-test] EQ 切换后位置异常跳变或停止\n");
+			return 1;
+		}
+		// 恢复平直，避免影响后续 seek / 结束判定。
+		engine.set_equalizer(EqSettings{});
+		std::this_thread::sleep_for(80ms);
+	}
+
 	engine.pause();
 	snap = wait_state(music::audio::PlayerState::Paused, 1000);
 	if (snap.state != music::audio::PlayerState::Paused)

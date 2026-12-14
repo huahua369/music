@@ -733,6 +733,9 @@ vulkan-memory-allocator、icu、harfbuzz[icu]、fontconfig、entt、clipper2
 > - **WRAP 布局坑**：预设按钮行用 WRAP 会按初始宽度预留换行高度，留出一大块空白；八个短按钮定宽 78px 用 ROW + 固定行高即可。
 > - **测试**：新增 `--dsp-test`（纯数学、无音频设备）：关闭逐位直通、1 kHz 中心 +6 dB 实测 6.00 dB、62 Hz 段拉满对 8 kHz 信号 +0.00 dB（隔离）、前级 -6 dB 精确、reset 确定性、大增益限幅；`--store-test` 加 eq 往返断言。UI 实测：预设点击 → 滑杆/标签/开关/JSON 全联动，重启后设置恢复，滚动位置保持。
 > 仍待做：睡眠定时、歌词、gapless。
+>
+> **EQ 即时生效修复（2026-12-14）**：用户反馈"切换预设/改参数要等约 1 秒才听见"。根因是 EQ 在喂入 SDL 流之前处理，流里已积压 `kBufferSeconds=1.5` 秒用旧系数处理的 PCM，只重算系数（`eq_dirty`）要等这段排空。修复：`set_equalizer()` 额外置 `eq_flush_requested`，worker 循环开头调 `Impl::apply_eq_flush()` —— 按 `fed_frames - queued_frames()` 算出用户此刻听到的帧，清流、`decoder.seek()` 回该帧、`fed_frames=0` / `seek_base_ms` 重设为该帧时间，`eq.configure()+reset()`、`spectrum.reset()`，用新系数即时重填；seek 失败则只改系数、不动时间轴（位置不跳）。淡化中（`fading` 或 `active != stream`）跳过 flush，等淡化结束系数自然生效，避免打乱双流时间轴。`--audio-test` 增加断言：播放中切 EQ 后状态仍为 Playing、位置漂移在 -120~+350 ms（实测 +107~+128 ms，仅正常播放推进，无 1.5 秒跳变）。
+> - **UI 局部刷新**：预设/启用开关原先置 `pending_content_rebuild` 整页重建（设置页控件多，明显卡顿）；改为 `refresh_eq_widgets()` 就地 `vgui_widget_set_value` 十段+前级滑杆、`set_text` 增益标签与提示行。`vgui_widget_set_value` 内部 `notify=false`（已核对 `vgui_set_value_internal`），不会反向触发滑杆回调。Shell 新增 `eq_status_label`，内容区重建时把这批控件指针一并置空，避免悬垂。
 
 > **M4 第十一刀（2026-11-06 晚）**：交叉淡化（crossfade）。
 > - **双流混音**：设备用 `SDL_OpenAudioDevice` + `SDL_CreateAudioStream` 显式打开（**不能用 `SDL_OpenAudioDeviceStream`——它打开的设备禁止再绑第二条流**，实测报 "Cannot change stream bindings"）。淡化开始时为下一首建第二条流绑到同一设备，SDL 自动做两路混音与重采样——**两首采样率不同（44.1k→48k）也能淡**。淡入流转正后成为喂料流，旧流解绑销毁；设备流只在 shutdown 时 `SDL_CloseAudioDevice`。

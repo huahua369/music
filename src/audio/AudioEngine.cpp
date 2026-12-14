@@ -89,6 +89,9 @@ struct AudioEngine::Impl {
 	float volume = 0.8f;
 	EqSettings eq_next;              // 新的均衡器设置，worker 应用后清脏标记
 	bool eq_dirty = false;
+	// EQ 即时生效：参数变化时请求丢弃旧缓冲并从听感位置重填。区别于
+	// eq_dirty（仅重算系数）：这里要动流与解码位置，必须在 worker 内做。
+	bool eq_flush_requested = false;
 	MidiConfig midi_config;          // MIDI 调音；worker 在 prepare 前读取
 
 	// 快照（受 mutex 保护）
@@ -152,6 +155,8 @@ struct AudioEngine::Impl {
 	void run();
 	void clear_track();
 	void apply_seek(double target_ms);
+	// EQ 参数变更后丢弃旧系数处理的缓冲，从当前听感位置重填，使新参数即时可闻。
+	void apply_eq_flush();
 	void recover_output_locked();   // 设备重建（worker 锁内调用）
 	void update_position();
 	std::uint64_t queued_frames() const;
@@ -301,6 +306,50 @@ void AudioEngine::Impl::apply_seek(double target_ms)
 		SDL_PauseAudioStreamDevice(stream);
 	}
 	position_ms = seek_base_ms;
+	update_position();
+}
+
+// EQ 参数变更后立即生效：SDL 流里已积压约 kBufferSeconds 秒用旧系数处理
+// 的音频，只重算系数要等这段排空才听得见（实测约 1 秒）。这里在 worker
+// 锁内丢弃积压、把解码器退回"用户此刻听到的位置"，用新系数重新喂入。
+// 时间轴语义与 apply_seek 一致：seek_base_ms 视作新起点，fed_frames 归零。
+void AudioEngine::Impl::apply_eq_flush()
+{
+	if (!decoder.is_open() || sample_rate <= 0 || !active)
+		return;
+
+	// 正在交叉淡化时两条流各有独立 EQ，淡化是短时过程，等淡化结束系数
+	// 自然生效即可；此刻强行改时间轴会打乱两路对齐。
+	if (fading || (active && active != stream))
+		return;
+
+	// 用户实际听到的帧号 = 已喂入 - 还在流里没播的。
+	const std::uint64_t queued = queued_frames();
+	const std::uint64_t heard = fed_frames > queued ? fed_frames - queued : 0;
+	const std::uint64_t base_frame = static_cast<std::uint64_t>(
+		seek_base_ms * static_cast<double>(sample_rate) / 1000.0 + 0.5);
+	const std::uint64_t resume = base_frame + heard;
+
+	SDL_ClearAudioStream(stream);
+
+	if (!decoder.seek(resume))
+	{
+		// seek 失败就不要动时间轴，否则位置会跳；系数仍会在后续块生效。
+		eq.configure(sample_rate, eq_next);
+		eq_dirty = false;
+		update_position();
+		return;
+	}
+
+	fed_frames = 0;
+	seek_base_ms = static_cast<double>(resume) * 1000.0 / static_cast<double>(sample_rate);
+	eof = false;
+	eof_last_queued = 0;
+	eof_stalls = 0;
+	eq.configure(sample_rate, eq_next);
+	eq.reset();
+	spectrum.reset();
+	eq_dirty = false;
 	update_position();
 }
 
@@ -684,6 +733,14 @@ void AudioEngine::Impl::run()
 			const double target = seek_request_ms;
 			seek_request_ms = -1.0;
 			apply_seek(target);
+			continue;
+		}
+		// EQ 参数变更：丢弃旧系数音频并从听感位置重填，即时生效。
+		// 清掉标记（即使淡化中被跳过也要清，否则每轮循环反复尝试）。
+		if (eq_flush_requested)
+		{
+			eq_flush_requested = false;
+			apply_eq_flush();
 			continue;
 		}
 		if (restart_requested)
@@ -1348,6 +1405,8 @@ void AudioEngine::set_equalizer(const EqSettings& settings)
 	std::lock_guard lock(self.mutex);
 	self.eq_next = settings;
 	self.eq_dirty = true;
+	// 参数变了就请求即时刷新：丢弃旧缓冲、从听感位置用新系数重填。
+	self.eq_flush_requested = true;
 	self.cv.notify_all();
 }
 

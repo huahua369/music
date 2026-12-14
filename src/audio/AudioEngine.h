@@ -81,8 +81,9 @@ public:
 	void set_track_gain(float gain_db);
 	// 当前输出设备 id（热插拔比对用；0 = 未打开）。
 	unsigned int output_device() const;
-	// 均衡器设置（十段 peaking + 前级增益）。线程安全；应用到的是其后
-	// 解码出的音频（缓冲里已有的最多 1.5 秒旧设置）。
+	// 均衡器设置（十段 peaking + 前级增益）。线程安全；参数变更会丢弃
+	// 音频流里用旧系数处理过的积压数据，从当前听感位置即时重填，避免
+	// 等待约 1.5 秒缓冲排空才有听感变化。
 	void set_equalizer(const EqSettings& settings);
 
 	// MIDI 渲染后端与调音参数。线程安全；作用于其后 prepare 的 MIDI 曲目
