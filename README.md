@@ -172,6 +172,12 @@ MIDI 现在有**可切换的渲染后端**（设置 → MIDI 调音（实验）�
 
 算法音色是公式合成，听感偏电子，钢琴独奏类曲目会明显区别于采样音色——这是取舍，不是缺陷。推荐先按族试听再决定是否长期使用。
 
+**两种后端 A/B 对比**：`--midi-ab-test` 用一段 4 小节 C–G–Am–F 的多声部示范 MIDI（钢琴旋律 + 弦乐 + 贝斯 + 鼓）分别经两种后端渲染，产物在 `out/midi-ab/`：`A-algorithm.wav`（算法合成）与 `B-soundfont.wav`（音色库）。两条都归一化到 -1 dBFS 同一峰值，避免响度差干扰判断；需要完整 `midi-runtime/` 才生成 B 轨。同一份 `demo.mid` 也可在播放器里打开，切换「播放后端」实时对比。
+
+```powershell
+.\out\bin\x64\music.exe --midi-ab-test
+```
+
 无头自测：`--midi-tune-test` 校验参数钳制、律制音高差异、渲染确定性、族间/参数间音频差异、JSON 往返并生成 16 个试听 WAV；`--midi-backend-test` 校验后端名/索引往返、算法后端在无音色库时渲染真实 SMF、seek 可重复、调音改变声音、Decoder 走显式算法配置出声，以及运行时可用时音色库后端同样跑通：
 
 ```powershell

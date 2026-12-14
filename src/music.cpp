@@ -3230,6 +3230,193 @@ int run_midi_backend_test()
 	return ok ? 0 : 1;
 }
 
+// A/B 试听素材：一段 4 小节 C-G-Am-F 的多声部示范 MIDI（钢琴旋律 +
+// 弦乐铺底 + 贝斯 + 鼓），分别用算法合成与音色库后端渲染成 WAV，供人工
+// A/B 对比。同一份 demo.mid 也能在播放器里打开后切换后端实时试听。
+int run_midi_ab_test()
+{
+	namespace fs = std::filesystem;
+	using namespace music::audio;
+	bool ok = true;
+	const auto check = [&ok](bool pass, const char* message)
+	{
+		if (!pass)
+		{
+			ok = false;
+			std::printf("[midi-ab-test] FAILED: %s\n", message);
+		}
+	};
+
+	const fs::path dir = fs::absolute("out/midi-ab");
+	std::error_code ec;
+	fs::create_directories(dir, ec);
+	const fs::path midi_path = dir / "demo.mid";
+
+	struct AbEvent { std::uint64_t tick; std::vector<std::uint8_t> bytes; };
+	std::vector<AbEvent> events;
+	const auto add = [&events](std::uint64_t tick, std::initializer_list<std::uint8_t> b)
+	{ events.push_back({ tick, std::vector<std::uint8_t>(b) }); };
+	const auto note_on = [&add](int ch, int note, int vel, std::uint64_t t)
+	{
+		add(t, { static_cast<std::uint8_t>(0x90 | ch),
+			static_cast<std::uint8_t>(note), static_cast<std::uint8_t>(vel) });
+	};
+	const auto note_off = [&add](int ch, int note, std::uint64_t t)
+	{
+		add(t, { static_cast<std::uint8_t>(0x80 | ch),
+			static_cast<std::uint8_t>(note), 0 });
+	};
+
+	// tempo 120 BPM + GM program（钢琴 / 弦乐合奏 / 原声贝斯）
+	add(0, { 0xFF, 0x51, 0x03, 0x07, 0xA1, 0x20 });
+	add(0, { 0xC0, 0x00 });   // ch0 钢琴
+	add(0, { 0xC1, 0x30 });   // ch1 弦乐合奏（GM 48 → 族 6）
+	add(0, { 0xC2, 0x20 });   // ch2 原声贝斯（GM 32 → 族 4）
+
+	// 四小节和弦：C - G - Am - F；每小节 4 拍 = 1920 ticks。
+	const int chords[4][3] = { {48,52,55}, {43,47,50}, {45,48,52}, {41,45,48} };
+	const int bass[4] = { 36, 43, 45, 41 };
+	for (int bar = 0; bar < 4; ++bar)
+	{
+		const std::uint64_t base = static_cast<std::uint64_t>(bar) * 1920;
+		for (int n : chords[bar]) { note_on(1, n, 48, base); note_off(1, n, base + 1900); }
+		note_on(2, bass[bar], 72, base);
+		note_off(2, bass[bar], base + 900);
+		note_on(2, bass[bar] + 7, 60, base + 960);
+		note_off(2, bass[bar] + 7, base + 1800);
+		// 鼓：底鼓 1/3 拍、军鼓 2/4 拍、踩镲每八分音符
+		for (int k = 0; k < 8; ++k)
+		{
+			note_on(9, 42, 46, base + static_cast<std::uint64_t>(k) * 240);
+			note_off(9, 42, base + static_cast<std::uint64_t>(k) * 240 + 70);
+		}
+		note_on(9, 36, 104, base);            note_off(9, 36, base + 130);
+		note_on(9, 36, 104, base + 960);      note_off(9, 36, base + 960 + 130);
+		note_on(9, 38, 92, base + 480);       note_off(9, 38, base + 480 + 130);
+		note_on(9, 38, 92, base + 1440);      note_off(9, 38, base + 1440 + 130);
+	}
+	// 钢琴旋律：每拍一音的 C 大调音型。
+	const int melody[16] = { 72,76,79,76, 74,77,81,77, 79,76,74,72, 76,79,84,79 };
+	for (int i = 0; i < 16; ++i)
+	{
+		const std::uint64_t t = static_cast<std::uint64_t>(i) * 480;
+		note_on(0, melody[i], 84, t);
+		note_off(0, melody[i], t + 420);
+	}
+	add(7680, { 0xFF, 0x2F, 0x00 });   // EOT
+
+	std::stable_sort(events.begin(), events.end(),
+		[](const AbEvent& a, const AbEvent& b) { return a.tick < b.tick; });
+
+	const auto vlq = [](std::vector<std::uint8_t>& v, std::uint32_t x)
+	{
+		std::uint8_t b[4]; int n = 0;
+		b[n++] = static_cast<std::uint8_t>(x & 0x7f);
+		while ((x >>= 7) != 0)
+			b[n++] = static_cast<std::uint8_t>(0x80 | (x & 0x7f));
+		while (n > 0) v.push_back(b[--n]);
+	};
+	std::vector<std::uint8_t> track;
+	std::uint64_t last = 0;
+	for (const auto& e : events)
+	{
+		vlq(track, static_cast<std::uint32_t>(e.tick - last));
+		last = e.tick;
+		track.insert(track.end(), e.bytes.begin(), e.bytes.end());
+	}
+	std::vector<std::uint8_t> file{ 'M','T','h','d', 0,0,0,6, 0,0, 0,1, 0x01,0xE0,
+		'M','T','r','k', 0,0,0,0 };
+	file[18] = static_cast<std::uint8_t>(track.size() >> 24);
+	file[19] = static_cast<std::uint8_t>(track.size() >> 16);
+	file[20] = static_cast<std::uint8_t>(track.size() >> 8);
+	file[21] = static_cast<std::uint8_t>(track.size());
+	file.insert(file.end(), track.begin(), track.end());
+	{
+		std::ofstream out(midi_path, std::ios::binary | std::ios::trunc);
+		out.write(reinterpret_cast<const char*>(file.data()),
+			static_cast<std::streamsize>(file.size()));
+		check(out.good(), "demo midi written");
+	}
+
+	MidiSequence seq;
+	try
+	{
+		seq = read_midi_file(midi_path);
+	}
+	catch (const std::exception& ex)
+	{
+		std::printf("[midi-ab-test] 解析失败: %s\n", ex.what());
+		return 1;
+	}
+	check(!seq.events.empty() && seq.end_frame > 0, "demo sequence parsed");
+	std::printf("[midi-ab-test] demo: %.2fs, %zu events\n",
+		midi_duration_ms(seq) / 1000.0, seq.events.size());
+
+	const auto render = [&](MidiBackendKind kind, const char* fname)
+	{
+		MidiConfig cfg = make_default_midi_config();
+		cfg.backend = kind;
+		auto renderer = create_midi_renderer(kind);
+		if (!renderer)
+		{
+			check(false, "renderer created");
+			return;
+		}
+		std::string err;
+		if (!renderer->open(seq, cfg, &err))
+		{
+			std::printf("[midi-ab-test] %s 打开失败: %s\n",
+				midi_backend_name(kind), err.c_str());
+			check(false, "renderer opens");
+			return;
+		}
+		const std::uint64_t total = renderer->total_frames();
+		std::vector<float> pcm(static_cast<std::size_t>(2 * total), 0.0f);
+		std::uint64_t got = 0;
+		while (got < total)
+		{
+			const std::uint64_t n = renderer->read(pcm.data() + 2 * got, total - got);
+			if (n == 0)
+				break;
+			got += n;
+		}
+		renderer->close();
+		float raw_peak = 0.0f;
+		for (float v : pcm)
+			raw_peak = std::max(raw_peak, std::abs(v));
+		check(got > 0 && raw_peak > 1e-4f, "audible output");
+
+		// 响度归一化到同一峰值，避免「谁响谁好听」干扰 A/B 判断。
+		constexpr float kTargetPeak = 0.89f;   // -1 dBFS，留峰值余量
+		const float gain = raw_peak > 0.0f
+			? kTargetPeak / raw_peak : 1.0f;
+		const bool wrote = write_pcm16_wav_frames(
+			dir / fname, kMidiSampleRate, 2, static_cast<std::uint32_t>(got),
+			[&pcm, gain](std::uint32_t i, std::uint16_t ch)
+			{
+				const float v = std::clamp(
+					pcm[static_cast<std::size_t>(2 * i + ch)] * gain,
+					-1.0f, 1.0f);
+				return static_cast<std::uint16_t>(
+					static_cast<std::int16_t>(v * 32767.0f));
+			});
+		check(wrote, "wav written");
+		std::printf("[midi-ab-test] %s: %.2fs raw=%.4f gain=%.2fx -> %s\n",
+			midi_backend_name(kind),
+			static_cast<double>(got) / static_cast<double>(kMidiSampleRate),
+			raw_peak, gain, fname);
+	};
+
+	render(MidiBackendKind::Algorithm, "A-algorithm.wav");
+	if (midi_runtime_available())
+		render(MidiBackendKind::FluidSynth, "B-soundfont.wav");
+	else
+		std::printf("[midi-ab-test] 音色库运行时不可用，跳过 B 轨（A 轨已生成）\n");
+
+	std::printf("[midi-ab-test] %s\n", ok ? "ok" : "FAILED");
+	return ok ? 0 : 1;
+}
+
 // 发布版为 WINDOWS 子系统（无控制台）：从终端启动时 attach 父控制台，
 // 自测参数在场但没有可用的父控制台时分配新控制台——两条路径的测试
 // 输出都可见。返回是否有可用控制台（stdout/stderr 已重开）。
@@ -3333,6 +3520,7 @@ int run_player(const std::vector<std::string>& args)
 	bool midi_test = false;
 	bool midi_tune_test = false;
 	bool midi_backend_test = false;
+	bool midi_ab_test = false;
 	bool crash_test = false;
 	int smoke_frames = 120;
 	const char* audio_test_file = nullptr;
@@ -3363,6 +3551,8 @@ int run_player(const std::vector<std::string>& args)
 			midi_tune_test = true;
 		else if (arg == "--midi-backend-test")
 			midi_backend_test = true;
+		else if (arg == "--midi-ab-test")
+			midi_ab_test = true;
 		else if (arg == "--crash-test")
 			crash_test = true;
 		else if (arg == "--frames" && i + 1 < args.size())
@@ -3383,7 +3573,7 @@ int run_player(const std::vector<std::string>& args)
 	const bool console_test_mode =
 		smoke_test || store_test || dsp_test || crossfade_test ||
 		gapless_test || lyrics_test || spectrum_test || waveform_test ||
-		midi_test || midi_tune_test || midi_backend_test || crash_test;
+		midi_test || midi_tune_test || midi_backend_test || midi_ab_test || crash_test;
 	ensure_console(console_test_mode);
 
 	if (crash_test)
@@ -3411,6 +3601,8 @@ int run_player(const std::vector<std::string>& args)
 		return run_midi_tune_test();
 	if (midi_backend_test)
 		return run_midi_backend_test();
+	if (midi_ab_test)
+		return run_midi_ab_test();
 	if (store_test)
 		return run_store_test();
 	if (dsp_test)
