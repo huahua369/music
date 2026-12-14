@@ -252,6 +252,12 @@ $env:SDL_AUDIODRIVER = 'dummy'
 .\out\bin\x64d\music.exe --audio-test .\out\test-tone.wav
 ```
 
+`--audio-test` 会额外打印 `decoded ranges`，便于确认跳转后优先解的是播放头后方。退出压力自测反复在后台解码中停止并销毁引擎，用来覆盖退出时的 worker join / 映射释放：
+
+```powershell
+.\out\bin\x64d\music.exe --exit-stress-test .\out\long-priority.mid
+```
+
 无窗口交叉淡化测试（自动生成两段不同采样率的正弦波，1.5 秒淡化连续播放，验证无缝转正与自然结束）：
 
 ```powershell

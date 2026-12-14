@@ -1189,6 +1189,9 @@ void AudioEngine::shutdown()
 		self.initialized = false;
 		self.state = PlayerState::Stopped;
 	}
+	// 主线程还在、CRT/SDL 未收尾时先join缓存 worker 并解除映射；
+	// 留给全局静态析构阶段做这些事会在退出时触发堆损坏。
+	PcmCache::shutdown();
 	if (self.owns_audio)
 	{
 		SDL_QuitSubSystem(SDL_INIT_AUDIO);

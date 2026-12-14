@@ -352,6 +352,7 @@ FLAC / MP3 / MIDI 首次播放时由后台线程全速解码整曲，写入 `hz:
 - **key**：源路径 + 文件大小 + 修改时间；MIDI 另含影响声音的调音字段（A4/律制/总音量/16 族 × 11 参数），改调音即失效。
 - **单曲槽位**：换曲时先析构无人播放的旧 `CacheFile`（unmap + join，必须在锁外、非 worker 线程），再删其文件；退出程序时保留最后一个缓存供重启命中。目录只解析一次——`SDL_GetBasePath/GetPrefPath` 非线程安全，后台线程与主线程并发调用会死锁。
 - 缓存目录：便携模式 `data/pcm-cache/`，否则 `playback.json` 同级的 `pcm-cache/`。
+- **显式关停**：`PcmCache::shutdown()` 在 `AudioEngine::shutdown()` 末尾调用，把全局槽位摘下后在锁外析构（join worker + unmap），不删文件。避免把 `CacheFile` 的析构留给全局静态析构阶段——CRT/SDL 已开始收尾时再做线程 join 与映射释放曾触发退出堆损坏（`0xc0000374`）。`--exit-stress-test <文件>` 反复在解码中关停引擎，覆盖这条路径。
 
 自测 `--pcm-cache-test` 覆盖首次建缓存、解码区间覆盖整曲、二次命中逐样本一致、seek 后 PCM 与顺序读一致且耗时 < 50 ms、改调音触发新缓存。长曲验证：`--audio-test` 除打印 seek 位置和 `decoded ranges` 外，对 4 分 28 秒 MP3 与 5 分钟 MIDI 的中段 seek、优先区间、尾部自然结束均通过；5 分钟 MIDI 冷缓存在 50% 处 seek 后区间为 `[0-0.182] [0.500-0.505]`，证实播放头后方先解码。该自测原先固定等待 8 秒判结束，对长曲不成立，现改为中段 seek 后再跳到尾部 2 秒处判定，超时放宽到 15 秒。
 

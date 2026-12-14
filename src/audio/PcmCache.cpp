@@ -506,6 +506,23 @@ PcmCache::State::decoded_ranges() const
 	return impl->file->ranges;
 }
 
+void PcmCache::shutdown()
+{
+	// 在锁内摘下所有槽位，锁外析构：CacheFile 析构会 join worker 并
+	// unmap，不能持有 g_slot_mu 做这些耗时操作。保留磁盘文件供重启命中。
+	std::vector<std::shared_ptr<CacheFile>> retired;
+	{
+		std::lock_guard<std::mutex> lk(g_slot_mu);
+		retired.reserve(g_slots.size());
+		for (auto& slot : g_slots)
+			retired.push_back(slot.second);
+		g_slots.clear();
+		g_active_key = 0;
+	}
+	for (auto& file : retired)
+		file.reset();
+}
+
 fs::path PcmCache::directory()
 {
 	// 只解析一次：SDL_GetBasePath/GetPrefPath 不是为高频并发调用设计的，

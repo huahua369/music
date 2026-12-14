@@ -54,6 +54,11 @@ public:
 
 	// 缓存目录（与 playback.json 同策略：便携模式在 exe/data，否则用户目录）。
 	static std::filesystem::path directory();
+
+	// 在进程仍在正常运行时释放所有映射、等待 worker 退出。避免把
+	// CacheFile 的析构留给全局静态析构阶段（CRT/SDL 已开始收尾时
+	// 再 join 线程、close 映射容易触发堆损坏）。不删除缓存文件。
+	static void shutdown();
 };
 
 } // namespace music::audio

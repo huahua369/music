@@ -181,6 +181,34 @@ int run_audio_test(const std::string& path)
 	return 0;
 }
 
+// 退出压力自测：反复在后台解码进行中停止并销毁引擎，复现退出时的
+// 缓存 worker / 映射文件生命周期问题（堆损坏、自 join、悬空映射）。
+int run_exit_stress_test(const std::string& path)
+{
+	for (int i = 1; i <= 12; ++i)
+	{
+		music::audio::AudioEngine engine;
+		if (!engine.initialize())
+		{
+			std::fprintf(stderr, "[exit-stress] 初始化失败\n");
+			return 1;
+		}
+		engine.set_volume(0.0f);
+		engine.play_file(path);
+		SDL_Delay(120);
+		const auto snap = engine.snapshot();
+		if (snap.duration_ms > 0.0)
+			engine.seek(snap.duration_ms * 0.5, snap.playback_id);
+		SDL_Delay(40);
+		engine.stop();
+		engine.shutdown();
+		std::printf("[exit-stress] %d/12 ok\n", i);
+		std::fflush(stdout);
+	}
+	std::printf("[exit-stress] ok\n");
+	return 0;
+}
+
 template<class Sample>
 bool write_pcm16_wav_frames(const std::filesystem::path& path, int rate,
 	std::uint16_t channels, std::uint32_t frames, Sample sample)
@@ -3603,6 +3631,7 @@ int run_player(const std::vector<std::string>& args)
 	bool crash_test = false;
 	int smoke_frames = 120;
 	const char* audio_test_file = nullptr;
+	const char* exit_stress_file = nullptr;
 	const char* open_file = nullptr;
 	const char* library_test_dir = nullptr;
 	for (std::size_t i = 1; i < args.size(); ++i)
@@ -3640,6 +3669,8 @@ int run_player(const std::vector<std::string>& args)
 			smoke_frames = std::atoi(args[++i].c_str());
 		else if (arg == "--audio-test" && i + 1 < args.size())
 			audio_test_file = args[++i].c_str();
+		else if (arg == "--exit-stress-test" && i + 1 < args.size())
+			exit_stress_file = args[++i].c_str();
 		else if (arg == "--library-test" && i + 1 < args.size())
 			library_test_dir = args[++i].c_str();
 		else if (arg == "--open" && i + 1 < args.size())
@@ -3655,7 +3686,7 @@ int run_player(const std::vector<std::string>& args)
 		smoke_test || store_test || dsp_test || crossfade_test ||
 		gapless_test || lyrics_test || spectrum_test || waveform_test ||
 		midi_test || midi_tune_test || midi_algo_test || midi_demo_test ||
-		pcm_cache_test || crash_test;
+		pcm_cache_test || crash_test || exit_stress_file != nullptr;
 	ensure_console(console_test_mode);
 
 	if (crash_test)
@@ -3704,6 +3735,8 @@ int run_player(const std::vector<std::string>& args)
 
 	if (audio_test_file)
 		return run_audio_test(audio_test_file);
+	if (exit_stress_file)
+		return run_exit_stress_test(exit_stress_file);
 
 	// ---- 单实例（M6）----
 	// 已有实例在跑：把要打开的文件经 WM_COPYDATA 转交给它、把它的窗口
