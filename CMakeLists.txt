@@ -97,6 +97,8 @@ add_subdirectory(third_party/vgui EXCLUDE_FROM_ALL)
 add_executable(music
     "src/music.cpp"
     "src/music.h"
+    "src/i18n/I18n.cpp"
+    "src/i18n/I18n.h"
     "src/audio/AudioEngine.cpp"
     "src/audio/AudioEngine.h"
     "src/audio/Decoder.cpp"

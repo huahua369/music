@@ -11,6 +11,11 @@
 #include "DesktopLyrics.h"
 #include "LyricHighlight.h"
 #include "Smtc.h"
+#include "i18n/I18n.h"
+
+// 动态文案里翻译固定中文片段的简写（如 TZ("已加入 ") + name + TZ("：")）。
+#define TZ(x) music::i18n::tg(x)
+#define TZF(...) music::i18n::tgf(__VA_ARGS__)
 
 #include <SDL3/SDL_tray.h>
 
@@ -699,9 +704,19 @@ void apply_theme(vgui_context* ui)
 	vgui_context_set_theme(ui, &theme);
 }
 
+// i18n：把面向用户的文案翻成当前语言。text 为 nullptr 时原样返回。
+// 图标字形（emoji / "词" / "均" 单字）与歌名等数据不在译文表里，
+// vgui_translate 查不到会原样返回 key，因此无需在这里甄别。
+static const char* L10N(vgui_widget* parent, const char* text)
+{
+	if (!text)
+		return text;
+	return music::i18n::tr(vgui_widget_get_context(parent), text);
+}
+
 vgui_widget* add_label(vgui_widget* parent, const char* text, float size, vgui_color color)
 {
-	vgui_widget* label = vgui_widget_add(parent, VGUI_LABEL, text);
+	vgui_widget* label = vgui_widget_add(parent, VGUI_LABEL, L10N(parent, text));
 	vgui_widget_set_font_size(label, size);
 	vgui_widget_set_text_color(label, color);
 	return label;
@@ -711,7 +726,7 @@ vgui_widget* add_label(vgui_widget* parent, const char* text, float size, vgui_c
 vgui_widget* add_primary_button(vgui_widget* parent, const char* text,
 	vgui_event_fn fn, void* user)
 {
-	vgui_widget* button = vgui_widget_add(parent, VGUI_BUTTON, text);
+	vgui_widget* button = vgui_widget_add(parent, VGUI_BUTTON, L10N(parent, text));
 	vgui_widget_set_size(button, 0.0f, 32.0f);
 	vgui_widget_set_rounding(button, 8.0f);
 	vgui_widget_set_background(button, kAccent);
@@ -724,7 +739,7 @@ vgui_widget* add_primary_button(vgui_widget* parent, const char* text,
 vgui_widget* add_outlined_button(vgui_widget* parent, const char* text,
 	vgui_event_fn fn, void* user)
 {
-	vgui_widget* button = vgui_widget_add(parent, VGUI_BUTTON, text);
+	vgui_widget* button = vgui_widget_add(parent, VGUI_BUTTON, L10N(parent, text));
 	vgui_widget_set_size(button, 0.0f, 34.0f);
 	vgui_widget_set_rounding(button, 8.0f);
 	vgui_widget_set_background(button, kTransparent);
@@ -737,7 +752,7 @@ vgui_widget* add_outlined_button(vgui_widget* parent, const char* text,
 vgui_widget* add_link_button(vgui_widget* parent, const char* text,
 	vgui_event_fn fn, void* user)
 {
-	vgui_widget* button = vgui_widget_add(parent, VGUI_BUTTON, text);
+	vgui_widget* button = vgui_widget_add(parent, VGUI_BUTTON, L10N(parent, text));
 	vgui_widget_set_size(button, 0.0f, 28.0f);
 	// BUTTON 的 bg=0 会回退到 theme.button_bg（带框），必须用 alpha=0 的非零色。
 	vgui_widget_set_background(button, kInvisible);
@@ -901,7 +916,7 @@ std::string audio_info_text(const music::library::Track& t)
 			out += " · ";
 		out += t.channels == 1 ? "单声道"
 			: t.channels == 2 ? "立体声"
-			: std::to_string(t.channels) + " 声道";
+			: std::to_string(t.channels) + TZ(" 声道");
 	}
 	if (t.bitrate > 0)
 	{
@@ -1016,6 +1031,8 @@ struct Shell {
 	int theme_index = 0;   // kThemes 下标（外观卡片按钮 + Ctrl+T 循环）
 	// 主题按钮回调载荷，随设置页重建回收。
 	std::vector<std::unique_ptr<std::pair<Shell*, int>>> theme_targets;
+	// 语言按钮回调载荷，随设置页重建回收。
+	std::vector<std::unique_ptr<std::pair<Shell*, int>>> language_targets;
 	bool pending_ui_rebuild = false;     // 延迟到下一帧重建，避免在事件回调里销毁控件
 	bool pending_content_rebuild = false; // 只重建内容区（歌单/收藏等数据变化后）
 
@@ -1526,16 +1543,22 @@ std::string format_time(double ms)
 
 void set_text(vgui_widget* widget, std::string& cache, const std::string& text)
 {
-	// 页面切换后部分标签控件为 nullptr；缓存不推进，等控件重建后再写入。
+	// 页面切换后部分标签控件为悬垂/空指针；缓存按「原文」比较，文本没变
+	// 就不触碰 widget——这既避免悬垂访问，也保证语言切换（会整树 rebuild
+	// 并清空 shown_* 缓存）后能用新语言重写。cache 存原文，译文只写入控件。
 	if (!widget || cache == text)
 		return;
 	cache = text;
-	vgui_widget_set_text(widget, text.c_str());
+	const char* localized = music::i18n::tr(vgui_widget_get_context(widget),
+		text.c_str());
+	vgui_widget_set_text(widget, localized);
 }
 
 void show_notice(Shell& shell, std::string text, Uint64 duration_ms = 2500)
 {
-	shell.notice = std::move(text);
+	// 纯静态提示在此直接译好；拼接提示的固定部分已在调用点用 tr() 翻译，
+	// 这里再 tr 一次对译文是幂等的（译文不在 key 表里，原样返回）。
+	shell.notice = music::i18n::tr(shell.ui, text.c_str());
 	shell.notice_until = SDL_GetTicks() + duration_ms;
 }
 
@@ -1562,11 +1585,11 @@ std::string sleep_remaining_text(Shell& shell)
 	const Uint64 remain_s = (shell.sleep_deadline - now) / 1000;
 	char buf[32];
 	if (remain_s >= 60)
-		std::snprintf(buf, sizeof(buf), "%u 分 %u 秒后暂停",
+		std::snprintf(buf, sizeof(buf), TZ("%u 分 %u 秒后暂停"),
 			static_cast<unsigned>(remain_s / 60),
 			static_cast<unsigned>(remain_s % 60));
 	else
-		std::snprintf(buf, sizeof(buf), "%u 秒后暂停",
+		std::snprintf(buf, sizeof(buf), TZ("%u 秒后暂停"),
 			static_cast<unsigned>(remain_s));
 	return buf;
 }
@@ -1577,8 +1600,8 @@ void arm_sleep_timer(Shell& shell, int minutes)
 	shell.sleep_deadline = SDL_GetTicks() +
 		static_cast<Uint64>(minutes) * 60'000;
 	shell.sleep_timer_on = true;
-	show_notice(shell, "睡眠定时已开启：" + std::to_string(minutes) +
-		" 分钟后暂停播放", 3000);
+	show_notice(shell, TZ("睡眠定时已开启：") + std::to_string(minutes) +
+		TZ(" 分钟后暂停播放"), 3000);
 }
 
 void tick_sleep_timer(Shell& shell, const music::audio::Snapshot& snap)
@@ -1643,7 +1666,7 @@ void mark_missing_row(vgui_widget* list, vgui_item_id item,
 	if (!list || !track || !track->missing)
 		return;
 	vgui_list_set_item_text_color(list, item, kMissing);
-	const std::string tip = "文件缺失：" +
+	const std::string tip = TZ("文件缺失：") +
 		music::library::path_to_utf8(track->path);
 	vgui_list_set_item_tooltip(list, item, tip.c_str());
 }
@@ -1656,28 +1679,28 @@ void update_next_up(Shell& shell)
 	const std::size_t size = shell.queue.size();
 	std::string next;
 	if (const auto* pending = shell.queue.priority_next())
-		next = "下一首队列（" + std::to_string(shell.queue.priority_size()) +
-			" 首）：" + display_title(shell, pending->path);
+		next = TZ("下一首队列（") + std::to_string(shell.queue.priority_size()) +
+			TZ(" 首）：") + display_title(shell, pending->path);
 	else if (shell.repeat_mode == music::playback::RepeatMode::One && size > 0)
 	{
 		const std::size_t cur = shell.queue.current_index();
 		next = cur == music::playback::PlayQueue::npos
-			? "下一首：单曲循环" : "下一首：单曲循环 · " +
+			? TZ("下一首：单曲循环") : TZ("下一首：单曲循环 · ") +
 				display_title(shell, shell.queue.at(cur).path);
 	}
 	else if (shell.shuffle_on && size > 0)
-		next = "下一首：随机播放";
+		next = TZ("下一首：随机播放");
 	else
 	{
 		const std::size_t cur = shell.queue.current_index();
 		const std::size_t at = cur == music::playback::PlayQueue::npos
 			? 0 : cur + 1;
 		if (at < size)
-			next = "下一首：" + display_title(shell, shell.queue.at(at).path);
+			next = TZ("下一首：") + display_title(shell, shell.queue.at(at).path);
 		else if (shell.repeat_mode != music::playback::RepeatMode::Off && size > 0)
-			next = "下一首：" + display_title(shell, shell.queue.at(0).path);
+			next = TZ("下一首：") + display_title(shell, shell.queue.at(0).path);
 		else
-			next = "下一首：队列已播完";
+			next = TZ("下一首：队列已播完");
 	}
 	set_text(shell.next_up, shell.shown_next_up, next);
 }
@@ -1810,7 +1833,7 @@ bool can_play_path(Shell& shell, const std::string& path)
 	// 已知缺失的文件不进入解码器。
 	if (const auto* t = shell.library.find_by_path(path); t && t->missing)
 	{
-		show_notice(shell, "文件缺失，无法播放：" + t->title, 2600);
+		show_notice(shell, TZ("文件缺失，无法播放：") + t->title, 2600);
 		return false;
 	}
 	return true;
@@ -1935,7 +1958,7 @@ void update_queue_view(Shell& shell)
 		}
 
 		set_text(shell.queue_count, shell.shown_queue_count,
-			std::to_string(tracks.size()) + " 首");
+			std::to_string(tracks.size()) + TZ(" 首"));
 		shell.shown_current = music::playback::PlayQueue::npos;
 	}
 
@@ -2184,17 +2207,17 @@ void handle_os_file_drop(Shell& shell, const vgui_drag_payload* payload)
 	if (folders > 0)
 	{
 		shell.library.scan_async();
-		show_notice(shell, "已加入 " + std::to_string(folders) +
-			" 个扫描目录，正在扫描…", 2500);
+		show_notice(shell, TZ("已加入 ") + std::to_string(folders) +
+			TZ(" 个扫描目录，正在扫描…"), 2500);
 	}
 	if (added > 0)
 	{
 		play_queue_index(shell, first_index);
-		std::string msg = "已加入 " + std::to_string(added) + " 首并开始播放";
+		std::string msg = TZ("已加入 ") + std::to_string(added) + TZ(" 首并开始播放");
 		if (folders > 0)
-			msg += "（另有 " + std::to_string(folders) + " 个目录正在扫描）";
+			msg += TZ("（另有 ") + std::to_string(folders) + TZ(" 个目录正在扫描）");
 		if (skipped > 0)
-			msg += " · 跳过 " + std::to_string(skipped) + " 个不支持的文件";
+			msg += TZ(" · 跳过 ") + std::to_string(skipped) + TZ(" 个不支持的文件");
 		show_notice(shell, msg, 3000);
 	}
 	else if (folders == 0 && skipped > 0)
@@ -2369,7 +2392,7 @@ void refresh_player(Shell& shell)
 			persist_now(shell);
 		}
 		if (priority_failed)
-			show_notice(shell, "已跳过无法播放的下一首：" +
+			show_notice(shell, TZ("已跳过无法播放的下一首：") +
 				display_title(shell, shell.pending_priority_path), 2600);
 		shell.pending_priority_start = 0;
 		shell.pending_priority_path.clear();
@@ -2431,7 +2454,7 @@ void refresh_player(Shell& shell)
 	const bool notice_active =
 		!shell.notice.empty() && SDL_GetTicks() < shell.notice_until;
 	if (snap.state == music::audio::PlayerState::Error)
-		status = snap.error.empty() ? "播放出错" : "错误：" + snap.error;
+		status = snap.error.empty() ? TZ("播放出错") : TZ("错误：") + snap.error;
 	else if (notice_active)
 		status = shell.notice;
 	else
@@ -2603,7 +2626,7 @@ void pick_audio_file(Shell& shell)
 		{
 			if (result.failed())
 			{
-				show_notice(*target, "打开文件失败：" + result.error, 4000);
+				show_notice(*target, TZ("打开文件失败：") + result.error, 4000);
 				return;
 			}
 			if (!result.ok())
@@ -2684,7 +2707,7 @@ void seek_relative(Shell& shell, double delta_ms)
 		vgui_widget_set_value(shell.seek, static_cast<float>(target));
 	const int seconds = static_cast<int>(std::lround(std::fabs(delta_ms) / 1000.0));
 	show_notice(shell, (delta_ms < 0.0 ? "后退 " : "前进 ") +
-		std::to_string(seconds) + " 秒", 900);
+		std::to_string(seconds) + TZ(" 秒"), 900);
 }
 
 // 音量图标按档位切换：静音（0 或已静音）/ 低 / 中 / 高。
@@ -2715,7 +2738,7 @@ void nudge_volume(Shell& shell, float step)
 	if (shell.volume)
 		vgui_widget_set_value(shell.volume, target * 100.0f);
 	update_volume_icon(shell);
-	show_notice(shell, "音量 " + std::to_string(
+	show_notice(shell, TZ("音量 ") + std::to_string(
 		static_cast<int>(std::lround(target * 100.0f))) + "%", 900);
 }
 
@@ -2822,7 +2845,7 @@ void on_scan_click(vgui_widget* widget, const vgui_event* event, void* user)
 		{
 			if (result.failed())
 			{
-				show_notice(*target, "打开文件夹失败：" + result.error, 4000);
+				show_notice(*target, TZ("打开文件夹失败：") + result.error, 4000);
 				return;
 			}
 			if (!result.ok())
@@ -3156,7 +3179,7 @@ void on_simple_activate(vgui_widget* widget, vgui_item_id item, void* user)
 {
 	auto* shell = static_cast<Shell*>(user);
 	const char* text = vgui_list_get_item_text(widget, item);
-	show_notice(*shell, std::string(text ? text : "") + "（M3/M4 接入）", 2000);
+	show_notice(*shell, std::string(text ? text : "") + TZ("（M3/M4 接入）"), 2000);
 }
 
 // ---- 曲目右键菜单 ----
@@ -3204,7 +3227,7 @@ void relocate_track(Shell& shell, const std::string& old_path,
 		return;
 
 	vgui::file_dialog_options options;
-	options.title = "重新定位：" + title;
+	options.title = TZ("重新定位：") + title;
 	options.accept_label = "重新定位";
 	options.cancel_label = "取消";
 	// 从旧路径所在目录开始找：文件多是被整体搬家或在同一棵树下改名。
@@ -3225,7 +3248,7 @@ void relocate_track(Shell& shell, const std::string& old_path,
 		{
 			if (result.failed())
 			{
-				show_relocation_result(*target, "重新定位失败：" + result.error, VGUI_TOAST_ERROR);
+				show_relocation_result(*target, TZ("重新定位失败：") + result.error, VGUI_TOAST_ERROR);
 				return;
 			}
 			if (!result.ok())
@@ -3236,14 +3259,14 @@ void relocate_track(Shell& shell, const std::string& old_path,
 			std::string error;
 			if (!target->library.relocate(old_path, new_path, &error))
 			{
-				show_relocation_result(*target, "重新定位失败：" + error, VGUI_TOAST_ERROR);
+				show_relocation_result(*target, TZ("重新定位失败：") + error, VGUI_TOAST_ERROR);
 				return;
 			}
 			// 曲库主文件已保存，再迁移歌单、历史和队列引用。
 			target->store.replace_path(old_path, new_path);
 			target->queue.replace_path(old_path, new_path);
 			if (persist_now(*target))
-				show_relocation_result(*target, "已重新定位：" + title, VGUI_TOAST_SUCCESS);
+				show_relocation_result(*target, TZ("已重新定位：") + title, VGUI_TOAST_SUCCESS);
 			else
 				show_relocation_result(*target, "已定位，播放数据未保存", VGUI_TOAST_WARNING);
 			target->pending_ui_rebuild = true;
@@ -3271,11 +3294,11 @@ void on_track_menu_activate(vgui_widget* menu, vgui_item_id item, void* user)
 		if (added > 0)
 		{
 			persist_now(*shell);
-			show_notice(*shell, "已加入「" + name + "」：" + t.title, 2200);
+			show_notice(*shell, TZ("已加入「") + name + TZ("」：") + t.title, 2200);
 		}
 		else
 		{
-			show_notice(*shell, "「" + name + "」里已经有这首了", 2200);
+			show_notice(*shell, TZ("「") + name + TZ("」里已经有这首了"), 2200);
 		}
 		// 加入歌单只影响那个歌单本身：当前页面的列表没有任何变化，
 		// 整页重建会让右键所在列表跳回顶部。仅当正看着歌单页（左侧
@@ -3311,7 +3334,7 @@ void on_track_menu_activate(vgui_widget* menu, vgui_item_id item, void* user)
 			}
 			shell->queue.enqueue_next(t.path);
 			push_next_to_engine(*shell);
-			show_notice(*shell, "已加入下一首队列：" + t.title, 2000);
+			show_notice(*shell, TZ("已加入下一首队列：") + t.title, 2000);
 		}
 		break;
 
@@ -3319,7 +3342,7 @@ void on_track_menu_activate(vgui_widget* menu, vgui_item_id item, void* user)
 		if (!t.path.empty())
 		{
 			shell->queue.add(t.path);
-			show_notice(*shell, "已加入队列：" + t.title, 2000);
+			show_notice(*shell, TZ("已加入队列：") + t.title, 2000);
 		}
 		break;
 
@@ -3341,7 +3364,7 @@ void on_track_menu_activate(vgui_widget* menu, vgui_item_id item, void* user)
 				play_queue_index(*shell,
 					std::min(t.queue_index, shell->queue.size() - 1));
 			}
-			show_notice(*shell, "已从队列移除：" + t.title, 2200);
+			show_notice(*shell, TZ("已从队列移除：") + t.title, 2200);
 		}
 		break;
 
@@ -3397,7 +3420,7 @@ void on_track_menu_activate(vgui_widget* menu, vgui_item_id item, void* user)
 				t.playlist_index))
 			{
 				persist_now(*shell);
-				show_notice(*shell, "已从歌单移除：" + t.title, 2200);
+				show_notice(*shell, TZ("已从歌单移除：") + t.title, 2200);
 				shell->pending_content_rebuild = true;
 			}
 			else
@@ -3474,7 +3497,7 @@ void undo_last(Shell& shell)
 	{
 		const std::size_t at = std::min(action.index, shell.queue.size());
 		shell.queue.insert(at, action.path);
-		show_notice(shell, "已撤销移除：" + action.title, 2200);
+		show_notice(shell, TZ("已撤销移除：") + action.title, 2200);
 		break;
 	}
 	case UndoKind::PlaylistTrack:
@@ -3484,11 +3507,11 @@ void undo_last(Shell& shell)
 		if (!shell.store.insert_track(action.playlist_id, action.index,
 			action.path))
 		{
-			show_notice(shell, "「" + name + "」已不存在或已包含这首", 2500);
+			show_notice(shell, TZ("「") + name + TZ("」已不存在或已包含这首"), 2500);
 			return;
 		}
 		persist_now(shell);
-		show_notice(shell, "已撤销移除：" + action.title, 2200);
+		show_notice(shell, TZ("已撤销移除：") + action.title, 2200);
 		shell.pending_content_rebuild = true;
 		break;
 	}
@@ -3502,7 +3525,7 @@ void undo_last(Shell& shell)
 		}
 		persist_now(shell);
 		shell.selected_playlist_id = snap.id;
-		show_notice(shell, "已恢复歌单「" + snap.name + "」", 2500);
+		show_notice(shell, TZ("已恢复歌单「") + snap.name + TZ("」"), 2500);
 		shell.current_page = Page::Playlists;
 		shell.pending_ui_rebuild = true;
 		break;
@@ -3512,7 +3535,7 @@ void undo_last(Shell& shell)
 		const auto* pl = shell.store.find_playlist(action.playlist_id);
 		if (!pl)
 		{
-			show_notice(shell, "「" + action.playlist.name + "」已不存在，无法恢复曲目",
+			show_notice(shell, TZ("「") + action.playlist.name + TZ("」已不存在，无法恢复曲目"),
 				2500);
 			return;
 		}
@@ -3522,8 +3545,8 @@ void undo_last(Shell& shell)
 			return;
 		}
 		persist_now(shell);
-		show_notice(shell, "已恢复「" + action.playlist.name + "」的 " +
-			std::to_string(action.playlist.paths.size()) + " 首曲目", 2500);
+		show_notice(shell, TZ("已恢复「") + action.playlist.name + TZ("」的 ") +
+			std::to_string(action.playlist.paths.size()) + TZ(" 首曲目"), 2500);
 		shell.pending_content_rebuild = true;
 		break;
 	}
@@ -3573,7 +3596,7 @@ void open_track_menu(Shell& shell, vgui_widget* anchor, float local_x, float loc
 	{
 		if (shown++ >= 8)
 			break;
-		const std::string label = "加入歌单 · " + pl.name;
+		const std::string label = TZ("加入歌单 · ") + pl.name;
 		add(label.c_str(), kMenuAddPlaylistBase +
 			static_cast<std::intptr_t>(pl.id), has_file);
 	}
@@ -3946,7 +3969,7 @@ void build_home(Shell& shell)
 				: (h.title.empty() ? music::playback::title_from_path(h.path)
 					: h.title);
 			const std::string artist = t ? t->artist : "";
-			const std::string count = std::to_string(h.play_count) + " 次";
+			const std::string count = std::to_string(h.play_count) + TZ(" 次");
 			const std::string dur = format_time(t ? t->duration_ms : 0.0);
 			const char* row[4] = { title.c_str(), artist.c_str(),
 				count.c_str(), dur.c_str() };
@@ -4045,8 +4068,8 @@ void replace_queue_with_library(Shell& shell, std::uint64_t clicked_id)
 			end = clicked + 1;
 		}
 		show_notice(shell,
-			"列表共 " + std::to_string(shell.song_view.size()) + " 首，已只加入本专辑 " +
-				std::to_string(end - begin) + " 首", 4000);
+			TZ("列表共 ") + std::to_string(shell.song_view.size()) + TZ(" 首，已只加入本专辑 ") +
+				std::to_string(end - begin) + TZ(" 首"), 4000);
 	}
 
 	std::vector<std::string> paths;
@@ -4117,7 +4140,7 @@ vgui_item_id add_song_row(vgui_widget* list, const music::library::Track& t)
 // 分组标题行：muted 灰字 + 无副标题，只做视觉分段，不可选中播放。
 void add_song_group(vgui_widget* list, const std::string& title, std::size_t count)
 {
-	const std::string text = title + "（" + std::to_string(count) + " 首）";
+	const std::string text = title + TZ("（") + std::to_string(count) + TZ(" 首）");
 	const vgui_item_id item = vgui_list_add_item(list, text.c_str(), nullptr);
 	vgui_list_set_item_detail(list, item, "");
 	vgui_list_set_item_text_color(list, item, kMuted);
@@ -4217,7 +4240,7 @@ void fill_search_hits(vgui_widget* list, Shell& shell,
 	{
 		const music::library::Track* head = group.front();
 		std::string title = head->album.empty()
-			? std::string("未标记专辑") : "专辑 · " + head->album;
+			? std::string("未标记专辑") : TZ("专辑 · ") + head->album;
 		if (!head->album.empty() && !head->artist.empty())
 			title += " · " + head->artist;
 		add_song_group(list, title, group.size());
@@ -4328,8 +4351,8 @@ void refresh_search_results(Shell& shell)
 				return rank(a) < rank(b);
 			});
 		grouping = plan_song_groups(hits, q);
-		const std::string hint = "搜索「" + shell.search_raw + "」：共 " +
-			std::to_string(hits.size()) + " 首" +
+		const std::string hint = TZ("搜索「") + shell.search_raw + TZ("」：共 ") +
+			std::to_string(hits.size()) + TZ(" 首") +
 			(grouping.grouped ? " · 按专辑分组，精确匹配置顶" : "") +
 			" · 回车立即应用，Esc 清除";
 		shell.search_hint = add_label(c, hint.c_str(), 12.0f, kMuted);
@@ -4412,7 +4435,7 @@ void build_album_detail(Shell& shell)
 		sub += std::to_string(tracks.front()->year);
 	if (!sub.empty())
 		sub += " · ";
-	sub += std::to_string(tracks.size()) + " 首 · " + format_time(total_ms);
+	sub += std::to_string(tracks.size()) + TZ(" 首 · ") + format_time(total_ms);
 	add_label(c, sub.c_str(), 12.0f, kMuted);
 
 	vgui_widget* list = vgui_widget_add(c, VGUI_LIST, nullptr);
@@ -4465,18 +4488,18 @@ void build_albums(Shell& shell)
 		albums = std::move(filtered);
 		if (albums.empty())
 		{
-			add_label(c, ("没有匹配「" + shell.search_raw + "」的专辑").c_str(),
+			add_label(c, (TZ("没有匹配「") + shell.search_raw + TZ("」的专辑")).c_str(),
 				13.0f, kMuted);
 			return;
 		}
 	}
 
 	const std::size_t shown = std::min(albums.size(), shell.album_limit);
-	std::string head = "共 " + std::to_string(albums.size()) + " 张专辑";
+	std::string head = TZ("共 ") + std::to_string(albums.size()) + TZ(" 张专辑");
 	if (!shell.search_query.empty())
-		head += "（搜索「" + shell.search_raw + "」）";
+		head += TZ("（搜索「") + shell.search_raw + TZ("」）");
 	if (shown < albums.size())
-		head += "，已显示前 " + std::to_string(shown) + " 张";
+		head += TZ("，已显示前 ") + std::to_string(shown) + TZ(" 张");
 	else
 		head += "，点击查看曲目";
 
@@ -4492,8 +4515,8 @@ void build_albums(Shell& shell)
 	vgui_widget_set_grow(hint, 1.0f);
 	if (shown < albums.size())
 	{
-		const std::string more = "显示更多（还有 " +
-			std::to_string(albums.size() - shown) + " 张）";
+		const std::string more = TZ("显示更多（还有 ") +
+			std::to_string(albums.size() - shown) + TZ(" 张）");
 		vgui_widget* button = add_outlined_button(bar, more.c_str(),
 			on_album_show_more, &shell);
 		vgui_widget_set_size(button, 210.0f, 30.0f);
@@ -4581,7 +4604,7 @@ void on_playlist_dialog(vgui_context*, int result, const char* text, void* user)
 				return;
 			}
 			remember_playlist_deleted(*shell, snap);
-			show_notice(*shell, "已删除歌单：" + snap.name, 2600);
+			show_notice(*shell, TZ("已删除歌单：") + snap.name, 2600);
 		}
 		else if (!shell->store.delete_playlist(shell->selected_playlist_id))
 		{
@@ -4653,7 +4676,7 @@ void confirm_delete_playlist(Shell& shell)
 		return;
 	}
 	shell.playlist_dialog_action = 3;
-	const std::string msg = "确定删除歌单「" + pl->name +
+	const std::string msg = TZ("确定删除歌单「") + pl->name +
 		"」？曲目文件不会被删除，删除后可按 Ctrl+Z 撤销。";
 	vgui_dialog_confirm(shell.ui, "删除歌单", msg.c_str(), 1,
 		on_playlist_dialog, &shell);
@@ -4707,7 +4730,7 @@ void import_m3u(Shell& shell)
 		{
 			if (result.failed())
 			{
-				show_notice(*target, "导入失败：" + result.error, 4000);
+				show_notice(*target, TZ("导入失败：") + result.error, 4000);
 				return;
 			}
 			if (!result.ok())
@@ -4716,7 +4739,7 @@ void import_m3u(Shell& shell)
 				music::library::path_from_utf8(result.path()));
 			if (!parsed.error.empty())
 			{
-				show_notice(*target, "导入失败：" + parsed.error, 4000);
+				show_notice(*target, TZ("导入失败：") + parsed.error, 4000);
 				return;
 			}
 			const auto* pl = target->store.find_playlist(id);
@@ -4726,12 +4749,12 @@ void import_m3u(Shell& shell)
 			const int added = target->store.add_tracks(id, parsed.paths);
 			persist_now(*target);
 
-			std::string text = "已导入 " + std::to_string(added) +
-				" 首到「" + name + "」";
+			std::string text = TZ("已导入 ") + std::to_string(added) +
+				TZ(" 首到「") + name + TZ("」");
 			if (parsed.missing > 0)
-				text += "，跳过 " + std::to_string(parsed.missing) + " 个缺失文件";
+				text += TZ("，跳过 ") + std::to_string(parsed.missing) + TZ(" 个缺失文件");
 			if (parsed.duplicates > 0)
-				text += "，合并 " + std::to_string(parsed.duplicates) + " 个重复";
+				text += TZ("，合并 ") + std::to_string(parsed.duplicates) + TZ(" 个重复");
 			show_notice(*target, text, 4500);
 			// 歌单曲目数与侧边栏计数都要刷新，交给下一帧整树重建。
 			target->pending_ui_rebuild = true;
@@ -4791,7 +4814,7 @@ void export_m3u(Shell& shell)
 		{
 			if (result.failed())
 			{
-				show_notice(*target, "导出失败：" + result.error, 4000);
+				show_notice(*target, TZ("导出失败：") + result.error, 4000);
 				return;
 			}
 			if (!result.ok())
@@ -4804,18 +4827,18 @@ void export_m3u(Shell& shell)
 				true, &stats);
 			if (!ok)
 			{
-				show_notice(*target, "导出失败：" +
+				show_notice(*target, TZ("导出失败：") +
 					(error.empty() ? std::string("未知错误") : error), 4000);
 				return;
 			}
-			std::string text = "已导出 " + std::to_string(stats.written) + " 首";
+			std::string text = TZ("已导出 ") + std::to_string(stats.written) + TZ(" 首");
 			if (stats.absolute <= 0)
 				text += "（相对路径，可整包搬移）";
 			else if (stats.relative <= 0)
 				text += "（绝对路径，换机器需重新定位）";
 			else
-				text += "（相对 " + std::to_string(stats.relative) + " 首 · 绝对 " +
-					std::to_string(stats.absolute) + " 首）";
+				text += TZ("（相对 ") + std::to_string(stats.relative) + TZ(" 首 · 绝对 ") +
+					std::to_string(stats.absolute) + TZ(" 首）");
 			show_notice(*target, text, 3500);
 		});
 	if (!shown)
@@ -4866,7 +4889,7 @@ void on_clear_playlist_click(vgui_widget* widget, const vgui_event* event, void*
 	shell->store.clear_tracks(shell->selected_playlist_id);
 	persist_now(*shell);
 	fill_playlist_tracks(*shell);
-	show_notice(*shell, "已清空「" + name + "」（" + std::to_string(count) +
+	show_notice(*shell, TZ("已清空「") + name + TZ("」（") + std::to_string(count) +
 		" 首），按 Ctrl+Z 可恢复", 3200);
 }
 
@@ -4879,7 +4902,7 @@ void fill_playlist_tracks(Shell& shell)
 	shell.playlist_track_view.clear();
 	const auto* pl = shell.store.find_playlist(shell.selected_playlist_id);
 	const std::string heading = pl
-		? pl->name + " · " + std::to_string(pl->paths.size()) + " 首"
+		? pl->name + " · " + std::to_string(pl->paths.size()) + TZ(" 首")
 		: "歌单详情";
 	if (shell.playlist_name)
 		vgui_widget_set_text(shell.playlist_name, heading.c_str());
@@ -4912,7 +4935,7 @@ void play_playlist(Shell& shell, std::size_t index)
 	for (const auto& path : pl->paths)
 		shell.queue.add(path);
 	play_queue_index(shell, std::min(index, shell.queue.size() - 1));
-	show_notice(shell, "播放歌单「" + pl->name + "」", 2200);
+	show_notice(shell, TZ("播放歌单「") + pl->name + TZ("」"), 2200);
 }
 
 void on_playlist_activate(vgui_widget* widget, vgui_item_id item, void* user)
@@ -5195,6 +5218,30 @@ void on_theme_button(vgui_widget* widget, const vgui_event* event, void* user)
 void toggle_theme(Shell& shell)
 {
 	apply_theme_choice(shell, (shell.theme_index + 1) % kThemeCount);
+}
+
+// 语言切换载荷：Shell* + 目标语言整数（0 中文 / 1 英文）。
+// 复用 Shell 生命周期管理：随设置页重建回收由本模块统一持有。
+void on_language_button(vgui_widget* widget, const vgui_event* event, void* user)
+{
+	(void)widget;
+	if (!event || event->type != VGUI_EVENT_CLICK || !user)
+		return;
+	auto* target = static_cast<std::pair<Shell*, int>*>(user);
+	if (!target || !target->first)
+		return;
+	Shell& shell = *target->first;
+	const auto lang = target->second == 1
+		? music::i18n::Language::English
+		: music::i18n::Language::Chinese;
+	if (music::i18n::current() == lang)
+		return;
+	// 先持久化，再切换 context 语言（vgui 自动重刷已绑定 key 的控件），
+	// 最后整树 rebuild 兜底动态文案/菜单/弹窗，并保留队列与播放现场。
+	shell.store.set_language(music::i18n::language_code(lang));
+	shell.store.save();
+	music::i18n::apply(shell.ui, lang);
+	shell.pending_ui_rebuild = true;
 }
 
 // ---- 均衡器 ----
@@ -5922,7 +5969,7 @@ void on_midi_preview_click(vgui_widget* widget, const vgui_event* event, void* u
 	if (music::audio::write_preview_wav(wav, shell->midi_tuning,
 		static_cast<music::audio::TimbreFamily>(shell->midi_tuning.current_family)))
 	{
-		show_notice(*shell, "试听已生成：" + music::library::path_to_utf8(wav), 5000);
+		show_notice(*shell, TZ("试听已生成：") + music::library::path_to_utf8(wav), 5000);
 	}
 	else
 	{
@@ -6525,8 +6572,8 @@ void confirm_clear_library(Shell& shell)
 		return;
 	}
 	shell.library_dialog_action = 1;
-	const std::string msg = "确定清空曲库？将移除全部 " +
-		std::to_string(shell.library.folders().size()) + " 个扫描目录与 " +
+	const std::string msg = TZ("确定清空曲库？将移除全部 ") +
+		std::to_string(shell.library.folders().size()) + TZ(" 个扫描目录与 ") +
 		std::to_string(shell.library.tracks().size()) +
 		" 首曲目（磁盘上的音乐文件不受影响，重新扫描即可恢复）。";
 	vgui_dialog_confirm(shell.ui, "清空曲库", msg.c_str(), 1,
@@ -6581,16 +6628,16 @@ void build_scan_results(Shell& shell)
 	}
 	else
 		add_label(card, "本次扫描已保存到曲库。", 13.0f, kMuted);
-	const std::string summary = "新增 " + std::to_string(stats.added) +
-		" · 更新 " + std::to_string(stats.updated) +
-		" · 移除 " + std::to_string(stats.removed) +
-		" · 未变化 " + std::to_string(stats.unchanged);
+	const std::string summary = TZ("新增 ") + std::to_string(stats.added) +
+		TZ(" · 更新 ") + std::to_string(stats.updated) +
+		TZ(" · 移除 ") + std::to_string(stats.removed) +
+		TZ(" · 未变化 ") + std::to_string(stats.unchanged);
 	add_label(card, summary.c_str(), 14.0f, kText);
 	const std::string elapsed = stats.elapsed_ms < 1000.0
-		? std::to_string(static_cast<int>(stats.elapsed_ms)) + " 毫秒"
-		: std::to_string(stats.elapsed_ms / 1000.0).substr(0, 4) + " 秒";
-	add_label(card, ("耗时 " + elapsed + " · 当前配置 " +
-		std::to_string(shell.library.folders().size()) + " 个目录").c_str(),
+		? std::to_string(static_cast<int>(stats.elapsed_ms)) + TZ(" 毫秒")
+		: std::to_string(stats.elapsed_ms / 1000.0).substr(0, 4) + TZ(" 秒");
+	add_label(card, (TZ("耗时 ") + elapsed + TZ(" · 当前配置 ") +
+		std::to_string(shell.library.folders().size()) + TZ(" 个目录")).c_str(),
 		12.0f, kMuted);
 
 	// 曲库格式分布：按 Track.format（".mp3" 之类）聚合计数。
@@ -6650,7 +6697,7 @@ void build_scan_results(Shell& shell)
 		if (truncated > 0)
 		{
 			const std::string more =
-				"… 还有 " + std::to_string(truncated) + " 首未列出";
+				TZ("… 还有 ") + std::to_string(truncated) + TZ(" 首未列出");
 			const vgui_item_id item = vgui_list_add_item(list, more.c_str(), nullptr);
 			vgui_list_set_item_detail(list, item, "");
 			vgui_list_set_item_text_color(list, item, kMuted);
@@ -6686,11 +6733,11 @@ void build_settings(Shell& shell)
 
 	// 曲库：让用户直观看到持久化是否生效（数量、目录、数据文件位置）。
 	vgui_widget* lib = add_section_card(c, "曲库");
-	const std::string summary = "已入库 " +
-		std::to_string(shell.library.tracks().size()) + " 首 · " +
-		std::to_string(shell.library.folders().size()) + " 个目录";
+	const std::string summary = TZ("已入库 ") +
+		std::to_string(shell.library.tracks().size()) + TZ(" 首 · ") +
+		std::to_string(shell.library.folders().size()) + TZ(" 个目录");
 	add_label(lib, summary.c_str(), 14.0f, kText);
-	const std::string path = "数据文件：" +
+	const std::string path = TZ("数据文件：") +
 		music::library::path_to_utf8(shell.library.storage_path());
 	vgui_widget* path_label = add_label(lib, path.c_str(), 12.0f, kMuted);
 	vgui_widget_set_max_size(path_label, 620.0f, 0.0f);
@@ -6722,17 +6769,17 @@ void build_settings(Shell& shell)
 	add_label(lib, "关闭后仅扫描各目录顶层，子目录曲目将从曲库移除（重新开启即恢复）",
 		12.0f, kMuted);
 	// 封面纹理缓存：常驻显存的是「最近用过的封面」，切页后旧卡片的会被回收。
-	const std::string cache = "封面纹理缓存 " +
-		std::to_string(shell.cover_live) + " 张 · 上限 " +
-		std::to_string(kMaxCoverTextures) + " 张 · 已回收 " +
-		std::to_string(shell.cover_evicted) + " 张";
+	const std::string cache = TZ("封面纹理缓存 ") +
+		std::to_string(shell.cover_live) + TZ(" 张 · 上限 ") +
+		std::to_string(kMaxCoverTextures) + TZ(" 张 · 已回收 ") +
+		std::to_string(shell.cover_evicted) + TZ(" 张");
 	add_label(lib, cache.c_str(), 12.0f, kMuted);
 	// CPU 侧解码图像同样有上限：纹理被回收后再次显示不必重解 PNG。
 	const auto& covers = shell.library.covers();
-	const std::string mem_cache = "封面内存缓存 " +
-		std::to_string(covers.memory_live()) + " 张 · 上限 " +
+	const std::string mem_cache = TZ("封面内存缓存 ") +
+		std::to_string(covers.memory_live()) + TZ(" 张 · 上限 ") +
 		std::to_string(music::library::CoverCache::kMaxMemoryImages) +
-		" 张 · 已回收 " + std::to_string(covers.memory_evicted()) +
+		TZ(" 张 · 已回收 ") + std::to_string(covers.memory_evicted()) +
 		" 张";
 	add_label(lib, mem_cache.c_str(), 12.0f, kMuted);
 
@@ -6744,7 +6791,7 @@ void build_settings(Shell& shell)
 			++missing_count;
 	if (missing_count > 0)
 	{
-		const std::string missing = "其中 " + std::to_string(missing_count) +
+		const std::string missing = TZ("其中 ") + std::to_string(missing_count) +
 			" 首文件缺失（目录可能已移动或磁盘未连接，接回来重新扫描即可恢复）";
 		add_label(lib, missing.c_str(), 12.0f, kMissing);
 	}
@@ -6752,10 +6799,10 @@ void build_settings(Shell& shell)
 	// 播放数据：歌单 / 历史 / 播放现场单独存一个 JSON，避免高频写大曲库。
 	vgui_widget* pb = add_section_card(c, "播放数据");
 	const std::string pb_summary = std::to_string(shell.store.playlists().size()) +
-		" 个歌单 · " + std::to_string(shell.store.history(0).size()) +
-		" 条播放记录 · 累计播放 " + std::to_string(shell.store.total_plays()) + " 次";
+		TZ(" 个歌单 · ") + std::to_string(shell.store.history(0).size()) +
+		TZ(" 条播放记录 · 累计播放 ") + std::to_string(shell.store.total_plays()) + TZ(" 次");
 	add_label(pb, pb_summary.c_str(), 14.0f, kText);
-	const std::string pb_path = "数据文件：" +
+	const std::string pb_path = TZ("数据文件：") +
 		music::library::path_to_utf8(shell.store.storage_path());
 	vgui_widget* pb_label = add_label(pb, pb_path.c_str(), 12.0f, kMuted);
 	vgui_widget_set_max_size(pb_label, 620.0f, 0.0f);
@@ -6794,6 +6841,30 @@ void build_settings(Shell& shell)
 		}
 		add_label(appear, "Ctrl+T 依次循环切换；主题选择随 playback.json 持久化",
 			12.0f, kMuted);
+	}
+	// 界面语言：中文 / English。切换即时生效并整树重建。
+	{
+		add_label(appear, "界面语言 / Language", 14.0f, kText);
+		vgui_widget* lang_row = vgui_widget_add(appear, VGUI_PANEL, nullptr);
+		vgui_widget_set_layout(lang_row, VGUI_LAYOUT_ROW);
+		vgui_widget_set_align_items(lang_row, VGUI_ALIGN_CENTER);
+		vgui_widget_set_gap(lang_row, 8.0f);
+		vgui_widget_set_size(lang_row, 0.0f, 34.0f);
+		make_flat(lang_row);
+		const bool zh = music::i18n::current() == music::i18n::Language::Chinese;
+		for (int i = 0; i < 2; ++i)
+		{
+			shell.language_targets.emplace_back(
+				std::make_unique<std::pair<Shell*, int>>(&shell, i));
+			const char* name = i == 0 ? "中文" : "English";
+			vgui_widget* button =
+				(i == 0 ? zh : !zh)
+					? add_primary_button(lang_row, name,
+						on_language_button, shell.language_targets.back().get())
+					: add_outlined_button(lang_row, name,
+						on_language_button, shell.language_targets.back().get());
+			vgui_widget_set_size(button, 90.0f, 28.0f);
+		}
 	}
 	add_switch_row(appear, "歌词频谱中央对称（中间高两边低）",
 		shell.spectrum_centered, on_spectrum_centered_value, &shell, false);
@@ -6910,7 +6981,7 @@ void build_settings(Shell& shell)
 	add_label(sleeprow, "时长", 12.0f, kMuted);
 	for (const int minutes : {30, 60, 90, 120})
 	{
-		const std::string label = std::to_string(minutes) + " 分钟";
+		const std::string label = std::to_string(minutes) + TZ(" 分钟");
 		add_outlined_button(sleeprow, label.c_str(), on_sleep_minutes_click,
 			new SleepMinutesTarget{ &shell, minutes });
 	}
@@ -7132,8 +7203,9 @@ void rebuild_content(Shell& shell)
 	shell.eq_preamp_label = nullptr;
 	for (auto*& s : shell.eq_band_sliders) s = nullptr;
 	for (auto*& l : shell.eq_gain_labels) l = nullptr;
-	// 主题按钮的载荷同理。
+	// 主题/语言按钮的载荷同理。
 	shell.theme_targets.clear();
+	shell.language_targets.clear();
 	// 桌面歌词配色行：拾色器是 detached 弹窗，必须显式销毁；行载荷随
 	// 设置页一起回收。
 	for (auto& row : shell.desktop_lyrics_color_rows)
@@ -8050,7 +8122,7 @@ void update_lyrics(Shell& shell, const music::audio::Snapshot& snap)
 		? track->album : shell.lyrics.album;
 	std::string source;
 	if (!shell.lyrics.source.empty())
-		source = "歌词：" + music::library::path_to_utf8(
+		source = TZ("歌词：") + music::library::path_to_utf8(
 			music::library::path_from_utf8(shell.lyrics.source).filename());
 	else if (shell.lyrics.embedded)
 		source = shell.lyrics.lines.empty() ? "内嵌歌词 · 无时间轴" : "内嵌歌词";
@@ -8819,8 +8891,8 @@ void restore_session(Shell& shell)
 
 	shell.resume_seek_ms = s.position_ms;
 	shell.resume_seek_armed = false;
-	show_notice(shell, "已恢复上次队列（" +
-		std::to_string(s.queue.size()) + " 首），按播放继续", 5000);
+	show_notice(shell, TZ("已恢复上次队列（") +
+		std::to_string(s.queue.size()) + TZ(" 首），按播放继续"), 5000);
 }
 
 } // namespace
@@ -9239,13 +9311,13 @@ struct VguiHost::Impl {
 			if (report.persistence == music::library::ScanReport::Persistence::Saved)
 			{
 				const auto& stats = report.stats;
-				std::string msg = "曲库已保存：" +
-					std::to_string(shell.library.tracks().size()) + " 首";
+				std::string msg = TZ("曲库已保存：") +
+					std::to_string(shell.library.tracks().size()) + TZ(" 首");
 				if (stats.added || stats.updated || stats.removed)
 				{
-					msg += "（新增 " + std::to_string(stats.added) +
-						" / 更新 " + std::to_string(stats.updated) +
-						" / 移除 " + std::to_string(stats.removed) + "）";
+					msg += TZ("（新增 ") + std::to_string(stats.added) +
+						TZ(" / 更新 ") + std::to_string(stats.updated) +
+						TZ(" / 移除 ") + std::to_string(stats.removed) + TZ("）");
 				}
 				else if (stats.unchanged)
 					msg += "（全部未变化，已复用）";
@@ -9576,6 +9648,11 @@ bool VguiHost::create(const char* title, int width, int height)
 	}
 
 	self.shell.ui = self.ui;
+	// i18n：注册英文词条表（幂等），再按持久化偏好激活语言。
+	// 必须在 build_layout 之前，之后创建的控件才能取到正确译文。
+	music::i18n::install(self.ui);
+	music::i18n::apply(self.ui,
+		music::i18n::language_from_string(self.shell.store.language()));
 	apply_theme(self.ui);
 	apply_animation_speed(self.shell);
 	vgui_context_set_size(self.ui, win_w, win_h);
@@ -9618,7 +9695,7 @@ bool VguiHost::create(const char* title, int width, int height)
 		if (added > 0)
 		{
 			play_queue_index(shell, first);
-			show_notice(shell, "已加入 " + std::to_string(added) +
+			show_notice(shell, TZ("已加入 ") + std::to_string(added) +
 				" 首并开始播放", 2500);
 		}
 		return true;
@@ -9722,7 +9799,7 @@ bool VguiHost::create(const char* title, int width, int height)
 	}
 	else
 	{
-		show_notice(self.shell, "音频设备初始化失败：" + self.audio.last_error(), 6000);
+		show_notice(self.shell, TZ("音频设备初始化失败：") + self.audio.last_error(), 6000);
 	}
 
 	restore_session(self.shell);
@@ -9790,6 +9867,40 @@ int VguiHost::run(int max_frames)
 			if (!filter_ok || !clamp_ok || !prefix_ok)
 				return 1;
 			open_eq_dialog(impl_->shell);
+		}
+		// MUSIC_I18N_TEST=1：验证词条表加载、中英切换、模板翻译与持久化。
+		const char* i18n_test = SDL_getenv("MUSIC_I18N_TEST");
+		if (i18n_test && *i18n_test == '1')
+		{
+			using namespace music::i18n;
+			const bool loaded = entry_count() >= 450;
+			// 中文模式：key 原样返回；英文模式：查表返回译文。
+			apply(impl_->shell.ui, Language::Chinese);
+			const bool zh_ok = std::string(tg("歌曲")) == "歌曲";
+			apply(impl_->shell.ui, Language::English);
+			const bool en_ok = std::string(tg("歌曲")) == "Songs" &&
+				std::string(tg("均衡器")) == "Equalizer";
+			// 语言名保留原生写法：英文模式下“中文”按钮不能变成 Chinese。
+			const bool lang_name_ok = std::string(tg("中文")) == "中文";
+			// 动态模板：中英语序不同，格式化后都要带数量。
+			const std::string fmt = tgf("%u 秒后暂停", 5);
+			const bool fmt_ok = fmt.find('5') != std::string::npos;
+			// 未命中 key 回退原文（图标/数据不破版）。
+			const bool fallback_ok = std::string(tg("词")) == "词";
+			// 持久化往返。
+			impl_->shell.store.set_language("en");
+			const bool persist_ok = impl_->shell.store.language() == "en";
+			impl_->shell.store.set_language("zh");
+			// 切回中文并请求整树重建，覆盖 rebuild 后动态文案重刷。
+			apply(impl_->shell.ui, Language::Chinese);
+			impl_->shell.pending_ui_rebuild = true;
+			std::printf("[i18n-test] loaded=%s zh=%s en=%s name=%s fmt=%s fallback=%s persist=%s\n",
+				loaded ? "ok" : "FAIL", zh_ok ? "ok" : "FAIL",
+				en_ok ? "ok" : "FAIL", lang_name_ok ? "ok" : "FAIL",
+				fmt_ok ? "ok" : "FAIL", fallback_ok ? "ok" : "FAIL",
+				persist_ok ? "ok" : "FAIL");
+			if (!loaded || !zh_ok || !en_ok || !lang_name_ok || !fmt_ok || !fallback_ok || !persist_ok)
+				return 1;
 		}
 	}
 

@@ -154,6 +154,9 @@ public:
 	// 配色主题（kThemes 下标）。越界值由 UI 侧钳制；旧文件缺键时为 0（暗色）。
 	int theme_index() const { return theme_index_; }
 	void set_theme_index(int i) { theme_index_ = i; }
+	// 界面语言："zh"（默认）/ "en"。旧文件缺键时为 "zh"。
+	const std::string& language() const { return language_; }
+	void set_language(std::string s) { language_ = std::move(s); }
 	// 「减少动画」偏好；旧文件缺键时为 false。
 	bool reduce_animations() const { return reduce_animations_; }
 	void set_reduce_animations(bool on) { reduce_animations_ = on; }
@@ -214,6 +217,7 @@ private:
 	audio::MidiTuningSettings midi_tuning_;
 	std::uint64_t next_id_ = 1;
 	int theme_index_ = 0;
+	std::string language_ = "zh";
 	bool reduce_animations_ = false;
 	bool gpu_single_frame_trial_ = false;
 	bool gpu_prefer_low_power_ = false;

@@ -383,6 +383,7 @@ app_mgr / os_window（SDL3 窗口、输入、DPI）
 - **线程边界**：主线程只做 UI；扫描、解码、封面加载在后台线程，通过主线程事件队列回传，禁止后台直接操作 `vgui_context`。
 - **控件复用**：歌曲/专辑/队列列表使用 `VGUI_LIST` 的数据模型与虚拟行，不创建逐行控件；需要表格列时在 `src/ui` 封装。
 - **主题**：设计 token 映射为文件顶部的**可变**调色板（`apply_palette`）+ `vgui_theme`。注意 vgui 控件的颜色在创建时就烘进控件，无法逐控件热更新，所以切换主题时只置 `pending_ui_rebuild`，在下一帧（已脱离事件回调栈）清空 root 重建整棵 UI（`rebuild_ui`），并先重置 `Shell` 里的控件引用与显示缓存——否则 `refresh_player` 会访问已销毁控件，`set_text` 也会因缓存命中而跳过写入，导致新控件空白。
+- **国际化（i18n）**：中英双语。复用 vgui 内置字符串表（`vgui_context_set_string` / `set_language`）：以中文原文为 key，`src/i18n/I18n.cpp` 登记英文译文；中文模式把语言设为空串（key 原样显示），英文模式设为 `"en"`（查表，未命中回退 key）。这样漏翻的文案不会破版，图标字形/用户数据（歌名等）天然原样显示。UI helper（`add_label` / `add_*_button`）统一翻译静态文案；动态文案在拼接点用 `tg()` / `tgf()` 逐段翻译，中文标点在英文下换半角。语言偏好存 `PlaybackStore`（`playback.json` 的 `language`）；切换时 `i18n::apply()` 后复用主题切换的 `pending_ui_rebuild` 整树重建——**注意 `set_text()` 的缓存必须存原文并与原文比较**，文本没变就不触碰控件，否则切页后访问已销毁控件会崩溃。
 - **自定义控件**：封面、频谱、歌词、进度条等通过 vgui C API 或 `VGUI_CUSTOM` + OVG 绘制实现。
 - **字体**：使用 vgui/OVG + HarfBuzz + Fontconfig，启动时注册中文回退链；字体文件随安装包分发，避免依赖系统差异。
 - **高 DPI**：遵循 vgui 的 `ui_scale`，布局用逻辑像素；窗口尺寸变化时同步 `vgui_context_set_size()`。
@@ -785,6 +786,13 @@ vulkan-memory-allocator、icu、harfbuzz[icu]、fontconfig、entt、clipper2
 > - `set_root()` 换库时整表清空，`ensure()` 重建 PNG 与 `invalidate(key)` 都按 key 丢弃旧解码结果；`load()` 读盘期间加互斥，二次查表避免并发重复插入。命中/未命中/累计淘汰计数开放给设置页与断言。
 > - 设置页「曲库」卡片在原「封面纹理缓存」下补一行「封面内存缓存 N 张 · 上限 64 张 · 已回收 K 张」；`--library-test` 生成 72 张 256px PNG，断言常驻 64 / 淘汰 8、重复读取命中不读盘、最早那批淘汰后仍可从磁盘重载且像素正确、覆盖写盘后 `invalidate` 能读到新图。Debug/Release 均通过，UI `--smoke-test` 渲染 120 帧无异常。
 > - **v0.2.2 收尾**：进度条解码色带改用滑块相同的 `value → 滑钮中心` 映射，从 0 开始的区间补齐左侧 `knob_radius`，与播放填充长度一致；均衡器 dB 数值框只接受十进制数字/单小数点/前导负号并夹取到 ±12 dB，`MUSIC_EQ_DIALOG_TEST=1` 增加过滤与夹取断言；`--library-test` 的临时目录改走 `weakly_canonical`，消除 Windows 盘符大小写导致的 `find_by_path` 误判。双配置 10 项核心自测 + 三种冒烟模式 + 多格式曲库测试全绿。
+
+> **M4 第十五刀（2026-12-14）**：中英双语界面（i18n）+ vgui 子模块更新。
+> - 子模块 `third_party/vgui` 更新到 `dff8988`（`vgui_text_prepare` 用 `word_wrap=2`，保住阿拉伯语连写整形）。
+> - 新增 `src/i18n/I18n.{h,cpp}`：复用 vgui 字符串表，中文原文作 key、`en` 表存约 450 条英文译文，`set_language("")` 显示中文原串 / `"en"` 查表且未命中回退 key；`tg()`/`tgf()` 供全局与模板化翻译。语言偏好落 `playback.json` 的 `language`。
+> - UI helper 统一翻译静态文案；动态拼接文案在 94 处拼接点逐段用 `TZ()` 包裹，中文标点（「」（））在英文下换半角；设置页「外观 → 界面语言」两按钮即时切换，沿用主题切换的整树 rebuild 保留队列/播放/滚动状态。桌面歌词浮层文本与窗口标题同步本地化。
+> - **踩坑**：`set_text()` 的缓存若改成存译文，切页后控件已销毁时缓存比较失配会访问悬垂 widget，Debug UI 压力测试稳定崩溃；改回缓存存原文并与原文比较（文本不变就不碰控件）后修复。另一次 Release 偶发段错误源于 PlaybackStore 新增字段后增量构建的陈旧 obj（ABI 不一致），干净重建后消失。
+> - `MUSIC_I18N_TEST=1` + `--smoke-test` 断言词条表加载、中英切换、模板翻译、回退与持久化；双配置 10 项核心自测 + 四种冒烟（含 i18n 与 UI 压力）全绿。
 
 ### M0：工程基础（2–3 天）
 

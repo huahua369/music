@@ -16,6 +16,7 @@
 // 提交后立刻等待 GPU。
 #include "DesktopLyrics.h"
 #include "LyricHighlight.h"
+#include "i18n/I18n.h"
 
 #include "library/Lyrics.h"
 
@@ -837,7 +838,7 @@ struct DesktopLyrics::Impl {
 		// 分层窗口自己管理像素，不参与 SDL GPU 的窗口/交换链。
 		SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, "0");
 		SDL_SetHint("SDL_BORDERLESS_WINDOWED_STYLE", "0");
-		window = SDL_CreateWindow("桌面歌词", kWindowWidth, kWindowHeight,
+		window = SDL_CreateWindow(music::i18n::tg("桌面歌词"), kWindowWidth, kWindowHeight,
 			SDL_WINDOW_BORDERLESS | SDL_WINDOW_UTILITY |
 			SDL_WINDOW_NOT_FOCUSABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY |
 			SDL_WINDOW_HIDDEN);
@@ -1134,9 +1135,10 @@ struct DesktopLyrics::Impl {
 		std::string next;
 		if (lines.empty())
 		{
-			current = track_title.empty() ? "桌面歌词" : track_title;
-			next = track_path.empty() ? "播放歌曲后显示歌词"
-				: lyrics_ready ? "没有带时间轴的歌词" : "正在读取歌词…";
+			current = track_title.empty() ? music::i18n::tg("桌面歌词") : track_title;
+			next = track_path.empty() ? music::i18n::tg("播放歌曲后显示歌词")
+				: lyrics_ready ? music::i18n::tg("没有带时间轴的歌词")
+				               : music::i18n::tg("正在读取歌词…");
 		}
 		else
 		{
@@ -1257,7 +1259,8 @@ struct DesktopLyrics::Impl {
 
 		if (!locked)
 		{
-			const std::string hint = "拖动歌词移动位置 · 点击右上角锁图标锁定";
+			const std::string hint = music::i18n::tg(
+				"拖动歌词移动位置 · 点击右上角锁图标锁定");
 			const float hint_font = 12.0f;
 			const float hint_w = vgui_widget_measure_text_sized(widget,
 				hint.c_str(), hint_font);

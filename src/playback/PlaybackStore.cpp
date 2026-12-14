@@ -326,6 +326,10 @@ bool PlaybackStore::load()
 			}
 			// 配色主题：顶层 "theme"（旧文件缺键 → 0 暗色）。
 	theme_index_ = get_or<int>(j, "theme", 0);
+	{
+		const std::string lang = get_or<std::string>(j, "language", "zh");
+		language_ = (lang == "en") ? "en" : "zh";
+	}
 	reduce_animations_ = get_or<int>(j, "reduce_animations", 0) != 0;
 	rg_enabled_ = get_or<int>(j, "rg_enabled", 0) != 0;
 	spectrum_centered_ = get_or<int>(j, "spectrum_centered", 0) != 0;
@@ -467,6 +471,7 @@ bool PlaybackStore::save() const
 		s["desktop_lyrics_base_color"] =
 			static_cast<std::int64_t>(session_.desktop_lyrics_base_color);
 		j["theme"] = theme_index_;
+	j["language"] = language_;
 	j["reduce_animations"] = reduce_animations_ ? 1 : 0;
 		j["gpu_single_frame_trial"] = gpu_single_frame_trial_;
 	j["rg_enabled"] = rg_enabled_ ? 1 : 0;
