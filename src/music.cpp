@@ -147,9 +147,13 @@ int run_audio_test(const std::string& path)
 		return 1;
 	}
 
-	// 结尾判定：seek 到中段后必须能自然播完并进入 Ended。
+	// 结尾判定：中段 seek 已验证过，这里再跳到尾部附近，避免长曲
+	// （例如 4 分钟 MP3）在固定等待窗口内根本播不完而误报。
 	// 设备缓冲里还压着尾部音频时不能提前判结束（会截歌），
 	// 但也不能永远停在 Playing（否则自动切歌 / 单曲循环都不会触发）。
+	const double near_end = std::max(0.0, snap.duration_ms - 2000.0);
+	engine.seek(near_end, snap.playback_id);
+	std::this_thread::sleep_for(200ms);
 	snap = wait_state(music::audio::PlayerState::Ended, 8000);
 	std::printf("[audio-test] end: state=%s pos=%.0f/%.0f ms\n",
 		music::audio::to_string(snap.state), snap.position_ms, snap.duration_ms);
@@ -3468,6 +3472,112 @@ static bool ensure_console(bool test_mode)
 	return false;
 }
 
+// PCM 缓存回归：同一 MIDI 首次解码建缓存 → 第二个 Decoder 命中 →
+// seek 只动游标（微秒级）且 PCM 与顺序读一致；改调音后 key 变化重建。
+int run_pcm_cache_test()
+{
+	namespace fs = std::filesystem;
+	using namespace music::audio;
+	bool ok = true;
+	const auto check = [&ok](bool pass, const char* message)
+	{
+		std::printf("[pcm-cache-test] %s: %s\n", pass ? "ok  " : "FAIL", message);
+		std::fflush(stdout);
+		if (!pass)
+			ok = false;
+	};
+
+	const fs::path demo = fs::absolute("out/midi-ab/demo.mid");
+	if (!fs::exists(demo))
+	{
+		std::fprintf(stderr, "[pcm-cache-test] 缺少 %s，请先跑 --midi-demo-test\n",
+			demo.string().c_str());
+		return 2;
+	}
+
+	// Decoder 自身默认开启缓存；先开一次把缓存写满。
+	Decoder first;
+	std::string err;
+	check(first.open(demo, &err), "first open");
+	check(first.prepare(&err), "first prepare");
+	check(first.using_pcm_cache(), "cache enabled for midi");
+	const std::uint64_t total = first.total_frames();
+	check(total > 48000, "nontrivial length");
+
+	std::vector<float> want(static_cast<std::size_t>(total) * 2);
+	std::uint64_t filled = 0;
+	const auto t_build = std::chrono::steady_clock::now();
+	while (filled < total)
+	{
+		const std::uint64_t n = first.read_stereo(want.data() + filled * 2, total - filled);
+		if (n == 0)
+			break;
+		filled += n;
+	}
+	const auto build_ms = std::chrono::duration<double, std::milli>(
+		std::chrono::steady_clock::now() - t_build).count();
+	check(filled == total, "first decoder filled entire pcm");
+	first.close();
+	std::printf("[pcm-cache-test] built %.2fs PCM in %.0f ms\n",
+		static_cast<double>(total) / 48000.0, build_ms);
+	std::fflush(stdout);
+
+	// 第二个 Decoder：应命中完整缓存，零等待。
+	Decoder second;
+	const auto t_hit = std::chrono::steady_clock::now();
+	check(second.open(demo, &err), "second open");
+	check(second.prepare(&err), "second prepare");
+	check(second.using_pcm_cache(), "second hits cache");
+	std::vector<float> got(static_cast<std::size_t>(total) * 2);
+	std::uint64_t read_back = 0;
+	while (read_back < total)
+	{
+		const std::uint64_t n = second.read_stereo(got.data() + read_back * 2, total - read_back);
+		if (n == 0)
+			break;
+		read_back += n;
+	}
+	const auto hit_ms = std::chrono::duration<double, std::milli>(
+		std::chrono::steady_clock::now() - t_hit).count();
+	check(read_back == total, "cache hit read entire pcm");
+	check(std::memcmp(want.data(), got.data(), want.size() * sizeof(float)) == 0,
+		"cache hit PCM identical to first decode");
+	std::printf("[pcm-cache-test] cache hit read in %.0f ms\n", hit_ms);
+
+	// seek：先跳到 70%，读 1 秒，和顺序结果逐样本一致，且耗时远小于一次解码。
+	const std::uint64_t seek_frame = static_cast<std::uint64_t>(total * 0.7);
+	const std::uint64_t probe_frames = 48000;
+	const auto t_seek = std::chrono::steady_clock::now();
+	check(second.seek(seek_frame), "seek on cache");
+	std::vector<float> probe(probe_frames * 2);
+	const std::uint64_t got_probe = second.read_stereo(probe.data(), probe_frames);
+	const auto seek_ms = std::chrono::duration<double, std::milli>(
+		std::chrono::steady_clock::now() - t_seek).count();
+	check(got_probe == probe_frames, "read after seek");
+	check(std::memcmp(probe.data(), want.data() + seek_frame * 2,
+		probe.size() * sizeof(float)) == 0, "PCM after seek matches sequential");
+	std::printf("[pcm-cache-test] seek+read 1s in %.2f ms\n", seek_ms);
+	check(seek_ms < 50.0, "seek is O(1), not a redecode");
+	second.close();
+
+	// 换曲/改调音 → key 变化 → 新缓存并淘汰旧文件，渲染结果与默认不同。
+	MidiConfig tuned = make_default_midi_config();
+	tuned.tuning.master_gain = 0.31;
+	Decoder third;
+	third.set_midi_config(tuned);
+	check(third.open(demo, &err), "tuned open");
+	check(third.prepare(&err), "tuned prepare");
+	check(third.using_pcm_cache(), "tuned cache enabled");
+	std::vector<float> tuned_pcm(48000 * 2);
+	check(third.read_stereo(tuned_pcm.data(), 48000) > 0, "tuned renders");
+	check(std::memcmp(tuned_pcm.data(), want.data(), tuned_pcm.size() * sizeof(float)) != 0,
+		"tuned PCM differs from default");
+	third.close();
+
+	std::printf("[pcm-cache-test] %s\n", ok ? "PASS" : "FAILED");
+	return ok ? 0 : 1;
+}
+
 int run_player(const std::vector<std::string>& args)
 {
 	bool smoke_test = false;
@@ -3482,6 +3592,7 @@ int run_player(const std::vector<std::string>& args)
 	bool midi_tune_test = false;
 	bool midi_algo_test = false;
 	bool midi_demo_test = false;
+	bool pcm_cache_test = false;
 	bool crash_test = false;
 	int smoke_frames = 120;
 	const char* audio_test_file = nullptr;
@@ -3514,6 +3625,8 @@ int run_player(const std::vector<std::string>& args)
 			midi_algo_test = true;
 		else if (arg == "--midi-demo-test" || arg == "--midi-ab-test")
 			midi_demo_test = true;
+		else if (arg == "--pcm-cache-test")
+			pcm_cache_test = true;
 		else if (arg == "--crash-test")
 			crash_test = true;
 		else if (arg == "--frames" && i + 1 < args.size())
@@ -3534,7 +3647,8 @@ int run_player(const std::vector<std::string>& args)
 	const bool console_test_mode =
 		smoke_test || store_test || dsp_test || crossfade_test ||
 		gapless_test || lyrics_test || spectrum_test || waveform_test ||
-		midi_test || midi_tune_test || midi_algo_test || midi_demo_test || crash_test;
+		midi_test || midi_tune_test || midi_algo_test || midi_demo_test ||
+		pcm_cache_test || crash_test;
 	ensure_console(console_test_mode);
 
 	if (crash_test)
@@ -3564,6 +3678,8 @@ int run_player(const std::vector<std::string>& args)
 		return run_midi_algo_test();
 	if (midi_demo_test)
 		return run_midi_demo_test();
+	if (pcm_cache_test)
+		return run_pcm_cache_test();
 	if (store_test)
 		return run_store_test();
 	if (dsp_test)

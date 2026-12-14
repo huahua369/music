@@ -3,6 +3,7 @@
 #include "Decoder.h"
 
 #include "audio/MidiFile.h"
+#include "audio/PcmCache.h"
 
 #include <algorithm>
 #include <cctype>
@@ -55,6 +56,7 @@
 #endif
 
 namespace music::audio {
+namespace fs = std::filesystem;
 namespace {
 
 constexpr std::size_t kPreviewOpusOpenBytes = 4 << 20;
@@ -260,13 +262,23 @@ Decoder::Decoder(Decoder&& other) noexcept
 	, sample_rate_(other.sample_rate_)
 	, channels_(other.channels_)
 	, total_frames_(other.total_frames_)
+	, start_trim_(other.start_trim_)
+	, end_trim_(other.end_trim_)
+	, total_raw_(other.total_raw_)
+	, raw_pos_(other.raw_pos_)
+	, trim_skip_(other.trim_skip_)
 	, scratch_(std::move(other.scratch_))
+	, midi_config_(other.midi_config_)
+	, pcm_cache_(std::move(other.pcm_cache_))
+	, pcm_cache_enabled_(other.pcm_cache_enabled_)
+	, source_path_(std::move(other.source_path_))
 {
 	other.kind_ = Kind::None;
 	other.file_ = nullptr;
 	other.sample_rate_ = 0;
 	other.channels_ = 0;
 	other.total_frames_ = 0;
+	other.pcm_cache_ = {};
 }
 
 Decoder& Decoder::operator=(Decoder&& other) noexcept
@@ -279,13 +291,23 @@ Decoder& Decoder::operator=(Decoder&& other) noexcept
 		sample_rate_ = other.sample_rate_;
 		channels_ = other.channels_;
 		total_frames_ = other.total_frames_;
+		start_trim_ = other.start_trim_;
+		end_trim_ = other.end_trim_;
+		total_raw_ = other.total_raw_;
+		raw_pos_ = other.raw_pos_;
+		trim_skip_ = other.trim_skip_;
 		scratch_ = std::move(other.scratch_);
+		midi_config_ = other.midi_config_;
+		pcm_cache_ = std::move(other.pcm_cache_);
+		pcm_cache_enabled_ = other.pcm_cache_enabled_;
+		source_path_ = std::move(other.source_path_);
 
 		other.kind_ = Kind::None;
 		other.file_ = nullptr;
 		other.sample_rate_ = 0;
 		other.channels_ = 0;
 		other.total_frames_ = 0;
+		other.pcm_cache_ = {};
 	}
 	return *this;
 }
@@ -309,19 +331,39 @@ bool Decoder::open_for_waveform(const std::filesystem::path& path, double durati
 
 bool Decoder::prepare(std::string* error)
 {
-	if (kind_ != Kind::Midi)
-		return true;
-	auto* midi = static_cast<MidiHandle*>(file_);
-	if (!midi)
+	if (kind_ == Kind::None)
 		return false;
-	if (midi->renderer && midi->renderer->is_open())
-		return true;
+	if (pcm_cache_.valid())
+		return true;   // 已建缓存（重复 prepare 幂等）
 
-	// MIDI 固定走算法合成；调音由 midi_config_ 决定。WAV/MP3 等不经过这里。
-	auto renderer = create_midi_renderer();
-	if (!renderer->open(midi->sequence, midi_config_, error))
-		return false;
-	midi->renderer = std::move(renderer);
+	// MIDI 先建算法渲染器：后台解码线程要用它渲染，不能推迟。
+	if (kind_ == Kind::Midi)
+	{
+		auto* midi = static_cast<MidiHandle*>(file_);
+		if (!midi)
+			return false;
+		if (!midi->renderer || !midi->renderer->is_open())
+		{
+			auto renderer = create_midi_renderer();
+			if (!renderer->open(midi->sequence, midi_config_, error))
+				return false;
+			midi->renderer = std::move(renderer);
+		}
+	}
+
+	// FLAC / MP3 / MIDI 走整曲 PCM 缓存；波形副本与缓存解码器自身不进这里。
+	// 其它格式（WAV 本身就是 PCM，OGG/Opus/MF 流式）保持原样。
+	if (pcm_cache_enabled_ && !source_path_.empty() && total_frames_ > 0 &&
+		(kind_ == Kind::Flac || kind_ == Kind::Mp3 || kind_ == Kind::Midi))
+	{
+		std::error_code ec;
+		const auto ftime = fs::last_write_time(source_path_, ec);
+		const std::uint64_t mtime = ec ? 0 : static_cast<std::uint64_t>(ftime.time_since_epoch().count());
+		const std::uint64_t size = static_cast<std::uint64_t>(fs::file_size(source_path_, ec));
+		pcm_cache_ = PcmCache::open(source_path_, size, mtime, sample_rate_, total_frames_,
+			kind_ == Kind::Midi, &midi_config_, error);
+		// 建缓存失败时 pcm_cache_ 无效，read_stereo/seek 自动走原流式路径。
+	}
 	return true;
 }
 
@@ -330,6 +372,7 @@ bool Decoder::open_impl(const std::filesystem::path& path, std::string* error, d
 	close();
 
 	const bool preview = preview_ms > 0.0;
+	source_path_ = preview ? std::filesystem::path{} : path;
 	const std::string ext = lower_extension(path);
 	if (ext.empty())
 	{
@@ -624,6 +667,10 @@ bool Decoder::open_mf(const std::filesystem::path& path, std::string* error)
 
 void Decoder::close()
 {
+	// 释放缓存游标。若这是最后一个持有者且曲目已切换，缓存文件随之删除。
+	pcm_cache_ = {};
+	source_path_.clear();
+
 	switch (kind_)
 	{
 	case Kind::Wav:
@@ -736,6 +783,10 @@ std::uint64_t Decoder::read_stereo(float* out, std::uint64_t frames)
 {
 	if (!is_open() || !out || frames == 0)
 		return 0;
+
+	// PCM 缓存命中：从内存映射读取，边解码边播（未就绪时等后台线程）。
+	if (pcm_cache_.valid())
+		return pcm_cache_.read(out, frames);
 
 	// MIDI：算法合成直接渲染交错 float32；未 prepare 时不产出声音。
 	if (kind_ == Kind::Midi)
@@ -931,6 +982,10 @@ bool Decoder::seek(std::uint64_t frame)
 		return false;
 	if (total_frames_ > 0 && frame > total_frames_)
 		frame = total_frames_;
+
+	// 缓存命中：seek 只是游标赋值，O(1)，不再重解码/重放事件。
+	if (pcm_cache_.valid())
+		return pcm_cache_.seek(frame);
 
 	switch (kind_)
 	{

@@ -101,6 +101,8 @@ add_executable(music
     "src/audio/AudioEngine.h"
     "src/audio/Decoder.cpp"
     "src/audio/Decoder.h"
+    "src/audio/PcmCache.cpp"
+    "src/audio/PcmCache.h"
     "src/audio/MidiFile.cpp"
     "src/audio/MidiFile.h"
     "src/audio/MidiBackend.cpp"
