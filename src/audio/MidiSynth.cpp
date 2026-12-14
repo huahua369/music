@@ -530,11 +530,12 @@ const char* midi_backend_name(MidiBackendKind kind)
 
 MidiBackendKind midi_backend_from_index(int index)
 {
-	if (index == 1)
-		return MidiBackendKind::Algorithm;
+	if (index == 0)
+		return MidiBackendKind::Auto;
 	if (index == 2)
 		return MidiBackendKind::FluidSynth;
-	return MidiBackendKind::Auto;
+	// 无法识别的值（含缺键与越界）一律回退到零依赖的算法合成。
+	return MidiBackendKind::Algorithm;
 }
 
 MidiConfig make_default_midi_config()

@@ -188,11 +188,17 @@ if(MUSIC_BUILD_TESTS)
 endif()
 
 # ---- 安装与 Windows x64 便携 ZIP（CPack）----
+# 发布策略：默认 MIDI 后端是自研算法合成，零运行时依赖，因此发布包只含
+# music.exe + 文档 + 许可证，不随包携带 midi-runtime（FluidSynth DLL、
+# libsndfile、default.sf3）。音色库后端仍保留为可选：用户在设置页显式选择
+# 且自备运行时即可用；不选择时不会加载任何 MIDI DLL。此举同时绕开 SF3 的
+# LGPL/MIT 合规与冷启动/seek 延迟门槛，MIDI 不再因音色库阻塞发行。
 install(TARGETS music RUNTIME DESTINATION .)
 install(FILES README.md LICENSE.txt DESTINATION . OPTIONAL)
 if(EXISTS "${MUSIC_SOURCE_DIR}/dist/LICENSES")
     install(DIRECTORY "${MUSIC_SOURCE_DIR}/dist/LICENSES" DESTINATION .)
 endif()
+# 故意不 install midi-runtime/：见上方策略说明。
 if(WIN32)
     set(CPACK_GENERATOR "ZIP")
     set(CPACK_PACKAGE_NAME "music")

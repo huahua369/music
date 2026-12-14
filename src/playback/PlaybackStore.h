@@ -215,7 +215,7 @@ private:
 	audio::EqSettings eq_;
 	CrossfadeSettings crossfade_;
 	audio::MidiTuningSettings midi_tuning_;
-	audio::MidiBackendKind midi_backend_ = audio::MidiBackendKind::Auto;
+	audio::MidiBackendKind midi_backend_ = audio::MidiBackendKind::Algorithm;
 	std::uint64_t next_id_ = 1;
 	int theme_index_ = 0;
 	bool reduce_animations_ = false;

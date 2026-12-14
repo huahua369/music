@@ -397,9 +397,10 @@ bool PlaybackStore::load()
 				midi_tuning_ = t;
 			}
 			// MIDI 渲染后端：顶层 "midi_backend"（0 自动 / 1 算法 / 2 音色库）。
-			// 缺键或越界时保持 Auto；算法后端无需任何运行时资产。
+			// 缺键时取新的默认算法合成；算法后端无需任何运行时资产。
+			// 已有的显式选择（含旧版写入的 0=自动）照旧尊重，不强制迁移。
 			midi_backend_ = audio::midi_backend_from_index(
-				get_or<int>(j, "midi_backend", 0));
+				get_or<int>(j, "midi_backend", 1));
 			}
 			else
 			{

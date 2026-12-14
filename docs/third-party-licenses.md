@@ -25,7 +25,7 @@ dumpbin -nologo -dependents out/bin/x64d/music.exe
 
 （`dumpbin` 在 `VC/Tools/MSVC/<ver>/bin/Hostx64/x64/` 下。若哪天出现 `SDL3.dll` / `tag.dll` 之类的非系统项，说明某个库退回动态链接，§5 的第二条就要执行。）
 
-> MIDI 运行时不走这条单 exe 路径：`libfluidsynth-3.dll`、`sndfile.dll` 与 `default.sf3` 放在独立的 `midi-runtime/`，由 `LoadLibrary` 加载，不进入 `music.exe` 的导入表。当前“单 exe”结论仅适用于不含 MIDI 的构建；MIDI 发布按 §9 附加动态 DLL 与通知。
+> MIDI 默认走自研算法合成，零运行时依赖，因此发布包维持纯单 exe（仅系统 DLL）。音色库后端为**可选**：`libfluidsynth-3.dll`、`sndfile.dll` 与 `default.sf3` 由用户自备、放在独立的 `midi-runtime/`，经 `LoadLibrary` 加载，不进入 `music.exe` 导入表；发布包**不随包携带**这些文件（见 §9）。
 
 ## 2. 依赖与许可证
 
@@ -117,21 +117,21 @@ dist/LICENSES-MANIFEST.txt     # 清单与生成时间
 - [ ] 「关于」或 README 里写上 §4 的 FreeType 致谢原文
 - [ ] 注明 TagLib 版本与源码地址（MPL 的源码可得性要求）
 - [ ] 确认没有改动过 TagLib 源码；如有，公开那部分修改
-- [ ] MIDI：`default.sf3` 与各 DLL 哈希、MuseScore_General 的 License/Sample Sources/VERSION、LGPL 源码或书面要约、可替换 DLL 说明齐全
-- [ ] MIDI：包内没有 Gervill、探针 EXE、测试夹具或本地 install 树
-- [ ] MIDI：缺 `libfluidsynth-3.dll` / `sndfile.dll` / `default.sf3` 时 WAV 仍可播，错架构 DLL 被拒绝
+- [x] MIDI：默认算法合成零运行时依赖，发布 ZIP 不含 `midi-runtime/`、Gervill、探针 EXE、测试夹具或本地 install 树（CPack 已固化）
+- [x] MIDI：无 `midi-runtime/` 时 MIDI 仍可播（从正式 ZIP 解压实测 `--audio-test demo.mid` 通过）；默认路径不存在错架构 DLL 问题
+- [ ] 可选音色库（用户自备运行时，不随包）：若分发该运行时，需备齐 `default.sf3` 与各 DLL 哈希、MuseScore_General 的 License/Sample Sources/VERSION、LGPL 源码或书面要约、可替换 DLL 说明——本包不触发
 - [x] 填好项目自身的 `LICENSE.txt`（已署名 `Copyright (c) 2026 hua`）
 
 ## 8. 已知缺口
 
 - 无。三份自有 LICENSE（主仓库、vgui、ovg）均已署名 `Copyright (c) 2026 hua`。
 - vcpkg 的 `share/<pkg>/vcpkg.spdx.json` 里 `licenseDeclared` 全是 `NOASSERTION`，本文的许可字段取自各 port 的 `vcpkg.json`，属于上游声明而非法律审查。
-- MIDI 的 Gervill 固定 SF2 权利链仍属合规判断而非法律意见；按 [MIDI 默认音色与发布合规](decisions/midi-default-bank.md) 暂不放行，正式发布前需复核。
+- MIDI 默认走自研算法合成，不含任何第三方音色库资产，**不阻塞发行**；仅当用户显式选择可选的「音色库」后端并自备 `midi-runtime/` 时，才涉及 Gervill 固定 SF2 权利链与 SF3/FluidSynth 合规（见 §9 与 [MIDI 默认音色与发布合规](decisions/midi-default-bank.md)）。该路径属用户自备，本包不随附。
 - 本机 `vulkan-loader`、`glslang`、`pkgconf` 的 port 未填 `license` 字段，表中按上游仓库的公开许可（Apache-2.0 / BSD-3-Clause / ISC）登记，正式对外发布前建议再核对一遍对应版本的 `COPYING`。
 
-## 9. MIDI 运行时（默认音色与动态 DLL）
+## 9. MIDI 运行时（可选音色库，不随包分发）
 
-默认音色、许可选择和延迟门槛见 [MIDI 默认音色与发布合规](decisions/midi-default-bank.md)。发布包在 `midi-runtime/` 内提供以下文件，`music.exe` 通过 `LoadLibrary` 加载，保持可替换：
+默认后端是自研算法合成，零运行时依赖，发布包**不含** `midi-runtime/`。以下文件仅供用户显式选择「音色库」后端时**自行准备**，放入 exe 同目录的 `midi-runtime/`；`music.exe` 通过 `LoadLibrary` 加载，保持可替换。默认路径不涉及这些资产，发行阻塞已解除；许可选择与延迟门槛的历史结论见 [MIDI 默认音色与发布合规](decisions/midi-default-bank.md)。
 
 | 组件 | 版本 / 文件 | SPDX | 合规要点 |
 | --- | --- | --- | --- |
@@ -142,6 +142,6 @@ dist/LICENSES-MANIFEST.txt     # 清单与生成时间
 | MSVC 运行库 | `msvcp140.dll`、`vcruntime140*.dll` | Microsoft 可再分发 | 按 Visual Studio 许可随包，保留通知 |
 | Gervill 固定 SF2 | 1,878,120 B | 生成器/Writer GPLv2-only + Classpath；导出资产权利链未闭合 | **不随包**；仅本机原型候选 |
 
-- 探针 EXE、测试 fixtures、本地 install 树和 Gervill 不得进入发布 ZIP。
-- FluidSynth 2.6.3 与 libsndfile 1.2.2 的对应源码（或书面要约）需与 DLL 同渠道可取；SF3 的 MIT 通知与 Sample Sources 随包。
+- 发布 ZIP 不含 `midi-runtime/`、Gervill、探针 EXE、测试 fixtures 与本地 install 树。
+- 若用户自行添加可选音色库运行时：FluidSynth 2.6.3 与 libsndfile 1.2.2 的对应源码（或书面要约）需与 DLL 同渠道可取；SF3 的 MIT 通知与 Sample Sources 须随该运行时一并提供。此为用户自备场景，不属于本发布包的分发义务。
 - 该运行时目录不改变现有 `music.exe` 的静态依赖表；`dumpbin -dependents` 仍应只有系统 DLL。

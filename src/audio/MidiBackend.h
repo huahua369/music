@@ -3,8 +3,8 @@
 // MIDI 渲染后端抽象：播放器只依赖这个接口，具体后端可以是自研算法合成
 // （零运行时依赖）或 FluidSynth + SF3（需要 midi-runtime 目录）。
 //
-// Auto 是默认选择：检测到完整运行时就用音色库，否则回退到算法合成，
-// 这样发布包即使不带 midi-runtime 也能播放 MIDI。
+// 算法合成是默认选择：零运行时依赖，发布包不携带 midi-runtime 也能播放
+// MIDI。Auto 仍保留为可选：检测到完整运行时就用音色库，否则回退算法合成。
 
 #include "audio/MidiFile.h"
 #include "audio/MidiTuning.h"
@@ -24,9 +24,9 @@ enum class MidiBackendKind : int {
 const char* midi_backend_name(MidiBackendKind kind);
 MidiBackendKind midi_backend_from_index(int index);
 
-// 渲染配置。默认 Auto + 16 族默认调音参数。
+// 渲染配置。默认算法合成 + 16 族默认调音参数。
 struct MidiConfig {
-	MidiBackendKind backend = MidiBackendKind::Auto;
+	MidiBackendKind backend = MidiBackendKind::Algorithm;
 	MidiTuningSettings tuning{};
 
 	MidiConfig() { tuning = make_default_tuning(); }

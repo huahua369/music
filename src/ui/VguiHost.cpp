@@ -1157,7 +1157,7 @@ struct Shell {
 	// midi_tuning 是工作副本，改动经 apply_midi_tuning 写回 store（内存）
 	// 并推送给播放引擎；控件指针随设置页重建，reset_ui_refs 统一置空。
 	music::audio::MidiTuningSettings midi_tuning;
-	music::audio::MidiBackendKind midi_backend = music::audio::MidiBackendKind::Auto;
+	music::audio::MidiBackendKind midi_backend = music::audio::MidiBackendKind::Algorithm;
 	vgui_widget* midi_backend_buttons[3] = {};
 	vgui_widget* midi_family_buttons[music::audio::kTimbreFamilyCount] = {};
 	vgui_widget* midi_scale_buttons[3] = {};

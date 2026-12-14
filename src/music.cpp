@@ -3088,14 +3088,15 @@ int run_midi_backend_test()
 	};
 
 	const MidiConfig defaults = make_default_midi_config();
-	check(defaults.backend == MidiBackendKind::Auto, "default backend is Auto");
+	check(defaults.backend == MidiBackendKind::Algorithm,
+		"default backend is algorithm synthesis");
 	check(std::string(midi_backend_name(MidiBackendKind::Algorithm)) == "算法合成",
 		"backend name roundtrip");
 	check(midi_backend_from_index(1) == MidiBackendKind::Algorithm &&
 		midi_backend_from_index(2) == MidiBackendKind::FluidSynth &&
 		midi_backend_from_index(0) == MidiBackendKind::Auto &&
-		midi_backend_from_index(99) == MidiBackendKind::Auto,
-		"backend index clamps to Auto");
+		midi_backend_from_index(99) == MidiBackendKind::Algorithm,
+		"backend index clamps to algorithm");
 
 	const fs::path dir = fs::absolute("out/midi-test");
 	std::error_code ec;
