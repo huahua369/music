@@ -350,7 +350,7 @@ FLAC / MP3 / MIDI 首次播放时由后台线程全速解码整曲，写入 `hz:
 - **seek O(1)**：缓存命中后只改游标，不再线性解码 MP3、也不再从头重放 MIDI 事件。
 - **优先解码播放头后方**：后台未解完时 `State::seek()` 把帧号写进 `priority_request`；worker 在块边界 exchange 后重新定位源解码器，先解 `[frame, total)`，再 `seek(0)` 补 `[0, frame)`。期间再次 seek 会重设起点，已完成区间保留；已解码量按合并区间统计，不会因重复解码虚增。worker 每次重定位源解码器都受益于 MIDI 渲染器的状态快照（见 5.3.1），把"重新合成到播放头"从整段前半曲压到一个快照间隔内。
 - **边解码边播**：后台领先播放位置，首播无需等整曲解完；失败时置 `failed`，读线程回退到独立流式 Decoder，缓存不成为播放阻塞点。
-- **UI 解码进度**：`Decoder::pcm_decode_ranges()` 把区间归一化到 0..1，`AudioEngine::Snapshot::decoded_ranges` 每帧带到 UI；进度条 `draw_waveform` 在轨道底部按区间画半透明矩形，后台推进时请求重绘。色带端点复用滑块的 `value → 滑钮中心` 映射，从 0 开始的区间补齐左侧 `knob_radius`，与播放进度填充长度一致。
+- **UI 解码进度**：`Decoder::pcm_decode_ranges()` 把区间归一化到 0..1，`AudioEngine::Snapshot::decoded_ranges` 每帧带到 UI；进度条 `draw_waveform` 在轨道底部按区间画半透明矩形，后台推进时请求重绘。色带端点按**控件整条宽度**映射（`x + fraction * w`），与灰色滑轨等长。曾复用滑块的 `value → 滑钮中心` 映射，两端各短一个 `knob_radius`，截图里色带比滑轨短一截；改为整宽映射后对齐。
 - **key**：源路径 + 文件大小 + 修改时间；MIDI 另含影响声音的调音字段（A4/律制/总音量/16 族 × 11 参数），改调音即失效。
 - **单曲槽位**：换曲时先析构无人播放的旧 `CacheFile`（unmap + join，必须在锁外、非 worker 线程），再删其文件；退出程序时保留最后一个缓存供重启命中。目录只解析一次——`SDL_GetBasePath/GetPrefPath` 非线程安全，后台线程与主线程并发调用会死锁。
 - 缓存目录：便携模式 `data/pcm-cache/`，否则 `playback.json` 同级的 `pcm-cache/`。
@@ -796,6 +796,12 @@ vulkan-memory-allocator、icu、harfbuzz[icu]、fontconfig、entt、clipper2
 > - **踩坑**：`set_text()` 的缓存若改成存译文，切页后控件已销毁时缓存比较失配会访问悬垂 widget，Debug UI 压力测试稳定崩溃；改回缓存存原文并与原文比较（文本不变就不碰控件）后修复。另一次 Release 偶发段错误源于 PlaybackStore 新增字段后增量构建的陈旧 obj（ABI 不一致），干净重建后消失。
 > - `MUSIC_I18N_TEST=1` + `--smoke-test` 断言词条表加载、中英切换、模板翻译、回退与持久化；双配置 10 项核心自测 + 四种冒烟（含 i18n 与 UI 压力）全绿。
 > - **v0.3.0 收尾**：语言名「中文」不进译文表，英文界面下仍保留原生写法；i18n 冒烟新增 `name=ok` 断言。版本号升至 0.3.0，随 i18n 功能一并发布。
+
+> **M4 第十六刀（2026-12-15）**：MIDI 状态快照 seek + 两处 UI 裁剪修正（commit `9601891`）。
+> - **状态快照 seek**：`AlgoMidiRenderer` 每 5 秒在渲染块末保存快照（`frame` / `event` / `released` / `channels[16]` / `voices[64]`，含相位与噪声种子），上限 512 个。`seek(target)` 取 `frame ≤ target` 的最近快照恢复，只补不到一个间隔的帧；未命中才从头。关键：seek 走 `reset_state()` 而非 `reset()`，避免回退一次就清掉后续区间已建立的快照；`update_tuning()` 作废全部快照。诊断 `snapshot_count()` / `last_seek_replayed_frames()`。实测 `onestop.mid`（247.9s / 12463 事件）中点 seek 从线性 19.6s 降到 0.49s，逐样本一致。新增 `--midi-seek-bench <路径>`。
+> - **进度条色带**：端点改按控件整条宽度 `x + fraction * w` 映射，与灰色滑轨等长；此前用滑钮中心范围两端各短一个 `knob_radius`。
+> - **描边按钮裁剪**：按钮行高统一 44px 并居中，给 34px 描边按钮的 1px 边框留裁剪余量；覆盖全站按钮行与桌面歌词配色色块行。
+> - Debug/Release 重建、12 项核心自测、库测试、四组冒烟全绿。
 
 ### M0：工程基础（2–3 天）
 
