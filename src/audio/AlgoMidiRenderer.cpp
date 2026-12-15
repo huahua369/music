@@ -21,6 +21,11 @@ constexpr double kPi = 3.14159265358979323846;
 constexpr std::uint64_t kBlockFrames = 1024;
 constexpr std::size_t kMaxVoices = 64;
 constexpr std::uint64_t kReleaseFadeFrames = 960;   // 曲末 20 ms 收尾
+// seek 用的渲染状态快照间隔：5 秒。跳转最多重放 5 秒合成，而不是从
+// 曲首重放到目标帧。间隔越大快照越省内存，但最坏跳转越慢。
+constexpr std::uint64_t kSnapshotIntervalFrames = 5 * kMidiSampleRate;
+// 超长曲子的快照上限：到顶后停止新增，已存快照仍可用于跳转。
+constexpr std::size_t kMaxSnapshots = 512;
 
 struct Noise {
 	std::uint32_t state = 0x9e3779b9u;
@@ -55,6 +60,16 @@ struct ChannelState {
 	int pan = 64;                     // CC10
 	bool sustain = false;             // CC64
 	int bend = 8192;                  // pitch bend 14-bit，中心 8192
+};
+
+// 一次 seek 恢复所需的全部可变状态。纯公式合成没有隐藏的外部流状态，
+// 保存这些字段即可从快照帧无损续算，结果与从头重放逐样本一致。
+struct Snapshot {
+	std::uint64_t frame = 0;
+	std::size_t event = 0;
+	bool released = false;
+	std::array<ChannelState, 16> channels{};
+	std::vector<Voice> voices;
 };
 
 TimbreFamily family_for(int channel, int program)
@@ -129,12 +144,20 @@ struct AlgoMidiRenderer::Impl {
 	std::array<ChannelState, 16> channels{};
 	std::vector<Voice> voices;
 
+	// 按 frame 升序记录的状态快照，供 seek 选最近的、不超过目标的那一帧。
+	// 只增不删（到上限后停止新增）；跨曲/调音变化时清空。
+	std::vector<Snapshot> snapshots;
+	std::uint64_t next_snapshot_frame = kSnapshotIntervalFrames;
+	std::uint64_t last_seek_replayed = 0;
+
 	std::uint64_t total() const
 	{
 		return sequence ? sequence->end_frame + kMidiTailFrames : 0;
 	}
 
-	void reset()
+	// 仅重置渲染状态，保留已存快照。seek 找不到可用快照时走这条路径，
+	// 避免回退一次就把后续区间已建立的快照全丢掉。
+	void reset_state()
 	{
 		frame = 0;
 		event = 0;
@@ -142,6 +165,49 @@ struct AlgoMidiRenderer::Impl {
 		channels = {};
 		voices.clear();
 		voices.resize(kMaxVoices);
+	}
+
+	// 打开新曲或调音变化时彻底重置，连同快照一起作废。
+	void reset()
+	{
+		reset_state();
+		snapshots.clear();
+		next_snapshot_frame = kSnapshotIntervalFrames;
+		last_seek_replayed = 0;
+	}
+
+	void capture_snapshot()
+	{
+		if (snapshots.size() >= kMaxSnapshots)
+			return;
+		Snapshot s;
+		s.frame = frame;
+		s.event = event;
+		s.released = released;
+		s.channels = channels;
+		s.voices = voices;   // Voice::phases 是 vector，深拷贝
+		snapshots.push_back(std::move(s));
+	}
+
+	void restore_snapshot(const Snapshot& s)
+	{
+		frame = s.frame;
+		event = s.event;
+		released = s.released;
+		channels = s.channels;
+		voices = s.voices;
+	}
+
+	// pull 以 kBlockFrames 为块推进，块末检查是否到达快照点。误差最多一个
+	// 块（约 21 ms），远小于快照间隔，且保证快照落在完整渲染的块边界上。
+	void maybe_snapshot()
+	{
+		if (frame < next_snapshot_frame)
+			return;
+		capture_snapshot();
+		do
+			next_snapshot_frame += kSnapshotIntervalFrames;
+		while (frame >= next_snapshot_frame);
 	}
 
 	Voice* find_voice(int channel, int note)
@@ -421,6 +487,7 @@ struct AlgoMidiRenderer::Impl {
 			render_voices(out + 2 * done, request);
 			done += request;
 			frame += request;
+			maybe_snapshot();
 		}
 		return done;
 	}
@@ -473,7 +540,23 @@ bool AlgoMidiRenderer::seek(std::uint64_t frame)
 	if (!impl_ || !impl_->sequence)
 		return false;
 	const std::uint64_t target = std::min(frame, impl_->total());
-	impl_->reset();                    // 纯公式合成：从头调度即可，无外部加载
+
+	// 取 frame <= target 的最后一个快照：命中时只重放目标前不到一个快照
+	// 间隔的帧；未命中（目标早于首快照）仍在曲首，退化为原来的从头重放。
+	// 注意这里不能调用 reset()——那会清掉后续区间已建立的快照。
+	const Snapshot* best = nullptr;
+	for (const auto& s : impl_->snapshots)
+	{
+		if (s.frame > target)
+			break;
+		best = &s;
+	}
+	if (best)
+		impl_->restore_snapshot(*best);
+	else
+		impl_->reset_state();
+
+	impl_->last_seek_replayed = 0;
 	std::array<float, 2 * kBlockFrames> discard{};
 	while (impl_->frame < target)
 	{
@@ -481,6 +564,7 @@ bool AlgoMidiRenderer::seek(std::uint64_t frame)
 			kBlockFrames);
 		if (impl_->pull(discard.data(), request) != request)
 			return false;
+		impl_->last_seek_replayed += request;
 	}
 	return true;
 }
@@ -491,6 +575,21 @@ void AlgoMidiRenderer::update_tuning(const MidiTuningSettings& tuning)
 		return;
 	impl_->config.tuning = tuning;
 	clamp_tuning(impl_->config.tuning);
+	// 快照中的 voice 相位/滤波状态是旧参数下推进的，调音后必须作废，
+	// 避免跨参数恢复导致同一份缓存出现两种声音。缓存 key 也随调音变化，
+	// 旧渲染器不会再被复用，这里只是双保险。
+	impl_->snapshots.clear();
+	impl_->next_snapshot_frame = impl_->frame + kSnapshotIntervalFrames;
+}
+
+std::size_t AlgoMidiRenderer::snapshot_count() const
+{
+	return impl_ ? impl_->snapshots.size() : 0;
+}
+
+std::uint64_t AlgoMidiRenderer::last_seek_replayed_frames() const
+{
+	return impl_ ? impl_->last_seek_replayed : 0;
 }
 
 } // namespace music::audio

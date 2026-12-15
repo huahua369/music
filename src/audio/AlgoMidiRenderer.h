@@ -30,6 +30,11 @@ public:
 	// 供设置页调参时热更新：只替换参数，保留已按下音的相位（下一批音生效）。
 	void update_tuning(const MidiTuningSettings& tuning);
 
+	// 诊断（测试/设置页用）：当前保留的状态快照数量，以及最近一次 seek
+	// 为定位目标帧实际重新合成的帧数。快照命中时后者不超过一个快照间隔。
+	std::size_t snapshot_count() const;
+	std::uint64_t last_seek_replayed_frames() const;
+
 private:
 	struct Impl;
 	std::unique_ptr<Impl> impl_;

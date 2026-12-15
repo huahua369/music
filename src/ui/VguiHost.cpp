@@ -4287,7 +4287,7 @@ void build_songs(Shell& shell)
 		vgui_widget* row = vgui_widget_add(c, VGUI_PANEL, nullptr);
 		vgui_widget_set_layout(row, VGUI_LAYOUT_ROW);
 		vgui_widget_set_align_items(row, VGUI_ALIGN_CENTER);
-		vgui_widget_set_size(row, 0.0f, 38.0f);
+		vgui_widget_set_size(row, 0.0f, 44.0f);
 		vgui_widget_set_gap(row, 10.0f);
 		make_flat(row);
 		vgui_widget* search = vgui_widget_add(row, VGUI_EDIT, nullptr);
@@ -4405,7 +4405,7 @@ void build_album_detail(Shell& shell)
 	vgui_widget* head = vgui_widget_add(c, VGUI_PANEL, nullptr);
 	vgui_widget_set_layout(head, VGUI_LAYOUT_ROW);
 	vgui_widget_set_align_items(head, VGUI_ALIGN_CENTER);
-	vgui_widget_set_size(head, 0.0f, 36.0f);
+	vgui_widget_set_size(head, 0.0f, 44.0f);
 	vgui_widget_set_gap(head, 12.0f);
 	vgui_widget* back = add_outlined_button(head, "← 返回专辑", on_album_back, &shell);
 	vgui_widget_set_size(back, 120.0f, 32.0f);
@@ -4508,7 +4508,7 @@ void build_albums(Shell& shell)
 	vgui_widget* bar = vgui_widget_add(c, VGUI_PANEL, nullptr);
 	vgui_widget_set_layout(bar, VGUI_LAYOUT_ROW);
 	vgui_widget_set_align_items(bar, VGUI_ALIGN_CENTER);
-	vgui_widget_set_size(bar, 0.0f, 34.0f);
+	vgui_widget_set_size(bar, 0.0f, 44.0f);
 	vgui_widget_set_gap(bar, 12.0f);
 	vgui_widget_set_background(bar, kTransparent);
 	vgui_widget* hint = add_label(bar, head.c_str(), 12.0f, kMuted);
@@ -5024,7 +5024,7 @@ void build_playlists(Shell& shell)
 	vgui_widget* tools = vgui_widget_add(c, VGUI_PANEL, nullptr);
 	vgui_widget_set_layout(tools, VGUI_LAYOUT_ROW);
 	vgui_widget_set_align_items(tools, VGUI_ALIGN_CENTER);
-	vgui_widget_set_size(tools, 0.0f, 36.0f);
+	vgui_widget_set_size(tools, 0.0f, 44.0f);
 	vgui_widget_set_gap(tools, 8.0f);
 	make_flat(tools);
 	add_outlined_button(tools, "新建歌单", on_playlist_tool,
@@ -5093,7 +5093,7 @@ void build_playlists(Shell& shell)
 	vgui_widget* detail_head = vgui_widget_add(right, VGUI_PANEL, nullptr);
 	vgui_widget_set_layout(detail_head, VGUI_LAYOUT_ROW);
 	vgui_widget_set_align_items(detail_head, VGUI_ALIGN_CENTER);
-	vgui_widget_set_size(detail_head, 0.0f, 30.0f);
+	vgui_widget_set_size(detail_head, 0.0f, 44.0f);
 	vgui_widget_set_gap(detail_head, 8.0f);
 	make_flat(detail_head);
 	shell.playlist_name = add_label(detail_head, "歌单详情", 18.0f, kText);
@@ -5143,7 +5143,7 @@ void build_queue(Shell& shell)
 	vgui_widget* queue_header = vgui_widget_add(queue_panel, VGUI_PANEL, nullptr);
 	vgui_widget_set_layout(queue_header, VGUI_LAYOUT_ROW);
 	vgui_widget_set_align_items(queue_header, VGUI_ALIGN_CENTER);
-	vgui_widget_set_size(queue_header, 0.0f, 36.0f);
+	vgui_widget_set_size(queue_header, 0.0f, 44.0f);
 	vgui_widget_set_gap(queue_header, 10.0f);
 	add_label(queue_header, "当前播放队列", 16.0f, kText);
 	shell.queue_count = add_label(queue_header, "0 首", 12.0f, kMuted);
@@ -5649,7 +5649,7 @@ void build_eq_dialog(Shell& shell)
 	vgui_widget_set_layout(presets, VGUI_LAYOUT_ROW);
 	vgui_widget_set_align_items(presets, VGUI_ALIGN_CENTER);
 	vgui_widget_set_gap(presets, 6.0f);
-	vgui_widget_set_size(presets, 0.0f, 34.0f);
+	vgui_widget_set_size(presets, 0.0f, 44.0f);
 	make_flat(presets);
 	for (const auto& preset : kEqPresets)
 	{
@@ -5684,7 +5684,9 @@ void build_eq_dialog(Shell& shell)
 	vgui_widget* footer = vgui_widget_add(panel, VGUI_PANEL, nullptr);
 	vgui_widget_set_layout(footer, VGUI_LAYOUT_ROW);
 	vgui_widget_set_justify(footer, VGUI_JUSTIFY_END);
-	vgui_widget_set_size(footer, 0.0f, 34.0f);
+	vgui_widget_set_align_items(footer, VGUI_ALIGN_CENTER);
+	// 与描边按钮留出上下各 5px，避免 1px 边框被父面板裁剪。
+	vgui_widget_set_size(footer, 0.0f, 44.0f);
 	make_flat(footer);
 	add_outlined_button(footer, "关闭", on_eq_dialog_close, &shell);
 	refresh_eq_dialog(shell);
@@ -6308,7 +6310,7 @@ vgui_widget* add_desktop_lyrics_color_row(vgui_widget* card, Shell& shell,
 	vgui_widget_set_layout(header, VGUI_LAYOUT_ROW);
 	vgui_widget_set_align_items(header, VGUI_ALIGN_CENTER);
 	vgui_widget_set_justify(header, VGUI_JUSTIFY_SPACE_BETWEEN);
-	vgui_widget_set_size(header, 0.0f, 26.0f);
+	vgui_widget_set_size(header, 0.0f, 44.0f);
 	make_flat(header);
 	add_label(header, title, 13.0f, kText);
 
@@ -6316,7 +6318,7 @@ vgui_widget* add_desktop_lyrics_color_row(vgui_widget* card, Shell& shell,
 	vgui_widget_set_layout(right, VGUI_LAYOUT_ROW);
 	vgui_widget_set_align_items(right, VGUI_ALIGN_CENTER);
 	vgui_widget_set_gap(right, 8.0f);
-	vgui_widget_set_size(right, 0.0f, 22.0f);
+	vgui_widget_set_size(right, 0.0f, 32.0f);
 	make_flat(right);
 	row_ptr->swatch = vgui_widget_add(right, VGUI_PANEL, nullptr);
 	vgui_widget_set_size(row_ptr->swatch, 72.0f, 22.0f);
@@ -6751,7 +6753,7 @@ void build_settings(Shell& shell)
 			vgui_widget* row = vgui_widget_add(lib, VGUI_PANEL, nullptr);
 			vgui_widget_set_layout(row, VGUI_LAYOUT_ROW);
 			vgui_widget_set_align_items(row, VGUI_ALIGN_CENTER);
-			vgui_widget_set_size(row, 0.0f, 30.0f);
+			vgui_widget_set_size(row, 0.0f, 44.0f);
 			vgui_widget_set_gap(row, 10.0f);
 			make_flat(row);
 			vgui_widget* name = add_label(row, folder.c_str(), 12.0f, kMuted);
@@ -6825,7 +6827,7 @@ void build_settings(Shell& shell)
 		vgui_widget_set_layout(theme_row, VGUI_LAYOUT_ROW);
 		vgui_widget_set_align_items(theme_row, VGUI_ALIGN_CENTER);
 		vgui_widget_set_gap(theme_row, 8.0f);
-		vgui_widget_set_size(theme_row, 0.0f, 34.0f);
+		vgui_widget_set_size(theme_row, 0.0f, 44.0f);
 		make_flat(theme_row);
 		for (int i = 0; i < kThemeCount; ++i)
 		{
@@ -6849,7 +6851,7 @@ void build_settings(Shell& shell)
 		vgui_widget_set_layout(lang_row, VGUI_LAYOUT_ROW);
 		vgui_widget_set_align_items(lang_row, VGUI_ALIGN_CENTER);
 		vgui_widget_set_gap(lang_row, 8.0f);
-		vgui_widget_set_size(lang_row, 0.0f, 34.0f);
+		vgui_widget_set_size(lang_row, 0.0f, 44.0f);
 		make_flat(lang_row);
 		const bool zh = music::i18n::current() == music::i18n::Language::Chinese;
 		for (int i = 0; i < 2; ++i)
@@ -6930,7 +6932,9 @@ void build_settings(Shell& shell)
 	vgui_widget* reset_row = vgui_widget_add(dl, VGUI_PANEL, nullptr);
 	vgui_widget_set_layout(reset_row, VGUI_LAYOUT_ROW);
 	vgui_widget_set_justify(reset_row, VGUI_JUSTIFY_END);
-	vgui_widget_set_size(reset_row, 0.0f, 34.0f);
+	vgui_widget_set_align_items(reset_row, VGUI_ALIGN_CENTER);
+	// 与 MIDI/EQ 按钮行同理：给 1px 描边留出裁剪余量。
+	vgui_widget_set_size(reset_row, 0.0f, 44.0f);
 	make_flat(reset_row);
 	add_outlined_button(reset_row, "恢复默认颜色",
 		on_desktop_lyrics_reset_colors, &shell);
@@ -6975,7 +6979,7 @@ void build_settings(Shell& shell)
 	vgui_widget* sleeprow = vgui_widget_add(playback, VGUI_PANEL, nullptr);
 	vgui_widget_set_layout(sleeprow, VGUI_LAYOUT_ROW);
 	vgui_widget_set_align_items(sleeprow, VGUI_ALIGN_CENTER);
-	vgui_widget_set_size(sleeprow, 0.0f, 32.0f);
+	vgui_widget_set_size(sleeprow, 0.0f, 44.0f);
 	vgui_widget_set_gap(sleeprow, 8.0f);
 	make_flat(sleeprow);
 	add_label(sleeprow, "时长", 12.0f, kMuted);
@@ -6997,7 +7001,7 @@ void build_settings(Shell& shell)
 	vgui_widget_set_layout(eq_open_row, VGUI_LAYOUT_ROW);
 	vgui_widget_set_align_items(eq_open_row, VGUI_ALIGN_CENTER);
 	vgui_widget_set_justify(eq_open_row, VGUI_JUSTIFY_END);
-	vgui_widget_set_size(eq_open_row, 0.0f, 34.0f);
+	vgui_widget_set_size(eq_open_row, 0.0f, 44.0f);
 	make_flat(eq_open_row);
 	add_outlined_button(eq_open_row, "打开均衡器…", on_eq_launcher_click,
 		&shell);
@@ -7016,7 +7020,7 @@ void build_settings(Shell& shell)
 			vgui_widget_set_layout(r, VGUI_LAYOUT_ROW);
 			vgui_widget_set_align_items(r, VGUI_ALIGN_CENTER);
 			vgui_widget_set_gap(r, 6.0f);
-			vgui_widget_set_size(r, 0.0f, 34.0f);
+			vgui_widget_set_size(r, 0.0f, 44.0f);
 			make_flat(r);
 			for (int col = 0; col < 8; ++col)
 			{
@@ -7035,7 +7039,7 @@ void build_settings(Shell& shell)
 			vgui_widget_set_layout(r, VGUI_LAYOUT_ROW);
 			vgui_widget_set_align_items(r, VGUI_ALIGN_CENTER);
 			vgui_widget_set_gap(r, 8.0f);
-			vgui_widget_set_size(r, 0.0f, 34.0f);
+			vgui_widget_set_size(r, 0.0f, 44.0f);
 			make_flat(r);
 			add_label(r, "律制", 13.0f, kText);
 			for (int i = 0; i < 3; ++i)
@@ -7120,8 +7124,10 @@ void build_settings(Shell& shell)
 		vgui_widget* buttons = vgui_widget_add(mc, VGUI_PANEL, nullptr);
 		vgui_widget_set_layout(buttons, VGUI_LAYOUT_ROW);
 		vgui_widget_set_justify(buttons, VGUI_JUSTIFY_END);
+		vgui_widget_set_align_items(buttons, VGUI_ALIGN_CENTER);
 		vgui_widget_set_gap(buttons, 8.0f);
-		vgui_widget_set_size(buttons, 0.0f, 36.0f);
+		// 按钮自身高 34，行高必须留出描边/抗锯齿余量，否则底边会被父面板裁掉。
+		vgui_widget_set_size(buttons, 0.0f, 44.0f);
 		make_flat(buttons);
 		add_outlined_button(buttons, "生成试听 WAV",
 			on_midi_preview_click, &shell);
@@ -7366,12 +7372,12 @@ void draw_waveform(vgui_widget*, ovg_ctx_cb* cb, rvg_t* vg,
 	{
 		const float band_h = std::max(2.0f, 2.0f * scale);
 		const float band_y = y + h - band_h;
-		// 必须复用 vgui_draw_slider 的 value→x 映射：填充从控件左边缘起，
-		// 到滑钮中心结束；滑钮中心的可动范围两端各内缩 knob_radius。
-		// 之前色带从 x+inset 起画，比播放填充左端少了一个滑钮半径。
-		const auto knob_x = [&](double fraction)
+		// 色带要跟整条滑轨等长（滑轨两端各留一个 knob_radius 给滑钮），
+		// 所以按控件宽度映射，而不是滑钮中心的可动范围：后者两端各短一个
+		// knob_radius，截图中解码色带就比灰色滑轨短了一截。
+		const auto band_x = [&](double fraction)
 		{
-			return x + inset + static_cast<float>(fraction) * span;
+			return x + static_cast<float>(fraction) * w;
 		};
 		cb->new_path(vg);
 		for (const auto& r : shell.decode_ranges)
@@ -7380,10 +7386,8 @@ void draw_waveform(vgui_widget*, ovg_ctx_cb* cb, rvg_t* vg,
 			const double b = std::clamp(r.second, 0.0, 1.0);
 			if (b <= a)
 				continue;
-			// 只有从 0 开始的区间才补齐左侧内缩，和滑块 0 位置的填充对齐；
-			// 跳转后的后续区间仍从各自的滑钮中心起画，避免误标已解码范围。
-			const float begin_x = a <= 0.0 ? x : knob_x(a);
-			const float end_x = knob_x(b);
+			const float begin_x = band_x(a);
+			const float end_x = band_x(b);
 			cb->rectangle(vg, begin_x, band_y, end_x - begin_x, band_h);
 		}
 		cb->set_source_rgba(vg, ((kAccent >> 16) & 0xFF) / 255.0f,

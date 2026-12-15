@@ -3335,8 +3335,141 @@ int run_midi_algo_test()
 		decoder.close();
 	}
 
+	// 状态快照 seek：跨多个快照间隔后仍与线性渲染逐样本一致，且 seek
+	// 只重放目标前不到一个快照间隔的帧，不再从曲首重放整段。
+	{
+		MidiSequence long_seq;
+		long_seq.end_frame = 12 * kMidiSampleRate;   // 12 秒，跨 2 个快照点
+		long_seq.title = "snapshot fixture";
+		for (int s = 0; s < 12; ++s)
+		{
+			const std::uint64_t f = static_cast<std::uint64_t>(s) * kMidiSampleRate;
+			const auto note = static_cast<std::uint8_t>(60 + (s % 5));
+			long_seq.events.push_back({ f, 0x90, note, 100 });
+			long_seq.events.push_back({ f + kMidiSampleRate / 2, 0x80, note, 0 });
+		}
+		long_seq.events.push_back({ long_seq.end_frame, 0xff, 0x2f, 0x00 });
+
+		auto renderer = create_midi_renderer();
+		auto* algo = static_cast<AlgoMidiRenderer*>(renderer.get());
+		check(renderer->open(long_seq, make_default_midi_config(), nullptr),
+			"snapshot fixture opens");
+		std::vector<float> head(2 * 11 * kMidiSampleRate, 0.0f);
+		check(renderer->read(head.data(), 11 * kMidiSampleRate) == 11 * kMidiSampleRate,
+			"snapshot fixture renders past two intervals");
+		check(algo->snapshot_count() >= 2, "state snapshots recorded");
+
+		const std::uint64_t target = 8 * kMidiSampleRate + kMidiSampleRate / 2;
+		check(renderer->seek(target), "snapshot seek hits target");
+		check(algo->last_seek_replayed_frames() <= 5 * kMidiSampleRate,
+			"snapshot seek replays at most one interval");
+		std::vector<float> from_seek(2 * kMidiSampleRate, 0.0f);
+		check(renderer->read(from_seek.data(), kMidiSampleRate) == kMidiSampleRate,
+			"snapshot seek renders after target");
+		const std::size_t off = 2 * static_cast<std::size_t>(target);
+		bool same = true;
+		for (std::size_t i = 0; i < from_seek.size(); ++i)
+		{
+			if (head[off + i] != from_seek[i]) { same = false; break; }
+		}
+		check(same, "snapshot seek is sample-identical to linear render");
+		std::printf("[midi-algo-test] snapshots=%zu seek_replayed=%llu\n",
+			algo->snapshot_count(),
+			static_cast<unsigned long long>(algo->last_seek_replayed_frames()));
+		renderer->close();
+	}
+
 	std::printf("[midi-algo-test] %s\n", ok ? "ok" : "FAILED");
 	return ok ? 0 : 1;
+}
+
+// 诊断：实测任意 MIDI 的中段 seek，输出快照数与重放帧数。
+int run_midi_seek_bench(const char* path_utf8)
+{
+	namespace fs = std::filesystem;
+	using namespace music::audio;
+	const fs::path path = music::library::path_from_utf8(path_utf8);
+	std::error_code ec;
+	if (!fs::is_regular_file(path, ec))
+	{
+		std::printf("[midi-seek-bench] file not found: %s\n", path_utf8);
+		return 1;
+	}
+	MidiSequence seq;
+	try
+	{
+		seq = read_midi_file(path);
+	}
+	catch (const MidiError& e)
+	{
+		std::printf("[midi-seek-bench] parse failed: %s\n", e.what());
+		return 1;
+	}
+	if (seq.events.empty() || seq.end_frame == 0)
+	{
+		std::printf("[midi-seek-bench] empty MIDI\n");
+		return 1;
+	}
+	auto renderer = create_midi_renderer();
+	auto* algo = static_cast<AlgoMidiRenderer*>(renderer.get());
+	if (!renderer->open(seq, make_default_midi_config(), nullptr))
+	{
+		std::printf("[midi-seek-bench] open failed\n");
+		return 1;
+	}
+	const std::uint64_t total = renderer->total_frames();
+	const std::uint64_t target = total / 2;
+	std::printf("[midi-seek-bench] events=%zu total=%llu (%.1fs) target=%llu (%.1fs)\n",
+		seq.events.size(),
+		static_cast<unsigned long long>(total), static_cast<double>(total) / kMidiSampleRate,
+		static_cast<unsigned long long>(target), static_cast<double>(target) / kMidiSampleRate);
+
+	std::vector<float> discard(2 * 4096);
+	std::vector<float> linear_tail(2 * 4096, 0.0f);
+	const auto t0 = std::chrono::steady_clock::now();
+	std::uint64_t pos = 0;
+	while (pos < target)
+	{
+		const auto want = std::min<std::uint64_t>(4096, target - pos);
+		if (renderer->read(discard.data(), want) != want)
+			break;
+		pos += want;
+	}
+	const auto t1 = std::chrono::steady_clock::now();
+	// 对照样本：线性渲染在 target 之后的一块，seek 后应逐样本复现。
+	const std::uint64_t tail_frames = renderer->read(linear_tail.data(), 4096);
+	const auto t1b = std::chrono::steady_clock::now();
+	if (!renderer->seek(target))
+	{
+		std::printf("[midi-seek-bench] seek failed\n");
+		return 1;
+	}
+	const auto t2 = std::chrono::steady_clock::now();
+	const std::uint64_t replayed = algo->last_seek_replayed_frames();
+	const std::uint64_t got = renderer->read(discard.data(), 4096);
+	if (got == 0)
+	{
+		std::printf("[midi-seek-bench] read after seek failed\n");
+		return 1;
+	}
+	const auto t3 = std::chrono::steady_clock::now();
+	const std::size_t cmp = 2 * static_cast<std::size_t>(
+		std::min<std::uint64_t>(got, tail_frames));
+	const bool identical = std::memcmp(discard.data(), linear_tail.data(),
+		cmp * sizeof(float)) == 0;
+	std::printf("[midi-seek-bench] sample_identical=%s\n",
+		identical ? "yes" : "NO");
+	const auto ms = [](auto a, auto b) {
+		return std::chrono::duration<double, std::milli>(b - a).count();
+	};
+	std::printf("[midi-seek-bench] linear_to_target=%.1fms seek=%.3fms read_after=%.3fms\n",
+		ms(t0, t1), ms(t1b, t2), ms(t2, t3));
+	std::printf("[midi-seek-bench] snapshots=%zu replayed=%llu (%.2fs) target_frames=%llu\n",
+		algo->snapshot_count(), static_cast<unsigned long long>(replayed),
+		static_cast<double>(replayed) / kMidiSampleRate,
+		static_cast<unsigned long long>(target));
+	renderer->close();
+	return 0;
 }
 
 // 算法试听素材：一段 4 小节 C-G-Am-F 的多声部示范 MIDI（钢琴旋律 +
@@ -3739,6 +3872,7 @@ int run_player(const std::vector<std::string>& args)
 	const char* exit_stress_file = nullptr;
 	const char* open_file = nullptr;
 	const char* library_test_dir = nullptr;
+	const char* midi_seek_bench_file = nullptr;
 	for (std::size_t i = 1; i < args.size(); ++i)
 	{
 		const std::string& arg = args[i];
@@ -3778,6 +3912,8 @@ int run_player(const std::vector<std::string>& args)
 			exit_stress_file = args[++i].c_str();
 		else if (arg == "--library-test" && i + 1 < args.size())
 			library_test_dir = args[++i].c_str();
+		else if (arg == "--midi-seek-bench" && i + 1 < args.size())
+			midi_seek_bench_file = args[++i].c_str();
 		else if (arg == "--open" && i + 1 < args.size())
 			open_file = args[++i].c_str();
 	}
@@ -3791,7 +3927,8 @@ int run_player(const std::vector<std::string>& args)
 		smoke_test || store_test || dsp_test || crossfade_test ||
 		gapless_test || lyrics_test || spectrum_test || waveform_test ||
 		midi_test || midi_tune_test || midi_algo_test || midi_demo_test ||
-		pcm_cache_test || crash_test || exit_stress_file != nullptr;
+		pcm_cache_test || crash_test || exit_stress_file != nullptr ||
+		midi_seek_bench_file != nullptr;
 	ensure_console(console_test_mode);
 
 	if (crash_test)
@@ -3829,6 +3966,8 @@ int run_player(const std::vector<std::string>& args)
 		return run_dsp_test();
 	if (library_test_dir)
 		return run_library_test(library_test_dir);
+	if (midi_seek_bench_file)
+		return run_midi_seek_bench(midi_seek_bench_file);
 
 	const int sdl_version = SDL_GetVersion();
 	std::printf("music player bootstrap\n");

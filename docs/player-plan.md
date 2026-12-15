@@ -335,9 +335,11 @@
 
 算法合成是 MIDI 唯一渲染后端，音色库路径已从代码与原型工具中整体移除。`MidiBackend.h` 定义 `IMidiRenderer`（open/read/seek/total_frames/close）与 `MidiConfig { tuning }`，`AlgoMidiRenderer` 是唯一实现，由 `create_midi_renderer()` 创建；没有动态加载、`LoadLibrary`、`midi-runtime/` 或任何音色文件。配置链路为 UI → `PlaybackStore`（`midi_tuning`）→ `AudioEngine::set_midi_config` → worker 线程在每处 `Decoder::prepare()` 前下发。旧配置的 `midi_backend` 键读取时忽略、保存时移除。
 
-算法按 GM program/8 映射 16 族（通道 10 为鼓组），每音一个 voice 保存相位/起始帧/抬键帧/力度，渲染时叠加谐波、套 ADSR 与一阶低通，曲末统一淡出；seek 从头重放事件，纯公式合成没有音色加载，任意方向跳转成本只与事件/帧数相关。`AlgoMidiRenderer::update_tuning` 支持调参热更新。`MidiTuning` 定义 16 族 × 11 项音色参数与 A4/律制/总音量，`AlgoSynth` 保留纯函数式试听 WAV 渲染。当前每族可配组合约 10^22.4 种。
+算法按 GM program/8 映射 16 族（通道 10 为鼓组），每音一个 voice 保存相位/起始帧/抬键帧/力度，渲染时叠加谐波、套 ADSR 与一阶低通，曲末统一淡出；纯公式合成没有音色加载。`AlgoMidiRenderer::update_tuning` 支持调参热更新。
 
-自测 `--midi-tune-test` 覆盖参数边界、律制差异、渲染确定性、族间/参数间音频差异、JSON 往返和 16 个 WAV 产物；`--midi-algo-test` 覆盖真实 SMF 渲染、seek 逐样本一致、调音改变声音、Decoder 全程无外部依赖。`--midi-demo-test` 用 4 小节多声部示范 MIDI 生成 `out/midi-demo/demo.mid` 与 `algorithm.wav`（归一化到 -1 dBFS）。旧标志 `--midi-backend-test` / `--midi-ab-test` 保留为兼容别名。
+**状态快照 seek（2026-12-15）**：早先 MIDI seek 一律 `reset()` 后从头 `pull()` 丢弃 `[0, target)`，缓存未写满时跳到 4 分钟曲子的中点要重放两分钟合成（实测约 26 秒）。现在渲染器每 5 秒（`kSnapshotIntervalFrames = 5 × 48000`）在块末记录一次快照，保存 `frame / event / released / channels[16] / voices[64]`，voice 的相位与噪声种子随快照深拷贝。seek 取 `frame ≤ target` 的最后一个快照恢复，只补目标前不到一个间隔的帧；未命中（目标早于首快照）才退化成从头。注意 seek 必须走 `reset_state()` 而非 `reset()`——后者会清空后续区间已建立的快照，导致连续跳转反复从头。快照只增不删、上限 512；`update_tuning()` 清空快照并把下个记录点设为当前帧 + 间隔。诊断接口 `snapshot_count()` / `last_seek_replayed_frames()` 供自测断言。实测 `E:\midi\onestop.mid`（247.9 秒 / 12463 事件）中点 seek：线性渲染 26.8 秒 → 快照 seek 0.73 秒（重放 189862 帧 / 3.96 秒），`sample_identical=yes`。`MidiTuning` 定义 16 族 × 11 项音色参数与 A4/律制/总音量，`AlgoSynth` 保留纯函数式试听 WAV 渲染。当前每族可配组合约 10^22.4 种。
+
+自测 `--midi-tune-test` 覆盖参数边界、律制差异、渲染确定性、族间/参数间音频差异、JSON 往返和 16 个 WAV 产物；`--midi-algo-test` 覆盖真实 SMF 渲染、seek 逐样本一致、调音改变声音、Decoder 全程无外部依赖，并新增跨两个快照间隔的长 MIDI 断言（快照数 ≥ 2、seek 重放 ≤ 一个间隔、与线性渲染逐样本相同）。`--midi-seek-bench <路径>` 实测任意 MIDI 的中段 seek 耗时、重放帧数与逐样本一致性。`--midi-demo-test` 用 4 小节多声部示范 MIDI 生成 `out/midi-demo/demo.mid` 与 `algorithm.wav`（归一化到 -1 dBFS）。旧标志 `--midi-backend-test` / `--midi-ab-test` 保留为兼容别名。
 
 **发行决策（2026-12-14）**：用户 A/B 试听后确认算法音色可接受，音色库代码随即移除。发布包只有 exe + 文档 + 许可证，不再有可选后端、自备运行时、SF3 SHA-256 或 Gervill 权利链问题；MIDI 发行阻塞解除。算法音色是公式合成，听感偏电子，钢琴独奏类会明显区别于采样——这是已接受的取舍。缓存接入后产品侧的冷首播与任意 seek 延迟已由整曲 PCM 缓存解决，不再有外部音色加载路径。
 
@@ -346,7 +348,7 @@
 FLAC / MP3 / MIDI 首次播放时由后台线程全速解码整曲，写入 `hz::mfile_t` 内存映射的缓存文件；播放线程只读映射。`PcmCache::State` 是每 Decoder 一份的游标，`CacheFile`（映射 + 解码线程）按 key 共享，后台解码器关闭自身缓存避免递归。header 64 字节记录 magic/版本/采样率/总帧数/`written`/key，数据区为交错 float32 立体声；`written` 仅在整曲写满时置 `total_frames` 供跨进程探测，播放读取改由 `ranges`（已合并的有序帧区间，mu 保护）判定，未就绪时等条件变量。
 
 - **seek O(1)**：缓存命中后只改游标，不再线性解码 MP3、也不再从头重放 MIDI 事件。
-- **优先解码播放头后方**：后台未解完时 `State::seek()` 把帧号写进 `priority_request`；worker 在块边界 exchange 后重新定位源解码器，先解 `[frame, total)`，再 `seek(0)` 补 `[0, frame)`。期间再次 seek 会重设起点，已完成区间保留；已解码量按合并区间统计，不会因重复解码虚增。
+- **优先解码播放头后方**：后台未解完时 `State::seek()` 把帧号写进 `priority_request`；worker 在块边界 exchange 后重新定位源解码器，先解 `[frame, total)`，再 `seek(0)` 补 `[0, frame)`。期间再次 seek 会重设起点，已完成区间保留；已解码量按合并区间统计，不会因重复解码虚增。worker 每次重定位源解码器都受益于 MIDI 渲染器的状态快照（见 5.3.1），把"重新合成到播放头"从整段前半曲压到一个快照间隔内。
 - **边解码边播**：后台领先播放位置，首播无需等整曲解完；失败时置 `failed`，读线程回退到独立流式 Decoder，缓存不成为播放阻塞点。
 - **UI 解码进度**：`Decoder::pcm_decode_ranges()` 把区间归一化到 0..1，`AudioEngine::Snapshot::decoded_ranges` 每帧带到 UI；进度条 `draw_waveform` 在轨道底部按区间画半透明矩形，后台推进时请求重绘。色带端点复用滑块的 `value → 滑钮中心` 映射，从 0 开始的区间补齐左侧 `knob_radius`，与播放进度填充长度一致。
 - **key**：源路径 + 文件大小 + 修改时间；MIDI 另含影响声音的调音字段（A4/律制/总音量/16 族 × 11 参数），改调音即失效。
