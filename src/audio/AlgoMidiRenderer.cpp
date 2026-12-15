@@ -210,6 +210,110 @@ struct AlgoMidiRenderer::Impl {
 		while (frame >= next_snapshot_frame);
 	}
 
+	// 快速把状态推进到 target：只调度事件并闭式更新 voice 状态，不做逐帧
+	// 音频合成。seek 到未解码区域时那些合成样本本来就会被丢弃，逐帧算纯属
+	// 浪费——这是冷启动跳转等待十几秒的真正原因。
+	// 相位按 elapsed 闭式计算（忽略颤音的时变积分），低通取稳态近似；音符、
+	// 频率、包络与音量都正确，听感与顺序播放一致，但不保证逐样本相同。
+	void fast_advance(std::uint64_t target)
+	{
+		if (!sequence || target <= frame)
+			return;
+		const double rate = static_cast<double>(kMidiSampleRate);
+
+		// 回收在 at 之前已经结束的 voice，判定与 render_voices 一致；
+		// 不回收会让声部池被占满，后续新音被错误抢占。
+		const auto retire = [&](std::uint64_t at)
+		{
+			for (auto& v : voices)
+			{
+				if (!v.used || !v.released)
+					continue;
+				const ChannelState& c = channels[v.channel];
+				const bool drums = v.channel == 9;
+				const TimbreFamily family = drums ? TimbreFamily::Drums
+					: family_for(v.channel, c.program);
+				const VoiceParams& p = config.tuning.voices[
+					static_cast<std::size_t>(family)];
+				const std::uint64_t voice_end = v.off_frame +
+					static_cast<std::uint64_t>(p.release_ms / 1000.0 * rate) + 1;
+				if (at >= voice_end)
+					v = Voice{};
+			}
+		};
+
+		// 逐事件调度：dispatch 以当前 frame 作为 note_on/off 的帧号。
+		while (event < sequence->events.size() &&
+			sequence->events[event].frame <= target)
+		{
+			frame = sequence->events[event].frame;
+			retire(frame);
+			dispatch(sequence->events[event]);
+			++event;
+		}
+
+		// 曲末释放在 end_frame 发生，而非目标帧，保证尾音包络正确。
+		if (!released && target >= sequence->end_frame)
+		{
+			frame = sequence->end_frame;
+			retire(frame);
+			release_all();
+		}
+		frame = target;
+		retire(target);
+
+		// 闭式更新每个活跃 voice 到 target 的相位/滤波状态。
+		for (auto& v : voices)
+		{
+			if (!v.used)
+				continue;
+			const ChannelState& c = channels[v.channel];
+			const bool drums = v.channel == 9;
+			const TimbreFamily family = drums ? TimbreFamily::Drums
+				: family_for(v.channel, c.program);
+			const VoiceParams& p = config.tuning.voices[
+				static_cast<std::size_t>(family)];
+			const int harmonics = std::clamp(p.harmonics, 1, 16);
+			if (v.phases.size() != static_cast<std::size_t>(harmonics))
+				v.phases.assign(static_cast<std::size_t>(harmonics), 0.0);
+
+			const double elapsed = static_cast<double>(target - v.start_frame) / rate;
+			if (elapsed < 0.0)
+				continue;
+
+			if (drums)
+			{
+				// 鼓：底鼓/军鼓主频积分的闭式近似；噪声种子保留，噪声
+				// 起点相位不影响听感。
+				const double sweep = 140.0 * 0.03 *
+					(1.0 - std::exp(-elapsed / 0.03)) + 48.0 * elapsed;
+				v.drum_phase = std::fmod(2.0 * kPi * sweep, 2.0 * kPi);
+				continue;
+			}
+
+			const double bend_semitones = (static_cast<double>(c.bend) - 8192.0) /
+				8192.0 * 2.0;
+			const double f0 = note_frequency(v.note, config.tuning) *
+				std::pow(2.0, bend_semitones / 12.0);
+			const double detune = std::pow(2.0, p.detune_cents / 1200.0);
+			const double falloff = 3.0 - 2.4 * p.brightness;
+			double sum = 0.0;
+			for (int h = 1; h <= harmonics; ++h)
+			{
+				const double sign = (h % 2) ? detune : 1.0 / detune;
+				const double hz = f0 * static_cast<double>(h) * sign;
+				double phase = std::fmod(2.0 * kPi * hz * elapsed, 2.0 * kPi);
+				if (phase < 0.0)
+					phase += 2.0 * kPi;
+				v.phases[static_cast<std::size_t>(h - 1)] = phase;
+				sum += std::sin(phase) / std::pow(static_cast<double>(h), falloff);
+			}
+			// 低通取稳态：真实值会指数收敛到 sum，直接落在稳态可避免
+			// 跳转后开头几十毫秒的滤波起振差异。
+			v.filtered = sum;
+		}
+	}
+
 	Voice* find_voice(int channel, int note)
 	{
 		for (auto& v : voices)
@@ -556,16 +660,11 @@ bool AlgoMidiRenderer::seek(std::uint64_t frame)
 	else
 		impl_->reset_state();
 
-	impl_->last_seek_replayed = 0;
-	std::array<float, 2 * kBlockFrames> discard{};
-	while (impl_->frame < target)
-	{
-		const auto request = std::min<std::uint64_t>(target - impl_->frame,
-			kBlockFrames);
-		if (impl_->pull(discard.data(), request) != request)
-			return false;
-		impl_->last_seek_replayed += request;
-	}
+	// 快速状态推进：只调度事件 + 闭式更新声部，不再逐帧合成被丢弃的音频。
+	// 这样冷启动跳到中段不再等十几秒；快照仍能把需要调度的事件数压到最近
+	// 5 秒区间，进一步缩短用时。
+	impl_->last_seek_replayed = target - impl_->frame;
+	impl_->fast_advance(target);
 	return true;
 }
 
