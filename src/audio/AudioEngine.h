@@ -24,6 +24,14 @@ enum class PlayerState {
 
 const char* to_string(PlayerState state);
 
+// 当前可用的物理播放设备（系统默认不在其中，由 UI 侧以 DEFAULT 伪项表示）。
+struct OutputDeviceInfo {
+	unsigned int id = 0;
+	std::string name;
+};
+std::vector<OutputDeviceInfo> enumerate_playback_devices();
+inline constexpr unsigned int kDefaultOutputDevice = 0xFFFFFFFFu;
+
 struct Snapshot {
 	PlayerState state = PlayerState::Stopped;
 	double position_ms = 0.0;
@@ -81,6 +89,17 @@ public:
 	void set_track_gain(float gain_db);
 	// 当前输出设备 id（热插拔比对用；0 = 未打开）。
 	unsigned int output_device() const;
+	// 输出设备切换：记录期望设备（0xFFFFFFFF = 系统默认）并请求 worker 按
+	// 热插拔同一路径重建输出（保持当前曲目与位置）；未初始化时只记录，
+	// initialize() 会直接打开期望的设备。打开失败时回退系统默认。
+	void set_output_device(unsigned int device_id);
+	unsigned int desired_output_device() const;
+	// 播放速度（SDL 流频率比：变速且音调随之变化）。
+	// 范围钳制 0.5–2.0，线程安全；worker 在下一次循环把比率下发到主/淡入流，
+	// 换曲与热插拔重建时同样生效。位置计数按输入帧，不受速度影响。
+	void set_speed(double speed);
+	double speed() const;
+
 	// 均衡器设置（十段 peaking + 前级增益）。线程安全；参数变更会丢弃
 	// 音频流里用旧系数处理过的积压数据，从当前听感位置即时重填，避免
 	// 等待约 1.5 秒缓冲排空才有听感变化。

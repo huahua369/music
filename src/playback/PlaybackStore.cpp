@@ -123,6 +123,13 @@ json playlist_to_json(const Playlist& p)
 	o["favorite"] = p.favorite ? 1 : 0;
 	o["created_at"] = p.created_at;
 	o["tracks"] = p.paths;
+	if (p.smart)
+	{
+		o["smart"] = 1;
+		o["smart_kind"] = p.smart_kind;
+		o["smart_text"] = p.smart_text;
+		o["smart_number"] = p.smart_number;
+	}
 	return o;
 }
 
@@ -133,6 +140,10 @@ Playlist playlist_from_json(const json& o)
 	p.name = get_or<std::string>(o, "name", {});
 	p.favorite = get_or<int>(o, "favorite", 0) != 0;
 	p.created_at = get_or<std::uint64_t>(o, "created_at", 0);
+	p.smart = get_or<int>(o, "smart", 0) != 0;
+	p.smart_kind = std::clamp(get_or<int>(o, "smart_kind", 0), 0, 4);
+	p.smart_text = get_or<std::string>(o, "smart_text", {});
+	p.smart_number = std::max(0, get_or<int>(o, "smart_number", 0));
 	if (const auto it = o.find("tracks"); it != o.end() && it->is_array())
 		for (const auto& t : *it)
 			if (t.is_string())
@@ -292,6 +303,8 @@ bool PlaybackStore::load()
 					get_or<std::int32_t>(s, "desktop_lyrics_x", -32000);
 				session_.desktop_lyrics_y =
 					get_or<std::int32_t>(s, "desktop_lyrics_y", -32000);
+				session_.mini_x = get_or<std::int32_t>(s, "mini_x", -32000);
+				session_.mini_y = get_or<std::int32_t>(s, "mini_y", -32000);
 				// 桌面歌词外观：旧文件没有这些键时保持「跟随主题 +
 				// 默认独立色 + 白色未播放文字」。颜色按 0xAARRGGBB 存。
 				session_.desktop_lyrics_follow_theme =
@@ -331,10 +344,27 @@ bool PlaybackStore::load()
 		language_ = (lang == "en") ? "en" : "zh";
 	}
 	reduce_animations_ = get_or<int>(j, "reduce_animations", 0) != 0;
+	song_sort_mode_ = std::clamp(get_or<int>(j, "song_sort_mode", 0), 0, 6);
+	playback_speed_pct_ = std::clamp(get_or<int>(j, "playback_speed_pct", 100), 50, 200);
 	rg_enabled_ = get_or<int>(j, "rg_enabled", 0) != 0;
 	spectrum_centered_ = get_or<int>(j, "spectrum_centered", 0) != 0;
 	spectrum_flow_ = get_or<int>(j, "spectrum_flow", 0) != 0;
 	gpu_prefer_low_power_ = get_or<int>(j, "gpu_prefer_low_power", 0) != 0;
+	output_device_name_ = get_or<std::string>(j, "output_device_name", "");
+	if (const auto it = j.find("hotkeys"); it != j.end() && it->is_array())
+	{
+		for (std::size_t i = 0; i < hotkeys_.size() && i < it->size(); ++i)
+		{
+			const auto& pair = (*it)[i];
+			if (pair.is_array() && pair.size() == 2 && pair[0].is_number() && pair[1].is_number())
+			{
+				const int mods = pair[0].get<int>();
+				const int vk = pair[1].get<int>();
+				if (mods >= 0 && mods <= 15 && vk >= 1 && vk <= 254)
+					hotkeys_[i] = HotkeyChord{ mods, vk };
+			}
+		}
+	}
 	// 均衡器：顶层 "eq"。旧文件没有该键时保持默认（关闭、平直）。
 			if (const auto it = j.find("eq");
 				it != j.end() && it->is_object())
@@ -457,6 +487,8 @@ bool PlaybackStore::save() const
 		s["desktop_lyrics_locked"] = session_.desktop_lyrics_locked ? 1 : 0;
 		s["desktop_lyrics_x"] = session_.desktop_lyrics_x;
 		s["desktop_lyrics_y"] = session_.desktop_lyrics_y;
+		s["mini_x"] = session_.mini_x;
+		s["mini_y"] = session_.mini_y;
 		s["desktop_lyrics_follow_theme"] =
 			session_.desktop_lyrics_follow_theme ? 1 : 0;
 		s["desktop_lyrics_color"] =
@@ -474,10 +506,19 @@ bool PlaybackStore::save() const
 	j["language"] = language_;
 	j["reduce_animations"] = reduce_animations_ ? 1 : 0;
 		j["gpu_single_frame_trial"] = gpu_single_frame_trial_;
+	j["song_sort_mode"] = song_sort_mode_;
+	j["playback_speed_pct"] = playback_speed_pct_;
 	j["rg_enabled"] = rg_enabled_ ? 1 : 0;
 	j["spectrum_centered"] = spectrum_centered_ ? 1 : 0;
 	j["spectrum_flow"] = spectrum_flow_ ? 1 : 0;
 	j["gpu_prefer_low_power"] = gpu_prefer_low_power_ ? 1 : 0;
+	j["output_device_name"] = output_device_name_;
+	{
+		json arr = json::array();
+		for (const auto& c : hotkeys_)
+			arr.push_back(json::array({ c.mods, c.vk }));
+		j["hotkeys"] = std::move(arr);
+	}
 	j["session"] = std::move(s);
 		json e;
 		e["enabled"] = eq_.enabled ? 1 : 0;
@@ -585,6 +626,34 @@ std::uint64_t PlaybackStore::create_playlist(std::string name)
 	return playlists_.back().id;
 }
 
+std::uint64_t PlaybackStore::create_smart_playlist(std::string name, int kind,
+	std::string text, int number)
+{
+	name = trim(std::move(name));
+	if (name.empty())
+		name = "智能歌单";
+	Playlist p;
+	p.id = next_id_++;
+	p.name = std::move(name);
+	p.created_at = static_cast<std::uint64_t>(std::time(nullptr));
+	p.smart = true;
+	p.smart_kind = std::clamp(kind, 0, 4);
+	p.smart_text = trim(std::move(text));
+	p.smart_number = std::max(0, number);
+	playlists_.push_back(std::move(p));
+	return playlists_.back().id;
+}
+
+void PlaybackStore::set_hotkey(int index, HotkeyChord chord)
+{
+	if (index < 0 || index >= static_cast<int>(hotkeys_.size()))
+		return;
+	if (chord.vk < 1 || chord.vk > 254)
+		return;
+	chord.mods = std::clamp(chord.mods, 0, 15);
+	hotkeys_[static_cast<std::size_t>(index)] = chord;
+}
+
 bool PlaybackStore::rename_playlist(std::uint64_t id, std::string name)
 {
 	name = trim(std::move(name));
@@ -620,6 +689,8 @@ int PlaybackStore::add_tracks(std::uint64_t id,
 	{
 		if (p.id != id)
 			continue;
+		if (p.smart)
+			return 0;   // 智能歌单按规则生成，不手动增曲
 		int added = 0;
 		for (const auto& path : paths)
 		{
@@ -638,7 +709,7 @@ bool PlaybackStore::remove_track(std::uint64_t id, std::size_t index)
 {
 	for (auto& p : playlists_)
 	{
-		if (p.id != id || index >= p.paths.size())
+		if (p.id != id || p.smart || index >= p.paths.size())
 			continue;
 		p.paths.erase(p.paths.begin() + static_cast<std::ptrdiff_t>(index));
 		return true;
@@ -650,7 +721,7 @@ bool PlaybackStore::move_track(std::uint64_t id, std::size_t from, std::size_t t
 {
 	for (auto& p : playlists_)
 	{
-		if (p.id != id || from >= p.paths.size() || to >= p.paths.size() ||
+		if (p.id != id || p.smart || from >= p.paths.size() || to >= p.paths.size() ||
 			from == to)
 			continue;
 		const std::string path = std::move(p.paths[from]);
@@ -670,6 +741,8 @@ bool PlaybackStore::clear_tracks(std::uint64_t id)
 	{
 		if (p.id != id)
 			continue;
+		if (p.smart)
+			return false;
 		p.paths.clear();
 		return true;
 	}
@@ -683,6 +756,8 @@ bool PlaybackStore::restore_tracks(std::uint64_t id,
 	{
 		if (p.id != id)
 			continue;
+		if (p.smart)
+			return false;
 		p.paths = paths;
 		return true;
 	}
@@ -698,6 +773,8 @@ bool PlaybackStore::insert_track(std::uint64_t id, std::size_t index,
 	{
 		if (p.id != id)
 			continue;
+		if (p.smart)
+			return false;
 		if (std::find(p.paths.begin(), p.paths.end(), path) != p.paths.end())
 			return false;
 		if (index > p.paths.size())

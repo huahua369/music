@@ -20,6 +20,7 @@
 #include "library/CoverArt.h"
 #include "library/LibraryService.h"
 #include "library/Lyrics.h"
+#include "library/MetadataReader.h"
 #include "library/MidiMetadata.h"
 #include "playback/PlayQueue.h"
 #include "playback/PlaybackStore.h"
@@ -27,6 +28,8 @@
 #include "storage/StagedJsonBackup.h"
 #include "ui/VguiHost.h"
 #include "ui/CrashDump.h"
+#include "ui/AppLog.h"
+#include "ui/FileAssoc.h"
 
 #include <SDL3/SDL.h>
 #include <nlohmann/json.hpp>
@@ -282,6 +285,79 @@ bool write_pcm16_wav(const std::filesystem::path& path, double hz, double second
 		const double v = 0.6 * std::sin(6.283185307179586 * hz * t);
 		return static_cast<std::int16_t>(v * 32767.0);
 	});
+}
+
+// 变速自测：3 秒 WAV 以 2× 播放应在约一半墙钟内播完（dummy 设备按实时-paced），
+// 且结束时位置仍是源时间轴的 ~3000ms（位置按输入帧计数，不受速度影响）。
+int run_speed_test()
+{
+	namespace fs = std::filesystem;
+	const fs::path wav = fs::absolute("out/speed-test.wav");
+	std::error_code ec;
+	fs::remove(wav, ec);
+	bool ok = true;
+	auto check = [&](bool cond, const char* what)
+	{
+		if (!cond)
+		{
+			std::fprintf(stderr, "[speed-test] FAIL: %s\n", what);
+			ok = false;
+		}
+	};
+	check(write_pcm16_wav(wav, 440.0, 3.0, 44100), "write 3s wav");
+	music::audio::AudioEngine engine;
+	check(engine.initialize(), "engine initialize");
+	if (!ok)
+	{
+		fs::remove(wav, ec);
+		return 1;
+	}
+	engine.set_speed(2.0);
+	check(engine.speed() == 2.0, "speed getter reports 2x");
+	engine.play_file(music::library::path_to_utf8(wav));
+
+	auto poll = [&engine](music::audio::PlayerState want, int timeout_ms)
+	{
+		const auto deadline = std::chrono::steady_clock::now() +
+			std::chrono::milliseconds(timeout_ms);
+		music::audio::Snapshot snap = engine.snapshot();
+		while (std::chrono::steady_clock::now() < deadline)
+		{
+			snap = engine.snapshot();
+			if (snap.state == want || snap.state == music::audio::PlayerState::Error)
+				return snap;
+			std::this_thread::sleep_for(10ms);
+		}
+		return snap;
+	};
+	music::audio::Snapshot snap = poll(music::audio::PlayerState::Playing, 5000);
+	check(snap.state == music::audio::PlayerState::Playing, "playing started");
+
+	const auto t0 = std::chrono::steady_clock::now();
+	bool ended = false;
+	while (std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(2600))
+	{
+		snap = engine.snapshot();
+		if (snap.state == music::audio::PlayerState::Ended)
+		{
+			ended = true;
+			break;
+		}
+		std::this_thread::sleep_for(20ms);
+	}
+	const double elapsed = std::chrono::duration<double, std::milli>(
+		std::chrono::steady_clock::now() - t0).count();
+	std::printf("[speed-test] ended=%s elapsed=%.0f ms position=%.0f ms\n",
+		ended ? "yes" : "no", elapsed, snap.position_ms);
+	check(ended, "ended at 2x speed");
+	check(elapsed > 800.0 && elapsed < 2200.0, "2x finishes in about half the wall time");
+	check(snap.position_ms >= 2900.0, "position stays in source time");
+	engine.set_speed(1.0);
+	check(engine.speed() == 1.0, "speed restores to 1x");
+	engine.shutdown();
+	fs::remove(wav, ec);
+	std::printf("[speed-test] %s\n", ok ? "ok" : "FAILED");
+	return ok ? 0 : 1;
 }
 
 // 交叉淡化端到端自测：两段不同频率、不同采样率的正弦波，开 1.5 秒
@@ -1434,12 +1510,354 @@ int run_library_test(const std::string& dir)
 	std::printf("[library-test] utf8_paths=%d  recently_added=%zu  report=%s\n",
 		utf8_paths, lib.recently_added(3).size(), report_ok ? "ok" : "FAIL");
 
+	// ---- 疑似重复：两份同标签 MP3 副本应成一组，不同文件不入组 ----
+	bool duplicate_ok = false;
+	{
+		const std::filesystem::path media_dir =
+			std::filesystem::absolute("out/dup-test-media");
+		const std::filesystem::path dstorage =
+			std::filesystem::absolute("out/dup-test.json");
+		std::filesystem::remove_all(media_dir, ec);
+		std::filesystem::create_directories(media_dir, ec);
+		std::filesystem::path mp3_source, other_source;
+		for (const auto& entry : std::filesystem::directory_iterator(dir, ec))
+		{
+			const std::string ext = mlib::path_to_utf8(entry.path().extension());
+			if (ext == ".mp3" && mp3_source.empty())
+				mp3_source = entry.path();
+			else if (ext == ".flac" && other_source.empty())
+				other_source = entry.path();
+		}
+		if (!mp3_source.empty() && !other_source.empty())
+		{
+			std::filesystem::copy_file(mp3_source, media_dir / "copy-a.mp3", ec);
+			std::filesystem::copy_file(mp3_source, media_dir / "copy-b.mp3", ec);
+			std::filesystem::copy_file(other_source, media_dir / other_source.filename(), ec);
+			mlib::LibraryService dlib;
+			dlib.set_storage_path(dstorage);
+			dlib.add_folder(mlib::path_to_utf8(media_dir));
+			dlib.scan_blocking();
+			const auto groups = dlib.duplicate_groups();
+			duplicate_ok = dlib.tracks().size() == 3 && groups.size() == 1 &&
+				groups.front().tracks.size() == 2;
+			std::printf("[library-test] duplicates: groups=%zu %s\n", groups.size(),
+				duplicate_ok ? "ok" : "FAIL");
+		}
+		std::filesystem::remove_all(media_dir, ec);
+		std::filesystem::remove(dstorage, ec);
+		std::filesystem::remove(std::filesystem::path(
+			mlib::path_to_utf8(dstorage) + ".bak"), ec);
+	}
+
+	// ---- 封面编辑：更换内嵌封面后缩略图应为新图，移除后无封面 ----
+	bool cover_edit_ok = false;
+	{
+		const std::filesystem::path media_dir =
+			std::filesystem::absolute("out/cover-edit-test-media");
+		const std::filesystem::path cstorage =
+			std::filesystem::absolute("out/cover-edit-test.json");
+		const std::filesystem::path new_png =
+			std::filesystem::absolute("out/cover-edit-new.png");
+		std::filesystem::remove_all(media_dir, ec);
+		std::filesystem::create_directories(media_dir, ec);
+		std::filesystem::path source;
+		for (const auto& entry : std::filesystem::directory_iterator(dir, ec))
+		{
+			if (mlib::path_to_utf8(entry.path().extension()) == ".mp3")
+			{
+				source = entry.path();
+				break;
+			}
+		}
+		if (!source.empty())
+		{
+			const std::filesystem::path copy = media_dir / "cover-track.mp3";
+			std::filesystem::copy_file(source, copy, ec);
+			mlib::RgbaImage blue;
+			blue.width = blue.height = 16;
+			blue.pixels.assign(static_cast<std::size_t>(16) * 16 * 4, 0);
+			for (std::size_t i = 0; i < blue.pixels.size(); i += 4)
+			{
+				blue.pixels[i] = 30;
+				blue.pixels[i + 1] = 80;
+				blue.pixels[i + 2] = 220;
+				blue.pixels[i + 3] = 255;
+			}
+			const bool cover_png_ok = mlib::write_png(new_png, blue);
+			mlib::LibraryService clib;
+			clib.set_storage_path(cstorage);
+			clib.add_folder(mlib::path_to_utf8(media_dir));
+			clib.scan_blocking();
+			if (clib.tracks().size() == 1 && cover_png_ok)
+			{
+				const auto before = clib.tracks().front();
+				std::string cerr;
+				const bool set_ok = clib.update_cover(
+					before.id, mlib::path_to_utf8(new_png), &cerr);
+				const auto* after = clib.find_by_id(before.id);
+				bool thumb_ok = false;
+				if (set_ok && after && !after->cover.empty())
+				{
+					const mlib::RgbaImage thumb = clib.covers().load(after->cover);
+					if (thumb.width == 256 && thumb.height == 256 &&
+						thumb.pixels.size() >= (128 * 256 + 128) * 4 + 4)
+					{
+						const std::size_t center = (128 * 256 + 128) * 4;
+						thumb_ok = std::abs(static_cast<int>(thumb.pixels[center]) - 30) <= 12 &&
+							std::abs(static_cast<int>(thumb.pixels[center + 1]) - 80) <= 12 &&
+							std::abs(static_cast<int>(thumb.pixels[center + 2]) - 220) <= 12;
+					}
+				}
+				const bool cover_remove_ok = set_ok &&
+					clib.update_cover(before.id, "", &cerr);
+				const auto* after2 = clib.find_by_id(before.id);
+				const bool gone_ok = cover_remove_ok && after2 && after2->cover.empty() &&
+					clib.covers().load(after2->cover).width == 0;
+				cover_edit_ok = thumb_ok && gone_ok;
+				std::printf("[library-test] cover-edit: set=%s thumb=%s remove=%s gone=%s err=%s\n",
+					set_ok ? "yes" : "no", thumb_ok ? "ok" : "FAIL",
+					cover_remove_ok ? "yes" : "no", gone_ok ? "ok" : "FAIL", cerr.c_str());
+			}
+		}
+		std::filesystem::remove_all(media_dir, ec);
+		std::filesystem::remove(new_png, ec);
+		std::filesystem::remove(cstorage, ec);
+		std::filesystem::remove(std::filesystem::path(
+			mlib::path_to_utf8(cstorage) + ".bak"), ec);
+	}
+
+	// ---- 标签编辑：写回文件副本，内存与 JSON 往返一致 ----
+	bool tag_edit_ok = false;
+	{
+		const std::filesystem::path media_dir =
+			std::filesystem::absolute("out/tag-edit-test-media");
+		const std::filesystem::path tstorage =
+			std::filesystem::absolute("out/tag-edit-test.json");
+		std::filesystem::remove_all(media_dir, ec);
+		std::filesystem::create_directories(media_dir, ec);
+		std::filesystem::path source;
+		for (const auto& entry : std::filesystem::directory_iterator(dir, ec))
+		{
+			if (mlib::path_to_utf8(entry.path().extension()) == ".mp3")
+			{
+				source = entry.path();
+				break;
+			}
+		}
+		if (!source.empty())
+		{
+			const std::filesystem::path copy = media_dir / source.filename();
+			std::filesystem::copy_file(source, copy, ec);
+			mlib::LibraryService tlib;
+			tlib.set_storage_path(tstorage);
+			tlib.add_folder(mlib::path_to_utf8(media_dir));
+			tlib.scan_blocking();
+			if (tlib.tracks().size() == 1)
+			{
+				const auto before = tlib.tracks().front();
+				mlib::Track fields;
+				fields.title = "编辑后标题";
+				fields.artist = "编辑艺术家";
+				fields.album = "编辑专辑";
+				fields.album_artist = "编辑专辑艺术家";
+				fields.genre = "测试流派";
+				fields.year = 2031;
+				fields.track_no = 7;
+				fields.disc_no = 2;
+				std::string terr;
+				const bool wrote = tlib.update_tags(before.id, fields, &terr);
+				const auto* after = tlib.find_by_id(before.id);
+				const bool mem_ok = wrote && after && after->title == fields.title &&
+					after->album_artist == fields.album_artist && after->genre == fields.genre &&
+					after->year == 2031 && after->track_no == 7 && after->disc_no == 2 &&
+					after->added_at == before.added_at;
+				mlib::LibraryService tlib2;
+				tlib2.set_storage_path(tstorage);
+				bool json_ok = false;
+				if (tlib2.load())
+				{
+					const auto* r = tlib2.find_by_id(before.id);
+					json_ok = r && r->title == fields.title && r->artist == fields.artist;
+				}
+				const mlib::Track from_file = mlib::read_metadata(copy);
+				const bool file_ok = wrote && from_file.title == fields.title &&
+					from_file.album_artist == fields.album_artist && from_file.disc_no == 2;
+				const bool bad_ok = !tlib.update_tags(999999999ULL, fields, &terr);
+				tag_edit_ok = mem_ok && json_ok && file_ok && bad_ok;
+				std::printf("[library-test] tag-edit: wrote=%s mem=%s json=%s file=%s bad-id=%s\n",
+					wrote ? "yes" : "no", mem_ok ? "ok" : "FAIL", json_ok ? "ok" : "FAIL",
+					file_ok ? "ok" : "FAIL", bad_ok ? "ok" : "FAIL");
+			}
+		}
+		std::filesystem::remove_all(media_dir, ec);
+		std::filesystem::remove(tstorage, ec);
+		std::filesystem::remove(std::filesystem::path(
+			mlib::path_to_utf8(tstorage) + ".bak"), ec);
+	}
+
+	// ---- 目录监听：写文件后应在静默期后收到一次补扫请求 ----
+	bool watch_ok = false;
+	{
+		const std::filesystem::path watch_dir =
+			std::filesystem::absolute("out/watch-test-media");
+		const std::filesystem::path watch_storage =
+			std::filesystem::absolute("out/watch-test.json");
+		std::filesystem::remove_all(watch_dir, ec);
+		std::filesystem::create_directories(watch_dir, ec);
+		auto write_file = [&watch_dir](const char* name, const char* text)
+		{
+			std::ofstream f(watch_dir / name);
+			f << text;
+		};
+		write_file("a.txt", "one");
+		mlib::LibraryService wlib;
+		wlib.set_storage_path(watch_storage);
+		wlib.add_folder(mlib::path_to_utf8(watch_dir));
+		wlib.start_watching();
+		std::this_thread::sleep_for(std::chrono::milliseconds(500));
+		write_file("b.txt", "two");
+		write_file("a.txt", "changed, longer content");
+		for (int i = 0; i < 40 && !watch_ok; ++i)
+		{
+			if (wlib.consume_watch_request())
+				watch_ok = true;
+			else
+				std::this_thread::sleep_for(std::chrono::milliseconds(250));
+		}
+		wlib.stop_watching();
+		std::filesystem::remove_all(watch_dir, ec);
+		std::filesystem::remove(watch_storage, ec);
+		std::filesystem::remove(std::filesystem::path(
+			mlib::path_to_utf8(watch_storage) + ".bak"), ec);
+		std::printf("[library-test] watch: %s\n", watch_ok ? "ok" : "FAIL");
+	}
+
 	const bool backup_ok = test_library_backup_rotation(storage.parent_path());
 	const bool ok = json_size > 0 && loaded && count2 == count1 &&
 		s2.added == 0 && lib2.tracks().size() == count1 && kept &&
 		metadata_ok && cover_ok && sidecar_ok && cover_lru_ok && relocate_ok &&
-		async_ok && nested_ok && depth_ok && remove_ok && report_ok && backup_ok;
+		async_ok && nested_ok && depth_ok && remove_ok && report_ok && backup_ok && watch_ok && tag_edit_ok && duplicate_ok && cover_edit_ok;
 	std::printf("[library-test] %s\n", ok ? "ok" : "FAILED");
+	return ok ? 0 : 1;
+}
+
+// 文件关联自测：启用后核对 ProgID 与扩展名值，禁用后恢复测试前的原有关联。
+int run_assoc_test()
+{
+	bool ok = true;
+	auto check = [&](bool cond, const char* what)
+	{
+		if (!cond)
+		{
+			std::printf("[assoc-test] FAIL: %s\n", what);
+			ok = false;
+		}
+	};
+#if defined(_WIN32)
+	auto read_default = [](const std::wstring& subkey)
+	{
+		HKEY key = nullptr;
+		if (RegOpenKeyExW(HKEY_CURRENT_USER, subkey.c_str(), 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS)
+			return std::wstring();
+		wchar_t buf[1024] = {};
+		DWORD type = 0, bytes = sizeof(buf);
+		const LONG rc = RegQueryValueExW(key, nullptr, nullptr, &type,
+			reinterpret_cast<BYTE*>(buf), &bytes);
+		RegCloseKey(key);
+		return rc == ERROR_SUCCESS && type == REG_SZ ? std::wstring(buf) : std::wstring();
+	};
+	auto write_default = [](const std::wstring& subkey, const std::wstring& value)
+	{
+		HKEY key = nullptr;
+		if (RegCreateKeyExW(HKEY_CURRENT_USER, subkey.c_str(), 0, nullptr,
+			REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS)
+			return false;
+		const LONG rc = RegSetValueExW(key, nullptr, 0, REG_SZ,
+			reinterpret_cast<const BYTE*>(value.c_str()),
+			static_cast<DWORD>((value.size() + 1) * sizeof(wchar_t)));
+		RegCloseKey(key);
+		return rc == ERROR_SUCCESS;
+	};
+
+	struct Prior { std::wstring key; std::wstring value; };
+	std::vector<Prior> priors;
+	const std::wstring classes = L"Software\\Classes";
+	const std::wstring progid = classes + L"\\music.audio";
+	for (const std::string& ext : music::library::supported_extensions())
+	{
+		const std::wstring key = classes + L"\\" + std::wstring(ext.begin(), ext.end());
+		priors.push_back(Prior{ key, read_default(key) });
+	}
+	priors.push_back(Prior{ progid, read_default(progid) });
+	priors.push_back(Prior{ progid + L"\\DefaultIcon", read_default(progid + L"\\DefaultIcon") });
+	priors.push_back(Prior{ progid + L"\\shell\\open\\command", read_default(progid + L"\\shell\\open\\command") });
+	const std::wstring prior_mp3 = priors.front().value;
+	const bool expected_final = !priors.back().value.empty() && prior_mp3 == L"music.audio";
+
+	check(music::ui::set_file_association(true), "enable association");
+	check(music::ui::file_association_enabled(), "association reported enabled");
+	check(read_default(classes + L"\\.mp3") == L"music.audio", ".mp3 default is music.audio");
+	const std::wstring cmd = read_default(progid + L"\\shell\\open\\command");
+	check(cmd.find(L"%1") != std::wstring::npos, "open command passes %1");
+	check(music::ui::set_file_association(false), "disable association");
+	check(read_default(classes + L"\\.mp3") != L"music.audio", ".mp3 association removed");
+
+	for (const Prior& p : priors)
+	{
+		if (!p.value.empty())
+			write_default(p.key, p.value);
+	}
+	check(music::ui::file_association_enabled() == expected_final, "prior association restored");
+#else
+	check(false, "windows only");
+#endif
+	std::printf("[assoc-test] %s\n", ok ? "ok" : "FAILED");
+	return ok ? 0 : 1;
+}
+
+// 无头日志自测：写入、超过上限轮转、轮转后继续写、关停后再次 init。
+int run_log_test()
+{
+	namespace fs = std::filesystem;
+	const fs::path dir = fs::absolute("out/log-test");
+	std::error_code ec;
+	fs::remove_all(dir, ec);
+	bool ok = true;
+	auto check = [&](bool cond, const char* what)
+	{
+		if (!cond)
+		{
+			std::printf("[log-test] FAIL: %s\n", what);
+			ok = false;
+		}
+	};
+	auto read_all = [](const fs::path& p)
+	{
+		std::ifstream f(p, std::ios::binary);
+		return std::string(std::istreambuf_iterator<char>(f), {});
+	};
+
+	check(music::ui::app_log_init(dir), "init creates log dir and file");
+	music::ui::app_log("INFO", "log-test marker one");
+	music::ui::app_log("ERROR", "log-test marker two");
+	const std::string big(4096, 'x');
+	for (int i = 0; i < 300; ++i)
+		music::ui::app_log("INFO", big);
+	music::ui::app_log("INFO", "log-test marker after rotation");
+	music::ui::app_log_shutdown();
+	music::ui::app_log("INFO", "must not be written after shutdown");
+
+	const std::string cur = read_all(dir / "music.log");
+	const std::string old = read_all(dir / "music.log.1");
+	check(!old.empty(), "rotated file exists after exceeding limit");
+	check(old.find("log-test marker one") != std::string::npos, "pre-rotation lines are in rotated file");
+	check(cur.find("log-test marker after rotation") != std::string::npos, "writes continue after rotation");
+	check(cur.find("must not be written") == std::string::npos && old.find("must not be written") == std::string::npos, "writes after shutdown are dropped");
+
+	check(music::ui::app_log_init(dir) && fs::exists(dir / "music.log"), "re-init after shutdown works");
+	music::ui::app_log_shutdown();
+	fs::remove_all(dir, ec);
+	std::printf("[log-test] %s\n", ok ? "ok" : "FAILED");
 	return ok ? 0 : 1;
 }
 
@@ -1619,6 +2037,32 @@ int run_store_test()
 		check(!r.restore_playlist(renamed_fav), "restore refuses favorite flag");
 		const std::uint64_t fresh = r.create_playlist("恢复后新建");
 		check(fresh > pl, "new playlist id stays above restored id");
+	{
+		const auto spl = r.create_smart_playlist("智能测试", 2, "", 3);
+		const auto* sp = r.find_playlist(spl);
+		check(sp && sp->smart && sp->smart_kind == 2 && sp->smart_number == 3, "create smart playlist");
+		check(r.add_tracks(spl, { p1 }) == 0, "smart playlist rejects manual adds");
+		check(r.save(), "save smart playlist");
+		mp::PlaybackStore sr;
+		sr.set_storage_path(storage);
+		check(sr.load(), "reload smart playlist file");
+		const auto* sp2 = sr.find_playlist(spl);
+		check(sp2 && sp2->smart && sp2->smart_kind == 2 && sp2->smart_number == 3, "smart rule round-trips");
+		check(r.delete_playlist(spl), "delete smart playlist");
+	}
+	{
+		mp::PlaybackStore fresh_store;
+		check(fresh_store.hotkeys()[0].vk == 0x20 && fresh_store.hotkeys()[0].mods == 3, "hotkey defaults");
+		r.set_hotkey(0, mp::HotkeyChord{ 1, 0x7B });   // Alt+F12
+		r.set_hotkey(9, mp::HotkeyChord{ 3, 0x20 });   // 越界忽略
+		r.set_hotkey(1, mp::HotkeyChord{ 3, 0 });      // 无效 VK 忽略
+		check(r.save(), "save hotkeys");
+		mp::PlaybackStore hr;
+		hr.set_storage_path(storage);
+		check(hr.load(), "reload hotkeys file");
+		check(hr.hotkeys()[0].mods == 1 && hr.hotkeys()[0].vk == 0x7B, "hotkey round-trip");
+		check(hr.hotkeys()[1].vk == 0x27, "invalid hotkey slot ignored");
+	}
 		check(r.delete_playlist(fresh) && r.delete_playlist(pl), "cleanup");
 	}
 	check(r.save(), "save after delete");
@@ -3923,6 +4367,9 @@ int run_player(const std::vector<std::string>& args)
 {
 	bool smoke_test = false;
 	bool store_test = false;
+	bool log_test = false;
+	bool assoc_test = false;
+	bool speed_test = false;
 	bool dsp_test = false;
 	bool crossfade_test = false;
 	bool gapless_test = false;
@@ -3948,6 +4395,12 @@ int run_player(const std::vector<std::string>& args)
 			smoke_test = true;
 		else if (arg == "--store-test")
 			store_test = true;
+		else if (arg == "--log-test")
+			log_test = true;
+		else if (arg == "--assoc-test")
+			assoc_test = true;
+		else if (arg == "--speed-test")
+			speed_test = true;
 		else if (arg == "--dsp-test")
 			dsp_test = true;
 		else if (arg == "--crossfade-test")
@@ -3992,7 +4445,7 @@ int run_player(const std::vector<std::string>& args)
 	// GUI 正常启动只尝试 attach/管道，绝不 AllocConsole——否则每次双击
 	// 都会弹出一个控制台窗口。
 	const bool console_test_mode =
-		smoke_test || store_test || dsp_test || crossfade_test ||
+		smoke_test || store_test || log_test || assoc_test || speed_test || dsp_test || crossfade_test ||
 		gapless_test || lyrics_test || spectrum_test || waveform_test ||
 		midi_test || midi_tune_test || midi_algo_test || midi_demo_test ||
 		pcm_cache_test || crash_test || exit_stress_file != nullptr ||
@@ -4030,6 +4483,12 @@ int run_player(const std::vector<std::string>& args)
 		return run_pcm_cache_test();
 	if (store_test)
 		return run_store_test();
+	if (log_test)
+		return run_log_test();
+	if (assoc_test)
+		return run_assoc_test();
+	if (speed_test)
+		return run_speed_test();
 	if (dsp_test)
 		return run_dsp_test();
 	if (library_test_dir)

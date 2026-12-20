@@ -5,6 +5,7 @@
 // 与曲库 library.json 分开存放，避免播放历史/进度这类高频变更反复重写
 // 几万首曲目的大文件。所有接口只在 UI 主线程调用，内部不加锁。
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -22,7 +23,15 @@ struct Playlist {
 	std::string name;
 	bool favorite = false;              // 内置「我喜欢的音乐」，不可删除
 	std::uint64_t created_at = 0;
-	std::vector<std::string> paths;      // UTF-8 绝对路径
+	std::vector<std::string> paths;      // UTF-8 绝对路径（智能歌单恒空，按规则生成）
+
+	// 智能歌单：按规则从曲库实时生成曲目，不手动增删。
+	// kind: 0 流派包含(text) / 1 艺术家包含(text) / 2 播放次数≥(number) /
+	//       3 年份≥(number) / 4 最近添加天数内(number)
+	bool smart = false;
+	int smart_kind = 0;
+	std::string smart_text;
+	int smart_number = 0;
 };
 
 struct HistoryEntry {
@@ -55,6 +64,13 @@ struct CrossfadeSettings {
 	double seconds = 4.0;               // 0.5–12 秒
 };
 
+// 全局快捷键组合：mods 与 Win32 MOD_* 对齐（1=Alt 2=Ctrl 4=Shift 8=Win，
+// MOD_NOREPEAT 由注册时恒加），vk 为 Win32 虚拟键码。
+struct HotkeyChord {
+	int mods = 0;
+	int vk = 0;
+};
+
 // 退出时保存、启动时恢复的播放现场。
 struct SessionState {
 	std::vector<std::string> queue;      // UTF-8 路径，顺序即队列顺序
@@ -78,6 +94,9 @@ struct SessionState {
 	bool desktop_lyrics_locked = true;
 	std::int32_t desktop_lyrics_x = -32000;
 	std::int32_t desktop_lyrics_y = -32000;
+	// 迷你播放器窗口位置（-32000 表示未记录）。
+	std::int32_t mini_x = -32000;
+	std::int32_t mini_y = -32000;
 	// 外观：歌词色是否跟随主题强调色；独立歌词色/描边色/文本底色/阴影色
 	// 统一按 0xAARRGGBB 保存。歌词色只使用 RGB；描边色、文本底色和阴影色
 	// 的 alpha 决定其透明度。描边宽度与阴影偏移按逻辑像素保存。
@@ -115,6 +134,8 @@ public:
 	std::uint64_t favorite_id() const;
 
 	std::uint64_t create_playlist(std::string name);
+	std::uint64_t create_smart_playlist(std::string name, int kind,
+		std::string text, int number);
 	bool rename_playlist(std::uint64_t id, std::string name);
 	bool delete_playlist(std::uint64_t id);
 	// 追加曲目，按路径去重；返回实际新增数量。
@@ -160,6 +181,12 @@ public:
 	// 「减少动画」偏好；旧文件缺键时为 false。
 	bool reduce_animations() const { return reduce_animations_; }
 	void set_reduce_animations(bool on) { reduce_animations_ = on; }
+	// 歌曲页排序（0=专辑默认序，其余见 VguiHost 的模式表）；旧文件缺键时为 0。
+	int song_sort_mode() const { return song_sort_mode_; }
+	void set_song_sort_mode(int m) { song_sort_mode_ = m; }
+	// 播放速度百分比（50–200，100 = 原速）；旧文件缺键时为 100。
+	int playback_speed_pct() const { return playback_speed_pct_; }
+	void set_playback_speed_pct(int p) { playback_speed_pct_ = p; }
 	// Vulkan/VSYNC 单在途帧试用；只从主文件恢复明确授权。
 	bool gpu_single_frame_trial() const { return gpu_single_frame_trial_; }
 	void set_gpu_single_frame_trial(bool on) { gpu_single_frame_trial_ = on; }
@@ -175,6 +202,13 @@ public:
 	// 歌词频谱「流光变换」配色（彩虹色相随位置与时间流动）。
 	bool spectrum_flow() const { return spectrum_flow_; }
 	void set_spectrum_flow(bool on) { spectrum_flow_ = on; }
+	// 全局快捷键（顺序：播放/暂停、下一首、上一首、音量+、音量-）。
+	const std::array<HotkeyChord, 5>& hotkeys() const { return hotkeys_; }
+	void set_hotkey(int index, HotkeyChord chord);
+
+	// 输出设备名（按名字保存：SDL 设备 id 跨启动不稳定）；空 = 系统默认。
+	const std::string& output_device_name() const { return output_device_name_; }
+	void set_output_device_name(std::string s) { output_device_name_ = std::move(s); }
 
 	// ---- 均衡器 ----
 	// 只更新内存；由帧循环的 5 秒节流写盘与退出强制写盘带走（滑杆拖动
@@ -219,11 +253,17 @@ private:
 	int theme_index_ = 0;
 	std::string language_ = "zh";
 	bool reduce_animations_ = false;
+	int song_sort_mode_ = 0;
+	int playback_speed_pct_ = 100;
 	bool gpu_single_frame_trial_ = false;
 	bool gpu_prefer_low_power_ = false;
 	bool rg_enabled_ = false;
 	bool spectrum_centered_ = false;
 	bool spectrum_flow_ = false;
+	std::string output_device_name_;
+	// 默认 Ctrl+Alt+Space/→/←/↑/↓（VK_SPACE=0x20 等，数值见设置页说明）。
+	std::array<HotkeyChord, 5> hotkeys_ = { HotkeyChord{ 3, 0x20 }, HotkeyChord{ 3, 0x27 },
+		HotkeyChord{ 3, 0x25 }, HotkeyChord{ 3, 0x26 }, HotkeyChord{ 3, 0x28 } };
 	bool loaded_ = false;
 };
 

@@ -241,4 +241,92 @@ Track read_metadata(const fs::path& path)
 	return t;
 }
 
+bool write_tags(const fs::path& path, const Track& tags, std::string* error)
+{
+	auto fail = [error](const char* message)
+	{
+		if (error)
+			*error = message;
+		return false;
+	};
+	try
+	{
+		TagLib::FileRef ref(path.c_str());
+		if (ref.isNull() || !ref.file() || !ref.tag())
+			return fail("无法打开标签（该格式可能不支持写回）");
+		TagLib::Tag* tag = ref.tag();
+		const auto str = [](const std::string& s) {
+			return TagLib::String(s, TagLib::String::UTF8);
+		};
+		tag->setTitle(str(tags.title));
+		tag->setArtist(str(tags.artist));
+		tag->setAlbum(str(tags.album));
+		tag->setGenre(str(tags.genre));
+		tag->setYear(tags.year > 0 ? static_cast<unsigned int>(tags.year) : 0);
+		tag->setTrack(tags.track_no > 0 ? static_cast<unsigned int>(tags.track_no) : 0);
+		TagLib::PropertyMap props = ref.file()->properties();
+		if (tags.album_artist.empty())
+			props.erase("ALBUMARTIST");
+		else
+			props["ALBUMARTIST"] = TagLib::StringList(str(tags.album_artist));
+		if (tags.disc_no > 0)
+			props["DISCNUMBER"] = TagLib::StringList(str(std::to_string(tags.disc_no)));
+		else
+			props.erase("DISCNUMBER");
+		ref.file()->setProperties(props);
+		if (!ref.file()->save())
+			return fail("写入标签失败（文件可能只读或正在被其它程序占用）");
+		return true;
+	}
+	catch (...)
+	{
+		return fail("写入标签失败");
+	}
+}
+
+bool write_cover(const fs::path& path, const std::vector<std::uint8_t>& image_bytes,
+	const std::string& mime_type, std::string* error)
+{
+	auto fail = [error](const char* message)
+	{
+		if (error)
+			*error = message;
+		return false;
+	};
+	try
+	{
+		TagLib::FileRef ref(path.c_str());
+		if (ref.isNull() || !ref.file())
+			return fail("无法打开文件（该格式可能不支持写回）");
+		const TagLib::String key("PICTURE", TagLib::String::UTF8);
+		if (image_bytes.empty())
+		{
+			TagLib::List<TagLib::VariantMap> empty;
+			if (!ref.file()->setComplexProperties(key, empty))
+				return fail("移除封面失败（该格式可能不支持）");
+		}
+		else
+		{
+			TagLib::VariantMap pic;
+			pic["pictureType"] = TagLib::String("Front Cover", TagLib::String::UTF8);
+			pic["mimeType"] = TagLib::String(mime_type, TagLib::String::UTF8);
+			pic["description"] = TagLib::String("", TagLib::String::UTF8);
+			pic["data"] = TagLib::ByteVector(
+				reinterpret_cast<const char*>(image_bytes.data()),
+				static_cast<unsigned int>(image_bytes.size()));
+			TagLib::List<TagLib::VariantMap> list;
+			list.append(pic);
+			if (!ref.file()->setComplexProperties(key, list))
+				return fail("写入封面失败（该格式可能不支持）");
+		}
+		if (!ref.file()->save())
+			return fail("写入封面失败（文件可能只读或正在被其它程序占用）");
+		return true;
+	}
+	catch (...)
+	{
+		return fail("写入封面失败");
+	}
+}
+
 } // namespace music::library

@@ -144,6 +144,10 @@ add_executable(music
     "src/ui/LyricHighlight.h"
     "src/ui/CrashDump.cpp"
     "src/ui/CrashDump.h"
+    "src/ui/AppLog.cpp"
+    "src/ui/AppLog.h"
+    "src/ui/FileAssoc.cpp"
+    "src/ui/FileAssoc.h"
     "src/ui/Smtc.cpp"
     "src/ui/Smtc.h")
 
@@ -196,13 +200,47 @@ install(TARGETS music RUNTIME DESTINATION .)
 install(FILES README.md LICENSE.txt DESTINATION . OPTIONAL)
 if(EXISTS "${MUSIC_SOURCE_DIR}/dist/LICENSES")
     install(DIRECTORY "${MUSIC_SOURCE_DIR}/dist/LICENSES" DESTINATION .)
+else()
+    message(WARNING "dist/LICENSES 不存在：发布打包前请先运行 bash tools/collect-licenses.sh，否则发布包将缺少第三方许可证全文")
 endif()
 # 不安装 MIDI 运行时目录：代码已移除，不再需要该目录。
 if(WIN32)
-    set(CPACK_GENERATOR "ZIP")
+    find_program(MUSIC_MAKENSIS NAMES makensis)
+    if(MUSIC_MAKENSIS)
+        set(CPACK_GENERATOR "ZIP;NSIS")
+    else()
+        set(CPACK_GENERATOR "ZIP")
+    endif()
     set(CPACK_PACKAGE_NAME "music")
     set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")
     set(CPACK_PACKAGE_FILE_NAME "music-${PROJECT_VERSION}-win-x64")
     set(CPACK_VERBATIM_VARIABLES YES)
+    # NSIS 安装包：每机安装（Program Files，模板默认请求管理员，与全用户
+    # 快捷方式/卸载注册表上下文一致），安装时写入 HKCU 音频文件关联
+    # （与设置页开关同一 ProgID），卸载时只删指向本播放器的扩展名值与
+    # ProgID（别人的关联不碰）。
+    set(CPACK_NSIS_DISPLAY_NAME "music")
+    set(CPACK_NSIS_PACKAGE_NAME "music")
+    set(CPACK_NSIS_INSTALL_ROOT "$PROGRAMFILES64")
+    set(CPACK_NSIS_ENABLE_UNINSTALL_BEFORE_INSTALL ON)
+    set(CPACK_NSIS_MODIFY_PATH OFF)
+    set(CPACK_RESOURCE_FILE_LICENSE "${MUSIC_SOURCE_DIR}/LICENSE.txt")
+    set(CPACK_NSIS_CREATE_ICONS_EXTRA
+        "CreateShortCut \"$SMPROGRAMS\\music.lnk\" \"$INSTDIR\\music.exe\" \"\"")
+    set(CPACK_NSIS_DELETE_ICONS_EXTRA
+        "Delete \"$SMPROGRAMS\\music.lnk\"")
+    # EXTRA_*_COMMANDS 必须是换行分隔的字符串：给 CPack 列表会被拼成一行，
+    # NSIS 把行内分号之后当注释，整段静默失效（实测教训）。
+    set(MUSIC_NSIS_ASSOC_INSTALL "")
+    string(APPEND MUSIC_NSIS_ASSOC_INSTALL "WriteRegStr HKCU \"Software\\Classes\\music.audio\" \"\" \"music audio file\"\n")
+    string(APPEND MUSIC_NSIS_ASSOC_INSTALL "WriteRegStr HKCU \"Software\\Classes\\music.audio\\DefaultIcon\" \"\" '\"$INSTDIR\\music.exe\",0'\n")
+    string(APPEND MUSIC_NSIS_ASSOC_INSTALL "WriteRegStr HKCU \"Software\\Classes\\music.audio\\shell\\open\\command\" \"\" '\"$INSTDIR\\music.exe\" \"%1\"'\n")
+    set(MUSIC_NSIS_ASSOC_UNINSTALL "DeleteRegKey HKCU \"Software\\Classes\\music.audio\"\n")
+    foreach(MUSIC_EXT IN ITEMS .mp3 .flac .wav .ogg .oga .opus .m4a .wma .mid .midi)
+        string(APPEND MUSIC_NSIS_ASSOC_INSTALL "WriteRegStr HKCU \"Software\\Classes\\${MUSIC_EXT}\" \"\" \"music.audio\"\n")
+        string(APPEND MUSIC_NSIS_ASSOC_UNINSTALL "ReadRegStr $0 HKCU \"Software\\Classes\\${MUSIC_EXT}\" \"\"\nStrCmp $0 \"music.audio\" 0 +2\nDeleteRegValue HKCU \"Software\\Classes\\${MUSIC_EXT}\" \"\"\n")
+    endforeach()
+    set(CPACK_NSIS_EXTRA_INSTALL_COMMANDS "${MUSIC_NSIS_ASSOC_INSTALL}")
+    set(CPACK_NSIS_EXTRA_UNINSTALL_COMMANDS "${MUSIC_NSIS_ASSOC_UNINSTALL}")
     include(CPack)
 endif()

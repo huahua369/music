@@ -71,6 +71,7 @@ struct AudioEngine::Impl {
 	// SDL_OpenAudioDeviceStream——它禁止再绑第二条流，交叉淡化需要
 	// 把淡入流绑到同一设备做混音）。shutdown 时 SDL_CloseAudioDevice。
 	SDL_AudioDeviceID device = 0;
+	SDL_AudioDeviceID desired_device = SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
 
 	// 命令（受 mutex 保护）
 	bool play_requested = false;
@@ -92,6 +93,8 @@ struct AudioEngine::Impl {
 	// EQ 即时生效：参数变化时请求丢弃旧缓冲并从听感位置重填。区别于
 	// eq_dirty（仅重算系数）：这里要动流与解码位置，必须在 worker 内做。
 	bool eq_flush_requested = false;
+	double speed = 1.0;               // 播放速度（频率比），worker 下发到各流
+	bool speed_dirty = false;
 	MidiConfig midi_config;          // MIDI 调音；worker 在 prepare 前读取
 
 	// 快照（受 mutex 保护）
@@ -158,6 +161,7 @@ struct AudioEngine::Impl {
 	// EQ 参数变更后丢弃旧系数处理的缓冲，从当前听感位置重填，使新参数即时可闻。
 	void apply_eq_flush();
 	void recover_output_locked();   // 设备重建（worker 锁内调用）
+	SDL_AudioDeviceID open_with_fallback(SDL_AudioDeviceID desired, const SDL_AudioSpec& spec);
 	void update_position();
 	std::uint64_t queued_frames() const;
 	std::int64_t target_bytes() const;
@@ -353,6 +357,21 @@ void AudioEngine::Impl::apply_eq_flush()
 	update_position();
 }
 
+// 按期望设备打开，失败则回退系统默认（并把期望改成默认，避免下次仍撞同一失败）。
+SDL_AudioDeviceID AudioEngine::Impl::open_with_fallback(SDL_AudioDeviceID desired, const SDL_AudioSpec& spec)
+{
+	SDL_AudioDeviceID opened = SDL_OpenAudioDevice(desired, &spec);
+	if (opened != 0)
+		return opened;
+	if (desired != SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK)
+	{
+		opened = SDL_OpenAudioDevice(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec);
+		if (opened != 0)
+			desired_device = SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
+	}
+	return opened;
+}
+
 // 输出设备被移除后的恢复（worker 锁内调用）：重建逻辑设备与主流，
 // 保持当前曲目与位置——解码器读的是文件，与设备无关，按需 seek 即可。
 void AudioEngine::Impl::recover_output_locked()
@@ -384,7 +403,7 @@ void AudioEngine::Impl::recover_output_locked()
 	spec.format = SDL_AUDIO_F32;
 	spec.channels = 2;
 	spec.freq = 48000;
-	device = SDL_OpenAudioDevice(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec);
+	device = open_with_fallback(desired_device, spec);
 	if (device == 0)
 	{
 		state = PlayerState::Error;
@@ -409,6 +428,7 @@ void AudioEngine::Impl::recover_output_locked()
 		return;
 	}
 	SDL_SetAudioStreamGain(stream, volume);
+	SDL_SetAudioStreamFrequencyRatio(stream, static_cast<float>(speed));
 	active = stream;
 	eof = false;
 	eof_last_queued = 0;
@@ -701,6 +721,7 @@ void AudioEngine::Impl::run()
 				continue;
 			}
 
+			SDL_SetAudioStreamFrequencyRatio(stream, static_cast<float>(speed));
 			state = PlayerState::Playing;
 			if (!SDL_ResumeAudioStreamDevice(stream))
 			{
@@ -733,6 +754,15 @@ void AudioEngine::Impl::run()
 			const double target = seek_request_ms;
 			seek_request_ms = -1.0;
 			apply_seek(target);
+			continue;
+		}
+		if (speed_dirty)
+		{
+			speed_dirty = false;
+			if (stream)
+				SDL_SetAudioStreamFrequencyRatio(stream, static_cast<float>(speed));
+			if (fade_stream)
+				SDL_SetAudioStreamFrequencyRatio(fade_stream, static_cast<float>(speed));
 			continue;
 		}
 		// EQ 参数变更：丢弃旧系数音频并从听感位置重填，即时生效。
@@ -931,6 +961,7 @@ void AudioEngine::Impl::run()
 				}
 
 				SDL_SetAudioStreamGain(fade, 0.0f);
+				SDL_SetAudioStreamFrequencyRatio(fade, static_cast<float>(speed));
 				fade_stream = fade;
 				next_decoder = std::move(nd);
 				next_rate = nd_rate;
@@ -1163,8 +1194,7 @@ bool AudioEngine::initialize()
 	// 不用 SDL_OpenAudioDeviceStream：它打开的设备禁止再绑定第二条流
 	// （交叉淡化的淡入流需要绑到同一设备混音）。手动开逻辑设备 + 建流
 	// 绑定，设备格式固定为 F32 / 双声道 / 48 kHz，采样率转换由流完成。
-	self.device = SDL_OpenAudioDevice(
-		SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec);
+	self.device = self.open_with_fallback(self.desired_device, spec);
 	if (self.device == 0)
 	{
 		self.state = PlayerState::Error;
@@ -1328,6 +1358,45 @@ unsigned int AudioEngine::output_device() const
 	return static_cast<unsigned int>(self.device);
 }
 
+void AudioEngine::set_output_device(unsigned int device_id)
+{
+	Impl& self = *impl_;
+	{
+		std::lock_guard lock(self.mutex);
+		const auto want = static_cast<SDL_AudioDeviceID>(device_id);
+		if (self.desired_device == want && self.device != 0)
+			return;   // 期望未变且设备已打开，无需重建
+		self.desired_device = want;
+		if (!self.initialized)
+			return;
+		self.device_recover_requested = true;
+	}
+	self.cv.notify_all();
+}
+
+unsigned int AudioEngine::desired_output_device() const
+{
+	Impl& self = *impl_;
+	std::lock_guard lock(self.mutex);
+	return static_cast<unsigned int>(self.desired_device);
+}
+
+std::vector<OutputDeviceInfo> enumerate_playback_devices()
+{
+	std::vector<OutputDeviceInfo> out;
+	int count = 0;
+	SDL_AudioDeviceID* ids = SDL_GetAudioPlaybackDevices(&count);
+	if (!ids)
+		return out;
+	for (int i = 0; i < count; ++i)
+	{
+		const char* name = SDL_GetAudioDeviceName(ids[i]);
+		out.push_back(OutputDeviceInfo{ static_cast<unsigned int>(ids[i]), name ? name : "" });
+	}
+	SDL_free(ids);
+	return out;
+}
+
 void AudioEngine::set_track_gain(float gain_db)
 {
 	Impl& self = *impl_;
@@ -1397,6 +1466,22 @@ bool AudioEngine::set_next_file(std::string path,
 	self.next_gain_factor = std::pow(10.0f, gain_db / 20.0f);
 	self.cv.notify_all();
 	return true;
+}
+
+void AudioEngine::set_speed(double speed)
+{
+	Impl& self = *impl_;
+	std::lock_guard lock(self.mutex);
+	self.speed = std::clamp(speed, 0.5, 2.0);
+	self.speed_dirty = true;
+	self.cv.notify_all();
+}
+
+double AudioEngine::speed() const
+{
+	Impl& self = *impl_;
+	std::lock_guard lock(self.mutex);
+	return self.speed;
 }
 
 void AudioEngine::set_equalizer(const EqSettings& settings)

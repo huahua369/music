@@ -1,9 +1,20 @@
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 #include "library/LibraryService.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <ctime>
@@ -329,6 +340,7 @@ LibraryService::LibraryService() = default;
 
 LibraryService::~LibraryService()
 {
+	stop_watching();
 	if (worker_.joinable())
 		worker_.join();
 }
@@ -619,6 +631,180 @@ void LibraryService::scan_blocking()
 	}
 	run_scan(folders, recursive);
 	consume_dirty();
+}
+
+void LibraryService::start_watching()
+{
+	if (watching_.exchange(true))
+		return;
+	watch_stop_.store(false);
+	if (watch_thread_.joinable())
+		watch_thread_.join();
+	watch_thread_ = std::thread([this]() { watch_loop(); });
+}
+
+void LibraryService::stop_watching()
+{
+	watch_stop_.store(true);
+	if (watch_thread_.joinable())
+		watch_thread_.join();
+	watching_.store(false);
+}
+
+#if defined(_WIN32)
+namespace {
+
+struct WatchHandle {
+	HANDLE dir = INVALID_HANDLE_VALUE;
+	HANDLE event = nullptr;
+	OVERLAPPED ov{};
+	std::vector<char> buffer;
+	bool pending = false;
+};
+
+void close_watch_handle(WatchHandle& h)
+{
+	if (h.dir != INVALID_HANDLE_VALUE)
+	{
+		if (h.pending)
+		{
+			CancelIoEx(h.dir, &h.ov);
+			if (h.event)
+				WaitForSingleObject(h.event, 1000);
+		}
+		CloseHandle(h.dir);
+		h.dir = INVALID_HANDLE_VALUE;
+	}
+	if (h.event)
+	{
+		CloseHandle(h.event);
+		h.event = nullptr;
+	}
+	h.pending = false;
+}
+
+bool issue_watch_read(WatchHandle& h, bool recursive)
+{
+	ResetEvent(h.event);
+	h.ov = {};
+	h.ov.hEvent = h.event;
+	h.pending = ReadDirectoryChangesW(h.dir, h.buffer.data(),
+		static_cast<DWORD>(h.buffer.size()), recursive ? TRUE : FALSE,
+		FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME |
+			FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE,
+		nullptr, &h.ov, nullptr) != FALSE;
+	return h.pending;
+}
+
+} // namespace
+#endif
+
+void LibraryService::watch_loop()
+{
+#if defined(_WIN32)
+	constexpr std::size_t kMaxWatchedFolders = 48;
+	HANDLE stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+	std::vector<std::unique_ptr<WatchHandle>> handles;
+	std::vector<std::string> watched;
+	bool watched_recursive = true;
+	bool have_snapshot = false;
+	bool dirty = false;
+	auto last_change = std::chrono::steady_clock::now();
+
+	auto rebuild = [&]() {
+		for (auto& h : handles)
+			close_watch_handle(*h);
+		handles.clear();
+		{
+			std::lock_guard<std::mutex> lk(mutex_);
+			watched = folders_;
+			watched_recursive = scan_recursive_;
+		}
+		if (watched.size() > kMaxWatchedFolders)
+			watched.resize(kMaxWatchedFolders);
+		have_snapshot = true;
+		for (const std::string& folder : watched)
+		{
+			auto h = std::make_unique<WatchHandle>();
+			h->buffer.resize(64 * 1024);
+			h->dir = CreateFileW(path_from_utf8(folder).c_str(), FILE_LIST_DIRECTORY,
+				FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+				OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr);
+			if (h->dir == INVALID_HANDLE_VALUE)
+				continue;   // 目录暂不可用（如移动硬盘未接入）：跳过本次，下次快照变化时重试
+			h->event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+			if (!h->event || !issue_watch_read(*h, watched_recursive))
+			{
+				close_watch_handle(*h);
+				continue;
+			}
+			handles.push_back(std::move(h));
+		}
+	};
+	rebuild();
+
+	while (!watch_stop_.load())
+	{
+		{
+			std::vector<std::string> cur;
+			bool cur_recursive = true;
+			{
+				std::lock_guard<std::mutex> lk(mutex_);
+				cur = folders_;
+				cur_recursive = scan_recursive_;
+			}
+			if (cur.size() > kMaxWatchedFolders)
+				cur.resize(kMaxWatchedFolders);
+			if (!have_snapshot || cur != watched || cur_recursive != watched_recursive)
+				rebuild();
+		}
+
+		HANDLE waits[MAXIMUM_WAIT_OBJECTS];
+		std::vector<WatchHandle*> pending_list;
+		int count = 0;
+		waits[count++] = stop_event;
+		for (auto& h : handles)
+		{
+			if (h->pending && count < static_cast<int>(MAXIMUM_WAIT_OBJECTS))
+			{
+				waits[count++] = h->event;
+				pending_list.push_back(h.get());
+			}
+		}
+		const DWORD rc = WaitForMultipleObjects(static_cast<DWORD>(count), waits, FALSE, 1000);
+		if (rc == WAIT_OBJECT_0)
+			break;
+		if (rc >= WAIT_OBJECT_0 + 1 && rc < WAIT_OBJECT_0 + 1 + pending_list.size())
+		{
+			WatchHandle* h = pending_list[rc - (WAIT_OBJECT_0 + 1)];
+			DWORD bytes = 0;
+			const BOOL ok = GetOverlappedResult(h->dir, &h->ov, &bytes, FALSE);
+			h->pending = false;
+			if (ok && bytes > 0)
+			{
+				dirty = true;
+				last_change = std::chrono::steady_clock::now();
+			}
+			if (!ok)
+				have_snapshot = false;   // 句柄损坏（如目录被删）：下一轮重建
+			else if (!issue_watch_read(*h, watched_recursive))
+				have_snapshot = false;
+		}
+		if (dirty && std::chrono::steady_clock::now() - last_change >= std::chrono::milliseconds(1500))
+		{
+			watch_request_.store(true);
+			dirty = false;
+		}
+	}
+
+	for (auto& h : handles)
+		close_watch_handle(*h);
+	if (stop_event)
+		CloseHandle(stop_event);
+#else
+	while (!watch_stop_.load())
+		std::this_thread::sleep_for(std::chrono::milliseconds(200));
+#endif
 }
 
 void LibraryService::run_scan(const std::vector<std::string>& folders, bool recursive)
@@ -1056,6 +1242,41 @@ const Track* LibraryService::find_by_path(std::string_view utf8_path) const
 	return nullptr;
 }
 
+std::vector<LibraryService::DuplicateGroup> LibraryService::duplicate_groups() const
+{
+	std::unordered_map<std::string, std::size_t> bucket_of;
+	std::vector<DuplicateGroup> groups;
+	for (const Track& t : tracks_)
+	{
+		if (t.missing || t.title.empty())
+			continue;
+		const std::string key = lower(t.title) + '\x1f' + lower(t.artist) + '\x1f' +
+			std::to_string(std::llround(t.duration_ms / 1000.0));
+		const auto it = bucket_of.find(key);
+		if (it == bucket_of.end())
+		{
+			bucket_of.emplace(key, groups.size());
+			groups.push_back(DuplicateGroup{ { &t } });
+		}
+		else
+		{
+			groups[it->second].tracks.push_back(&t);
+		}
+	}
+	std::vector<DuplicateGroup> dups;
+	for (auto& g : groups)
+	{
+		if (g.tracks.size() > 1)
+			dups.push_back(std::move(g));
+	}
+	std::sort(dups.begin(), dups.end(), [](const DuplicateGroup& a, const DuplicateGroup& b) {
+		if (a.tracks.size() != b.tracks.size())
+			return a.tracks.size() > b.tracks.size();
+		return lower(a.tracks.front()->title) < lower(b.tracks.front()->title);
+	});
+	return dups;
+}
+
 bool LibraryService::relocate(const std::string& old_path,
 	const std::string& new_path, std::string* error)
 {
@@ -1114,6 +1335,150 @@ bool LibraryService::relocate(const std::string& old_path,
 	if (!save_to(storage_path_, folders_, candidate, scan_recursive_))
 		return fail("曲库未保存");
 
+	tracks_.swap(candidate);
+	id_to_index_.swap(index);
+	invalidate_aggregates();
+	return true;
+}
+
+bool LibraryService::update_tags(std::uint64_t id, const Track& fields,
+	std::string* error)
+{
+	auto fail = [error](const std::string& message)
+	{
+		if (error)
+			*error = message;
+		return false;
+	};
+	if (scan_in_progress() || dirty_.load())
+		return fail("请等扫描刷新");
+
+	auto it = std::find_if(tracks_.begin(), tracks_.end(),
+		[id](const Track& t) { return t.id == id; });
+	if (it == tracks_.end())
+		return fail("曲库里没有这条记录");
+	if (it->missing)
+		return fail("文件当前缺失，无法编辑标签");
+
+	const fs::path target = path_from_utf8(it->path);
+	if (midi_extension(target))
+		return fail("MIDI 文件不支持标签编辑");
+
+	Track wanted = fields;
+	wanted.year = std::clamp(wanted.year, 0, 9999);
+	wanted.track_no = std::clamp(wanted.track_no, 0, 9999);
+	wanted.disc_no = std::clamp(wanted.disc_no, 0, 9999);
+
+	std::string write_error;
+	if (!write_tags(target, wanted, &write_error))
+		return fail(write_error);
+
+	// 写标签会改文件大小/时间：同步进候选记录，增量扫描就不会拿旧指纹比对。
+	std::error_code ec;
+	auto candidate = tracks_;
+	Track& rec = candidate[static_cast<std::size_t>(it - tracks_.begin())];
+	rec.title = wanted.title;
+	rec.artist = wanted.artist;
+	rec.album = wanted.album;
+	rec.album_artist = wanted.album_artist;
+	rec.genre = wanted.genre;
+	rec.year = wanted.year;
+	rec.track_no = wanted.track_no;
+	rec.disc_no = wanted.disc_no;
+	rec.file_size = static_cast<std::uint64_t>(fs::file_size(target, ec));
+	if (!ec)
+	{
+		auto ftime = fs::last_write_time(target, ec);
+		if (!ec)
+		{
+			const auto sys =
+				std::chrono::clock_cast<std::chrono::system_clock>(ftime);
+			rec.mtime = static_cast<std::uint64_t>(
+				std::chrono::system_clock::to_time_t(sys));
+		}
+	}
+	std::vector<std::uint64_t> index;
+	sort_and_index(candidate, index);
+	if (!save_to(storage_path_, folders_, candidate, scan_recursive_))
+		return fail("标签已写入文件，但曲库保存失败；重新扫描后会同步");
+	tracks_.swap(candidate);
+	id_to_index_.swap(index);
+	invalidate_aggregates();
+	return true;
+}
+
+bool LibraryService::update_cover(std::uint64_t id, const std::string& image_utf8_path,
+	std::string* error)
+{
+	auto fail = [error](const std::string& message)
+	{
+		if (error)
+			*error = message;
+		return false;
+	};
+	if (scan_in_progress() || dirty_.load())
+		return fail("请等扫描刷新");
+
+	auto it = std::find_if(tracks_.begin(), tracks_.end(),
+		[id](const Track& t) { return t.id == id; });
+	if (it == tracks_.end())
+		return fail("曲库里没有这条记录");
+	if (it->missing)
+		return fail("文件当前缺失，无法更换封面");
+
+	const fs::path target = path_from_utf8(it->path);
+	if (midi_extension(target))
+		return fail("MIDI 文件不支持封面编辑");
+
+	std::vector<std::uint8_t> bytes;
+	std::string mime;
+	if (!image_utf8_path.empty())
+	{
+		const fs::path image = path_from_utf8(image_utf8_path);
+		const std::string ext = lower(path_to_utf8(image.extension()));
+		if (ext == ".png")
+			mime = "image/png";
+		else if (ext == ".jpg" || ext == ".jpeg")
+			mime = "image/jpeg";
+		else
+			return fail("仅支持 PNG / JPG 图片");
+		std::error_code ec;
+		const auto size = fs::file_size(image, ec);
+		if (ec || size < 64 || size > 20ULL * 1024 * 1024)
+			return fail("图片文件不可读或大小不合适（64B–20MiB）");
+		std::ifstream in(image, std::ios::binary);
+		if (!in)
+			return fail("图片文件不可读");
+		bytes.resize(static_cast<std::size_t>(size));
+		if (!in.read(reinterpret_cast<char*>(bytes.data()),
+			static_cast<std::streamsize>(bytes.size())))
+			return fail("图片文件不可读");
+	}
+
+	std::string write_error;
+	if (!write_cover(target, bytes, mime, &write_error))
+		return fail(write_error);
+
+	std::error_code ec;
+	auto candidate = tracks_;
+	Track& rec = candidate[static_cast<std::size_t>(it - tracks_.begin())];
+	rec.file_size = static_cast<std::uint64_t>(fs::file_size(target, ec));
+	if (!ec)
+	{
+		auto ftime = fs::last_write_time(target, ec);
+		if (!ec)
+		{
+			const auto sys =
+				std::chrono::clock_cast<std::chrono::system_clock>(ftime);
+			rec.mtime = static_cast<std::uint64_t>(
+				std::chrono::system_clock::to_time_t(sys));
+		}
+	}
+	rec.cover = covers_.ensure(rec.path, rec.file_size, rec.mtime);
+	std::vector<std::uint64_t> index;
+	sort_and_index(candidate, index);
+	if (!save_to(storage_path_, folders_, candidate, scan_recursive_))
+		return fail("封面已写入文件，但曲库保存失败；重新扫描后会同步");
 	tracks_.swap(candidate);
 	id_to_index_.swap(index);
 	invalidate_aggregates();

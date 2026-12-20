@@ -34,6 +34,8 @@ done
 if [[ -f "$share_dir/taglib/COPYING.MPL" ]]; then
     cp "$share_dir/taglib/COPYING.MPL" "$dist_dir/taglib-MPL-1.1.txt"
     count=$((count + 1))
+else
+    echo "警告：未找到 $share_dir/taglib/COPYING.MPL，taglib-MPL-1.1.txt 将缺失，请核对 TagLib 安装" >&2
 fi
 
 # 项目自身许可

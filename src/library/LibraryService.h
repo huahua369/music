@@ -88,6 +88,14 @@ public:
 	void scan_blocking();
 	bool scan_in_progress() const { return scan_in_progress_.load(); }
 
+	// ---- 目录监听（ReadDirectoryChangesW）----
+	// start_watching 启动后台线程监视 folders_（跟随增删与扫描深度切换自动重建句柄）；
+	// 目录出现变更并静默 1.5 秒后 consume_watch_request() 返回 true 一次，
+	// UI 侧据此调用 scan_async() 做增量补扫。析构自动停线程。
+	void start_watching();
+	void stop_watching();
+	bool consume_watch_request() { return watch_request_.exchange(false); }
+
 	// 主线程每帧调用：把后台结果应用到 UI 可见数据，返回是否需要刷新。
 	bool consume_dirty();
 	ScanStats last_scan_stats() const;
@@ -103,6 +111,13 @@ public:
 	const Track* find_by_id(std::uint64_t id) const;
 	// 按 UTF-8 路径查曲目（播放栏拿当前队列项的封面用）。
 	const Track* find_by_path(std::string_view utf8_path) const;
+	// 疑似重复分组：标题（大小写不敏感）+ 艺术家 + 时长（秒取整）全相同、
+	// 且文件存在的曲目成组返回（组间按组内首曲标题排序）。指针指向 tracks_，
+	// 下次扫描/load 后失效，UI 须在当次构建内用完。
+	struct DuplicateGroup {
+		std::vector<const Track*> tracks;
+	};
+	std::vector<DuplicateGroup> duplicate_groups() const;
 
 	// 用户手动「重新定位」：把 old_path 这条记录改指向 new_path，重新解析
 	// 元数据与封面，并保留入库时间 / 播放次数（换路径不该丢用户数据）。
@@ -111,8 +126,20 @@ public:
 	bool relocate(const std::string& old_utf8_path,
 		const std::string& new_utf8_path, std::string* error = nullptr);
 
+	// 编辑一条曲目的标签并写回文件：fields 只取标题/艺术家/专辑/专辑艺术家/
+	// 流派/年份/音轨号/碟号。先写文件标签，再用候选快照保存曲库；曲库保存
+	// 失败时内存记录不变（文件标签已写入，下次扫描会按新标签同步）。
+	bool update_tags(std::uint64_t id, const Track& fields,
+		std::string* error = nullptr);
+
+	// 更换/移除内嵌封面：先写文件，再用候选快照保存并重新生成缩略图缓存。
+	// image_path 为空表示移除内嵌封面（之后可能回退同目录图片，如扫描所示）。
+	bool update_cover(std::uint64_t id, const std::string& image_utf8_path,
+		std::string* error = nullptr);
+
 private:
 	void run_scan(const std::vector<std::string>& folders, bool recursive);
+	void watch_loop();
 	bool save_to(const std::filesystem::path& path,
 		const std::vector<std::string>& folders,
 		const std::vector<Track>& tracks, bool scan_recursive);
@@ -155,6 +182,10 @@ private:
 	std::atomic<bool> scan_in_progress_{false};
 	std::atomic<bool> rescan_pending_{false}; // 扫描中又点了扫描：结束后补一轮
 	std::atomic<bool> dirty_{false};         // 可无锁检查；只在 mutex_ 内置位和清除
+	std::thread watch_thread_;
+	std::atomic<bool> watching_{false};
+	std::atomic<bool> watch_stop_{false};
+	std::atomic<bool> watch_request_{false};
 };
 
 } // namespace music::library

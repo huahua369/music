@@ -114,9 +114,9 @@ dist/LICENSES-MANIFEST.txt     # 清单与生成时间
 
 - [ ] `dumpbin -dependents` 确认没有新增非系统 DLL（若有，跑 §5 B）
 - [ ] `bash tools/collect-licenses.sh` 重新生成，确认 `taglib-MPL-1.1.txt` 与 `freetype.txt` 都在
-- [ ] 「关于」或 README 里写上 §4 的 FreeType 致谢原文
-- [ ] 注明 TagLib 版本与源码地址（MPL 的源码可得性要求）
-- [ ] 确认没有改动过 TagLib 源码；如有，公开那部分修改
+- [x] 「关于」或 README 里写上 §4 的 FreeType 致谢原文（已写入设置页「关于」卡片，2026-12-20）
+- [x] 注明 TagLib 版本与源码地址（MPL 的源码可得性要求；README 依赖说明与本文 §3 已注明版本 2.0 与 https://taglib.org/）
+- [x] 确认没有改动过 TagLib 源码；如有，公开那部分修改（本仓无 TagLib 源码补丁，`vcpkg.json` 的 overrides 仅锁定版本 2.0，2026-12-20 核对）
 - [x] MIDI：算法合成是唯一实现，发布 ZIP 不含任何 MIDI 运行时、音色库、探针 EXE、测试夹具或本地 install 树（CPack 已固化）
 - [x] MIDI：无外部运行时时 MIDI 仍可播（从正式 ZIP 解压实测 `--audio-test demo.mid` 通过）；不存在错架构 DLL 问题
 - [x] 填好项目自身的 `LICENSE.txt`（已署名 `Copyright (c) 2026 hua`）
