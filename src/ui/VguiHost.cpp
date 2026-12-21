@@ -796,6 +796,7 @@ struct HotkeyTarget { Shell* shell; int action; };
 // 首页「最近播放」表格行：点一下即播放该曲。
 struct HomeRecentTarget { Shell* shell; std::string path; };
 void rebuild_content(Shell& shell);
+float detail_list_row_height(vgui_widget* list);
 void build_sidebar_into(vgui_widget* body, Shell& shell);
 void fill_playlist_tracks(Shell& shell);
 void on_mini_click(vgui_widget* widget, const vgui_event* event, void* user);
@@ -1241,6 +1242,7 @@ struct Shell {
 	Uint64 search_pending_at = 0;
 	int song_sort_mode = 0;   // 歌曲页排序：0 专辑(默认序)/1 标题/2 艺术家/3 时长/4 年份/5 播放次数/6 最近添加
 	Page current_page = Page::Home;
+	Uint64 page_fade_start = 0;   // 页面切换淡入起点（0 = 未在播；见 switch_page）
 	NavRow nav_rows[kNavCount] = {};
 	// 侧边栏里非导航的附加行（我的歌单、新建歌单），只为让它们也能响应悬停。
 	std::vector<NavRow> extra_rows;
@@ -1279,6 +1281,11 @@ struct Shell {
 	vgui_widget* queue_panel = nullptr;
 	vgui_widget* queue_count = nullptr;
 	vgui_widget* song_list = nullptr;
+	// 队列页历史区（当前之前的已播放段）：控件与重填缓存（键 = 队列版本 + 当前下标）。
+	vgui_widget* queue_history_panel = nullptr;
+	vgui_widget* queue_history_list = nullptr;
+	std::pair<std::uint64_t, std::size_t> shown_history_key = { 0, 0 };
+	bool shown_history_valid = false;
 
 	// 右键菜单不挂在 root 下，清空 root 时不会被一起销毁，
 	// 必须自己持有并显式销毁，否则切主题后旧菜单仍在（旧配色）。
@@ -2283,6 +2290,37 @@ void update_queue_view(Shell& shell)
 	vgui_widget_set_visible(shell.queue_panel, has_tracks);
 	const std::size_t current = shell.queue.playing_priority()
 		? music::playback::PlayQueue::npos : shell.queue.current_index();
+
+	// 历史区重填：只在队列结构或当前曲目变化时（本函数每帧都可能被调）。
+	if (shell.queue_history_list && shell.queue_history_panel)
+	{
+		const std::pair<std::uint64_t, std::size_t> key = { revision, current };
+		if (!shell.shown_history_valid || key != shell.shown_history_key)
+		{
+			shell.shown_history_valid = true;
+			shell.shown_history_key = key;
+			vgui_list_clear(shell.queue_history_list);
+			const std::size_t count = current == music::playback::PlayQueue::npos
+				? 0 : current;
+			const std::size_t begin = count > 10 ? count - 10 : 0;
+			const auto& tracks = shell.queue.tracks();
+			for (std::size_t i = begin; i < count && i < tracks.size(); ++i)
+			{
+				const std::string title = display_title(shell, tracks[i].path);
+				const std::string detail = display_detail(shell, tracks[i].path);
+				const vgui_item_id item = vgui_list_add_item(
+					shell.queue_history_list, title.c_str(),
+					reinterpret_cast<void*>(static_cast<std::uintptr_t>(i + 1)));
+				vgui_list_set_item_detail(shell.queue_history_list, item, detail.c_str());
+				mark_missing_row(shell.queue_history_list, item,
+					shell.library.find_by_path(tracks[i].path));
+			}
+			vgui_widget_set_size(shell.queue_history_list, 0.0f,
+				detail_list_row_height(shell.queue_history_list) *
+					static_cast<float>(count - begin));
+			vgui_widget_set_visible(shell.queue_history_panel, count > 0);
+		}
+	}
 	if (current != shell.shown_current)
 	{
 		shell.shown_current = current;
@@ -3210,6 +3248,20 @@ void on_song_activate(vgui_widget* widget, vgui_item_id item, void* user)
 	play_queue_index(*shell, static_cast<std::size_t>(raw - 1));
 }
 
+// 队列页历史区双击：行 user 同样存队列下标 + 1，跳回那一首播放。
+// 注意与 on_song_activate 的区别：必须从传入 widget 取 user（历史是另一张列表）。
+void on_history_activate(vgui_widget* widget, vgui_item_id item, void* user)
+{
+	auto* shell = static_cast<Shell*>(user);
+	if (!shell || !shell->audio)
+		return;
+	const auto raw = reinterpret_cast<std::uintptr_t>(
+		vgui_list_get_item_user(widget, item));
+	if (raw == 0 || raw - 1 >= shell->queue.size())
+		return;
+	play_queue_index(*shell, static_cast<std::size_t>(raw - 1));
+}
+
 void on_scan_click(vgui_widget* widget, const vgui_event* event, void* user)
 {
 	(void)widget;
@@ -3450,6 +3502,13 @@ void switch_page(Shell& shell, Page page)
 	shell.current_page = page;
 	set_active_nav(shell);
 	rebuild_content(shell);
+	// 页面切换淡入：内容区整体 180ms 淡入（帧循环推进，见 frame）。
+	// 「减少动画」开启时跳过（apply_animation_speed 已把样式动画放慢直通）。
+	if (!shell.reduce_animations && shell.content)
+	{
+		vgui_widget_set_opacity(shell.content, 0.0f);
+		shell.page_fade_start = SDL_GetTicks();
+	}
 }
 
 // 图标按钮的开关态：底色 + 字形 tint 一起切（不再有文字颜色可改）。
@@ -6292,6 +6351,24 @@ void build_queue(Shell& shell)
 	add_label(queue_panel,
 		"右键曲目可移除 / 加入歌单；拖动行可调整顺序；Ctrl+Z 撤销移除",
 		12.0f, kMuted);
+
+	// 历史区：当前曲目之前的已播放段（队列顺序，最近 10 首），双击跳回。
+	// 内容由 update_queue_view 按（队列版本，当前下标）变化重填；
+	// 没有已播放段时整段隐藏，不占布局。
+	vgui_widget* history_panel = vgui_widget_add(queue_panel, VGUI_PANEL, nullptr);
+	shell.queue_history_panel = history_panel;
+	vgui_widget_set_layout(history_panel, VGUI_LAYOUT_COLUMN);
+	vgui_widget_set_align_items(history_panel, VGUI_ALIGN_STRETCH);
+	vgui_widget_set_gap(history_panel, 4.0f);
+	make_flat(history_panel);
+	add_section_label(history_panel, "历史");
+	shell.queue_history_list = vgui_widget_add(history_panel, VGUI_LIST, nullptr);
+	vgui_widget_set_size(shell.queue_history_list, 0.0f,
+		detail_list_row_height(shell.queue_history_list) * 6.0f);
+	vgui_list_set_selection_mode(shell.queue_history_list, VGUI_SELECTION_SINGLE);
+	vgui_list_set_empty_text(shell.queue_history_list, "暂无历史");
+	vgui_list_on_activate(shell.queue_history_list, on_history_activate, &shell);
+	vgui_widget_set_visible(history_panel, 0);
 
 	shell.song_list = vgui_widget_add(queue_panel, VGUI_LIST, nullptr);
 	vgui_widget_set_size(shell.song_list, 0.0f, 0.0f);
@@ -9193,6 +9270,9 @@ void rebuild_content(Shell& shell)
 	// 同时重置队列视图修订号：content 被清空后控件已销毁，回到队列页时必须
 	// 重新填充列表，否则 update_queue_view 会因 revision 未变而跳过重填。
 	shell.song_list = nullptr;
+	shell.queue_history_panel = nullptr;
+	shell.queue_history_list = nullptr;
+	shell.shown_history_valid = false;
 	shell.queue_panel = nullptr;
 	shell.queue_count = nullptr;
 	shell.empty_card = nullptr;
@@ -11096,6 +11176,10 @@ void reset_ui_refs(Shell& shell)
 	shell.queue_panel = nullptr;
 	shell.queue_count = nullptr;
 	shell.song_list = nullptr;
+	shell.queue_history_panel = nullptr;
+	shell.queue_history_list = nullptr;
+	shell.shown_history_valid = false;
+	shell.page_fade_start = 0;
 	shell.next_up = nullptr;
 	shell.playlist_list = nullptr;
 	shell.playlist_tracks = nullptr;
@@ -12111,6 +12195,21 @@ struct VguiHost::Impl {
 		}
 		if (shell.pending_search_refresh)
 			refresh_search_results(shell);
+		// 页面切换淡入推进（switch_page 置位）：起点到现在满 180ms 后定格为不透明。
+		if (shell.page_fade_start != 0 && shell.content)
+		{
+			const float t = static_cast<float>(
+				SDL_GetTicks() - shell.page_fade_start) / 180.0f;
+			if (t >= 1.0f)
+			{
+				vgui_widget_set_opacity(shell.content, 1.0f);
+				shell.page_fade_start = 0;
+			}
+			else
+			{
+				vgui_widget_set_opacity(shell.content, 1.0f - (1.0f - t) * (1.0f - t));
+			}
+		}
 		layout_player_bar(shell, width);
 		refresh_player(shell);
 		smtc_tick();

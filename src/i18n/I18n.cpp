@@ -605,6 +605,8 @@ constexpr Entry kEntries[] = {
 	{"，点击查看曲目", ", click to view tracks"},
 	{"，跳过 ", ", skipped "},
 	{"全部", "All"},
+	{"历史", "History"},
+	{"暂无历史", "No history yet"},
 	{"歌词偏移", "Lyric offset"},
 	{"重置", "Reset"},
 	{"最小化到托盘", "Minimize to tray"},
