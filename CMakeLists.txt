@@ -9,7 +9,7 @@ if (POLICY CMP0141)
   set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT "$<IF:$<AND:$<C_COMPILER_ID:MSVC>,$<CXX_COMPILER_ID:MSVC>>,$<$<CONFIG:Debug,RelWithDebInfo>:EditAndContinue>,$<$<CONFIG:Debug,RelWithDebInfo>:ProgramDatabase>>")
 endif()
 
-project(music VERSION 0.3.1 LANGUAGES C CXX)
+project(music VERSION 0.3.2 LANGUAGES C CXX)
 
 if(WIN32)
     if(NOT CMAKE_C_COMPILER_ARCHITECTURE_ID STREQUAL "x64"
