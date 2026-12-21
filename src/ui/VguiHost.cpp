@@ -2082,6 +2082,13 @@ void capture_session(Shell& shell, const music::audio::Snapshot& snap)
 	s.desktop_lyrics_shadow_x = shell.desktop_lyrics_shadow_x;
 	s.desktop_lyrics_shadow_y = shell.desktop_lyrics_shadow_y;
 	s.desktop_lyrics_base_color = shell.desktop_lyrics_base_color;
+	// 当前页随会话保存：歌词页是整树骨架、启动恢复没有返回上下文，存它的返回页。
+	{
+		Page saved_page = shell.current_page == Page::Lyrics &&
+			shell.lyrics_return_page != Page::Lyrics
+			? shell.lyrics_return_page : shell.current_page;
+		s.page = static_cast<int>(saved_page == Page::Lyrics ? Page::Home : saved_page);
+	}
 	shell.store.set_session(std::move(s));
 }
 
@@ -12339,6 +12346,11 @@ bool VguiHost::create(const char* title, int width, int height)
 		self.shell.song_sort_mode = std::clamp(self.shell.store.song_sort_mode(), 0, 6);
 		self.shell.rg_enabled = self.shell.store.rg_enabled();
 	self.shell.minimize_to_tray = self.shell.store.minimize_to_tray();
+	// 恢复上次所在页：必须是 build_layout 之前定死；歌词页（序号为枚举末位）
+	// 不恢复（存的本来就是返回页），越界值回落首页（Shell 默认值）。
+	if (const int saved_page = self.shell.store.session().page;
+		saved_page >= 0 && saved_page < static_cast<int>(Page::Lyrics))
+		self.shell.current_page = static_cast<Page>(saved_page);
 		self.shell.spectrum_centered = self.shell.store.spectrum_centered();
 		self.shell.spectrum_flow = self.shell.store.spectrum_flow();
 		self.shell.gpu_prefer_low_power =

@@ -76,6 +76,9 @@ struct SessionState {
 	std::vector<std::string> queue;      // UTF-8 路径，顺序即队列顺序
 	std::int64_t current_index = -1;     // -1 表示无当前曲目
 	double position_ms = 0.0;
+	// 上次所在页面序号（VguiHost 的 Page 枚举序；歌词页存其返回页）。
+	// 旧文件缺键时为 0（首页）。
+	int page = 0;
 	float volume = 0.8f;
 	bool shuffle = false;
 	RepeatMode repeat = RepeatMode::Off;
