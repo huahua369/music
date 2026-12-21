@@ -196,6 +196,9 @@ public:
 	// ReplayGain 开关；旧文件缺键时为 false。
 	bool rg_enabled() const { return rg_enabled_; }
 	void set_rg_enabled(bool on) { rg_enabled_ = on; }
+	// 最小化到托盘：点最小化按钮时隐藏到系统托盘而非进任务栏；旧文件缺键时为 false。
+	bool minimize_to_tray() const { return minimize_to_tray_; }
+	void set_minimize_to_tray(bool on) { minimize_to_tray_ = on; }
 	// 歌词频谱「中央对称」样式（低频居中，中间高两边低）。
 	bool spectrum_centered() const { return spectrum_centered_; }
 	void set_spectrum_centered(bool on) { spectrum_centered_ = on; }
@@ -258,6 +261,7 @@ private:
 	bool gpu_single_frame_trial_ = false;
 	bool gpu_prefer_low_power_ = false;
 	bool rg_enabled_ = false;
+	bool minimize_to_tray_ = false;
 	bool spectrum_centered_ = false;
 	bool spectrum_flow_ = false;
 	std::string output_device_name_;

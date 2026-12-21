@@ -1442,6 +1442,8 @@ struct Shell {
 
 	// ReplayGain（P1）：响度归一开关（随 playback.json 持久化）。
 	bool rg_enabled = false;
+	// 最小化到托盘（随 playback.json 持久化）：最小化按钮改为隐藏窗口。
+	bool minimize_to_tray = false;
 	// 歌词频谱「中央对称」样式（低频居中、中间高两边低）。
 	bool spectrum_centered = false;
 	// 歌词频谱「流光变换」配色（色相随位置与时间流动）。
@@ -7964,6 +7966,19 @@ void on_output_device_click(vgui_widget* widget, const vgui_event* event, void* 
 	shell->pending_content_rebuild = true;
 }
 
+void on_minimize_to_tray_value(vgui_widget* widget, float value, void* user)
+{
+	(void)widget;
+	auto* shell = static_cast<Shell*>(user);
+	if (!shell)
+		return;
+	shell->minimize_to_tray = value > 0.5f;
+	shell->store.set_minimize_to_tray(shell->minimize_to_tray);
+	persist_now(*shell);
+	show_notice(*shell, shell->minimize_to_tray
+		? "最小化到托盘：开" : "最小化到托盘：关", 2000);
+}
+
 void on_rg_enabled_value(vgui_widget* widget, float value, void* user)
 {
 	(void)widget;
@@ -8937,6 +8952,8 @@ void build_settings(Shell& shell)
 	add_switch_row(playback, "睡眠定时（到点淡出并暂停）", shell.sleep_timer_on,
 		on_sleep_timer_value, &shell, false);
 	add_switch_row(playback, "开机启动", autostart_is_enabled(), on_autostart_value, &shell, false);
+	add_switch_row(playback, "最小化到托盘", shell.minimize_to_tray,
+		on_minimize_to_tray_value, &shell, false);
 	add_switch_row(playback, "关联音频文件（双击用本播放器打开）", music::ui::file_association_enabled(), on_file_assoc_value, &shell, false);
 	{
 		add_label(playback, "全局快捷键（点组合键按钮后按下新组合录制，Esc 取消）", 13.0f, kText);
@@ -11121,12 +11138,18 @@ struct VguiHost::Impl {
 #endif
 	app_mgr* app = nullptr;
 	SDL_Tray* tray = nullptr;
+	bool pending_hide_to_tray = false;  // 钩子拦下 SC_MINIMIZE 后置位，帧循环消费
+	bool pending_show_main = false;     // 单实例转交文件等：请求把主窗口带回前台
+	bool hidden_in_tray = false;        // 主窗口当前隐藏在系统托盘里
 	// 主窗口按需渲染：最近一次成功提交的时刻（播放中限 30fps），以及
 	// 冒烟测试强制逐帧绘制的开关（保持“渲染 N 帧”的原语义）。
 	Uint64 last_main_render_ms = 0;
 	bool smoke_render_all = false;
-	// 托盘菜单项回调载荷（命令编号），随托盘销毁回收。
-	std::vector<std::unique_ptr<int>> tray_targets;
+	// 托盘菜单项回调载荷（命令编号 + Impl 自我指针）。SDL 回调只有一个
+	// userdata 槽，两个值必须合一；之前把同一个指针同时当 Impl* 和 int*
+	// 解引用，点击托盘菜单即未定义行为（顺带修掉）。
+	struct TrayCmd { Impl* self; int cmd; };
+	std::vector<std::unique_ptr<TrayCmd>> tray_targets;
 
 	// SMTC：首次真实运行时注册到系统媒体面板；逐条执行面板/媒体键命令。
 	// 每帧与最小化路径都会调用。
@@ -11169,8 +11192,21 @@ struct VguiHost::Impl {
 		}
 	}
 
+	// 把主窗口从托盘隐藏/最小化带回前台（显示 + 置前）。
+	void show_main_window()
+	{
+		if (!window || !window->window)
+			return;
+		if (hidden_in_tray)
+		{
+			hidden_in_tray = false;
+			SDL_ShowWindow(window->window);
+		}
+		SDL_RaiseWindow(window->window);
+	}
+
 	// 托盘菜单命令（SDL_tray 回调在主线程触发）：
-	// 0=播放/暂停 1=上一首 2=下一首 3=退出
+	// 0=播放/暂停 1=上一首 2=下一首 3=显示主窗口 4=退出
 	void handle_tray_command(int cmd)
 	{
 		switch (cmd)
@@ -11187,6 +11223,9 @@ struct VguiHost::Impl {
 			break;
 		}
 		case 3:
+			show_main_window();
+			break;
+		case 4:
 			running = false;   // 正常退出路径：destroy 会落盘播放现场
 			break;
 		default:
@@ -11842,9 +11881,28 @@ struct VguiHost::Impl {
 		if (desktop_lyrics)
 			desktop_lyrics->present_pending();
 
-		// 最小化：交换链获取会阻塞/失败，跳过本帧绘制；但自动换歌、睡眠
+		// 最小化到托盘：钩子拦下 SC_MINIMIZE 后只置标志，隐藏动作留到帧循环
+		// 执行（钩子在消息处理同步触发，只适合最小工作）。单实例转交文件
+		// 时也要把窗口从托盘带回来，否则播放了用户也看不到。
+		if (pending_hide_to_tray)
+		{
+			pending_hide_to_tray = false;
+			if (shell.minimize_to_tray && tray && window->window)
+			{
+				SDL_HideWindow(window->window);
+				hidden_in_tray = true;
+			}
+		}
+		if (pending_show_main)
+		{
+			pending_show_main = false;
+			show_main_window();
+		}
+
+		// 最小化（或已隐藏到托盘）：交换链获取会阻塞/失败，跳过本帧绘制；但自动换歌、睡眠
 		// 定时、SMTC 等播放逻辑必须继续跑，否则最小化听歌到曲末就停摆。
-		if ((SDL_GetWindowFlags(window->window) & SDL_WINDOW_MINIMIZED) != 0)
+		if (hidden_in_tray ||
+			(SDL_GetWindowFlags(window->window) & SDL_WINDOW_MINIMIZED) != 0)
 		{
 			refresh_player(shell);
 			smtc_tick();
@@ -12280,6 +12338,7 @@ bool VguiHost::create(const char* title, int width, int height)
 		self.shell.reduce_animations = self.shell.store.reduce_animations();
 		self.shell.song_sort_mode = std::clamp(self.shell.store.song_sort_mode(), 0, 6);
 		self.shell.rg_enabled = self.shell.store.rg_enabled();
+	self.shell.minimize_to_tray = self.shell.store.minimize_to_tray();
 		self.shell.spectrum_centered = self.shell.store.spectrum_centered();
 		self.shell.spectrum_flow = self.shell.store.spectrum_flow();
 		self.shell.gpu_prefer_low_power =
@@ -12386,6 +12445,18 @@ bool VguiHost::create(const char* title, int width, int height)
 			}
 			return true;
 		}
+		if (msg->message == WM_SYSCOMMAND && (msg->wParam & 0xFFF0) == SC_MINIMIZE &&
+			msg->hwnd == self->hotkey_hwnd)
+		{
+			// 最小化到托盘（只管主窗口，迷你窗的最小化照常）：丢弃系统最小化命令
+			// （返回 false），改由帧循环隐藏窗口；托盘没建出来时放行走正常最小化。
+			if (self->shell.minimize_to_tray && self->tray)
+			{
+				self->pending_hide_to_tray = true;
+				return false;
+			}
+			return true;
+		}
 		if (msg->message != WM_COPYDATA)
 			return true;
 		const auto* cds = reinterpret_cast<const COPYDATASTRUCT*>(msg->lParam);
@@ -12417,11 +12488,13 @@ bool VguiHost::create(const char* title, int width, int height)
 		if (added > 0)
 		{
 			play_queue_index(shell, first);
+			// 窗口可能藏在托盘里：转交文件要顺带把主窗口带回来。
+			self->pending_show_main = true;
 			show_notice(shell, TZ("已加入 ") + std::to_string(added) +
 				" 首并开始播放", 2500);
 		}
 		return true;
-	}, this);
+	}, &self);  // 回调按 Impl* 解引用，必须传 &self（传 this 会错位）
 
 	// 全局快捷键（P2）：Ctrl+Alt+Space/←/→/↑/↓，窗口失焦也能控制播放。
 	// 注册失败（被其它程序占用）只记日志，不影响普通快捷键。
@@ -12505,7 +12578,7 @@ bool VguiHost::create(const char* title, int width, int height)
 			auto add_cmd = [&](const char* label, int cmd)
 			{
 				self.tray_targets.emplace_back(
-					std::make_unique<int>(cmd));
+					std::make_unique<Impl::TrayCmd>(&self, cmd));
 				SDL_TrayEntry* entry = SDL_InsertTrayEntryAt(menu, -1, label,
 					SDL_TRAYENTRY_BUTTON);
 				if (entry)
@@ -12513,17 +12586,18 @@ bool VguiHost::create(const char* title, int width, int height)
 					SDL_SetTrayEntryCallback(entry,
 						[](void* ud, SDL_TrayEntry*)
 						{
-							auto* self = static_cast<Impl*>(ud);
-							if (self)
-								self->handle_tray_command(*static_cast<int*>(ud));
+							auto* tc = static_cast<Impl::TrayCmd*>(ud);
+							if (tc && tc->self)
+								tc->self->handle_tray_command(tc->cmd);
 						}, self.tray_targets.back().get());
 				}
 			};
-			add_cmd("播放 / 暂停", 0);
-			add_cmd("上一首", 1);
-			add_cmd("下一首", 2);
+			add_cmd(TZ("显示主窗口"), 3);
+			add_cmd(TZ("播放 / 暂停"), 0);
+			add_cmd(TZ("上一首"), 1);
+			add_cmd(TZ("下一首"), 2);
 			SDL_InsertTrayEntryAt(menu, -1, nullptr, 0);   // label=null 即分隔线
-			add_cmd("退出", 3);
+			add_cmd(TZ("退出"), 4);
 		}
 	}
 	// 恢复窗口位置：目标点不在任何显示器上（拔掉显示器等）时保留默认
