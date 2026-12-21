@@ -112,8 +112,8 @@ dist/LICENSES-MANIFEST.txt     # 清单与生成时间
 
 ## 7. 发布前检查清单
 
-- [ ] `dumpbin -dependents` 确认没有新增非系统 DLL（若有，跑 §5 B）
-- [ ] `bash tools/collect-licenses.sh` 重新生成，确认 `taglib-MPL-1.1.txt` 与 `freetype.txt` 都在
+- [x] `dumpbin -dependents` 确认没有新增非系统 DLL（若有，跑 §5 B）（2026-12-21 对 Release exe 核对：仅系统 DLL，第三方库全部静态链接）
+- [x] `bash tools/collect-licenses.sh` 重新生成，确认 `taglib-MPL-1.1.txt` 与 `freetype.txt` 都在（2026-12-21 重新生成 30 份并核对，随 ZIP/NSIS 发布包分发）
 - [x] 「关于」或 README 里写上 §4 的 FreeType 致谢原文（已写入设置页「关于」卡片，2026-12-20）
 - [x] 注明 TagLib 版本与源码地址（MPL 的源码可得性要求；README 依赖说明与本文 §3 已注明版本 2.0 与 https://taglib.org/）
 - [x] 确认没有改动过 TagLib 源码；如有，公开那部分修改（本仓无 TagLib 源码补丁，`vcpkg.json` 的 overrides 仅锁定版本 2.0，2026-12-20 核对）
