@@ -604,6 +604,20 @@ constexpr Entry kEntries[] = {
 	{"，已显示前 ", ", showing first "},
 	{"，点击查看曲目", ", click to view tracks"},
 	{"，跳过 ", ", skipped "},
+	{"全部", "All"},
+	{"艺术家：", "Artist: "},
+	{"年份：", "Year: "},
+	{"重置筛选", "Reset filters"},
+	{"← 返回艺术家", "← Back to artists"},
+	{"热门歌曲", "Popular songs"},
+	{"全部歌曲", "All songs"},
+	{"暂无专辑", "No albums"},
+	{"暂无播放记录", "No plays yet"},
+	{"暂无歌曲", "No songs"},
+	{"这位艺术家已经不在曲库里了", "This artist is no longer in the library"},
+	{"没有符合筛选条件的专辑", "No albums match the filters"},
+	{"位艺术家，双击查看详情", " artists — double-click for details"},
+	{"」的艺术家", "\" artists"},
 };
 
 } // namespace

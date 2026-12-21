@@ -1306,6 +1306,17 @@ struct Shell {
 	// 专辑卡的回调载荷。vgui 只管裸指针不负责释放，卡片随内容区一起销毁，
 	// 所以由 Shell 持有，重建前统一清空（否则每次切页都漏一批）。
 	std::vector<std::unique_ptr<CardTarget>> album_card_targets;
+	// 专辑页按艺术家/年份筛选（空/0 = 全部）。选项每轮从曲库聚合填出，
+	// 筛选按钮在「全部 → 各选项…」之间循环；筛选仅会话内生效。
+	std::string album_filter_artist;
+	int album_filter_year = 0;
+	std::vector<std::string> album_artist_options;
+	std::vector<int> album_year_options;
+
+	// 艺术家页：列表视图每行存 artist_view 下标 + 1；详情非空时显示该艺术家
+	// 的热门歌曲、专辑与全部歌曲（切页或搜索词变化会清空）。
+	std::vector<std::string> artist_view;
+	std::string artist_detail_name;
 
 	// ---- 均衡器（十段图形 EQ） ----
 	// eq 是工作副本：UI 改动写这里，经 apply_eq 同步到 store 与引擎。
@@ -3294,10 +3305,14 @@ void on_card_click(vgui_widget* widget, const vgui_event* event, void* user)
 		return;
 	CardTarget* t = static_cast<CardTarget*>(user);
 	Shell* shell = t->shell;
-	// 进入该专辑的曲目详情（专辑页原地切换，见 build_albums）。
+	// 进入该专辑的曲目详情（专辑页原地切换，见 build_albums）；从首页或
+	// 艺术家详情点来的卡先切到专辑页，否则当前页根本不会渲染详情。
 	shell->album_detail_title = t->title;
 	shell->album_detail_artist = t->artist;
-	shell->pending_content_rebuild = true;
+	if (shell->current_page != Page::Albums)
+		switch_page(*shell, Page::Albums);
+	else
+		shell->pending_content_rebuild = true;
 }
 
 // 导航行三种态：选中（蓝底白字）、悬停（浅一档底色 + 提亮文字）、常态。
@@ -3415,6 +3430,9 @@ void switch_page(Shell& shell, Page page)
 		shell.album_detail_artist.clear();
 		shell.album_limit = kAlbumBatch;
 	}
+	// 离开艺术家页时退出详情；再进来回到艺术家列表。
+	if (page != Page::Artists)
+		shell.artist_detail_name.clear();
 	shell.current_page = page;
 	set_active_nav(shell);
 	rebuild_content(shell);
@@ -3500,6 +3518,12 @@ void apply_search(Shell& shell)
 		shell.album_limit = kAlbumBatch;
 		shell.pending_content_rebuild = true;
 	}
+	else if (shell.current_page == Page::Artists)
+	{
+		// 艺术家列表同样按搜索词过滤；条件变化后退出详情回列表。
+		shell.artist_detail_name.clear();
+		shell.pending_content_rebuild = true;
+	}
 }
 
 void on_search_text(vgui_widget* widget, const char* text, void* user)
@@ -3530,13 +3554,6 @@ void on_demo_activate(vgui_widget* widget, vgui_item_id item, void* user)
 	const char* title = vgui_list_get_item_text(widget, item);
 	show_notice(*shell, std::string("示例曲目「") + (title ? title : "") +
 		"」（曲库 M3 接入后可播放）", 2500);
-}
-
-void on_simple_activate(vgui_widget* widget, vgui_item_id item, void* user)
-{
-	auto* shell = static_cast<Shell*>(user);
-	const char* text = vgui_list_get_item_text(widget, item);
-	show_notice(*shell, std::string(text ? text : "") + TZ("（M3/M4 接入）"), 2000);
 }
 
 // ---- 曲目右键菜单 ----
@@ -4271,6 +4288,18 @@ void clear_search_or_selection(Shell& shell)
 			// 等输入或点击事件分发结束再销毁旧结果。
 			shell.pending_search_refresh = true;
 		}
+		else if (shell.current_page == Page::Albums)
+		{
+			shell.album_detail_title.clear();
+			shell.album_detail_artist.clear();
+			shell.album_limit = kAlbumBatch;
+			shell.pending_content_rebuild = true;
+		}
+		else if (shell.current_page == Page::Artists)
+		{
+			shell.artist_detail_name.clear();
+			shell.pending_content_rebuild = true;
+		}
 		return;
 	}
 	if (shell.song_list)
@@ -4998,6 +5027,288 @@ void on_album_back(vgui_widget* widget, const vgui_event* event, void* user)
 	shell->pending_content_rebuild = true;
 }
 
+// 专辑网格列数：按当前窗口宽估算内容区内宽。vgui 的 WRAP 面板在 COLUMN 里
+// 按「单列」测内在高度（可用宽取不到父级宽度），所以网格改手动分行：行高
+// 由卡片自然撑出，内容区纵向滚动才成立（WRAP 时只有首屏两行能看见）。
+int album_grid_columns(Shell& shell, float card_w)
+{
+	if (!shell.ui || card_w <= 0.0f)
+		return 1;
+	int win_w = 0;
+	vgui_context_get_size(shell.ui, &win_w, nullptr);
+	float scale = vgui_context_get_ui_scale(shell.ui);
+	if (scale <= 0.0f)
+		scale = 1.0f;
+	// 减侧栏与内容区左右内边距，再留一点滚动条余量，宁可少排一列也不溢出。
+	const float inner = win_w / scale - kSideBarW - 2.0f * kContentPad - 16.0f;
+	if (inner < card_w)
+		return 1;
+	const int cols = static_cast<int>((inner + 16.0f) / (card_w + 16.0f));
+	return std::max(cols, 1);
+}
+
+// 手动分行铺专辑卡：每行一个 ROW 面板（卡片自然高撑行高），行间由内容区
+// 的 gap(16) 与网格 gap 一致。count 只铺前 count 张（专辑页分批用）。
+void add_album_grid(vgui_widget* parent, Shell& shell,
+	const std::vector<music::library::AlbumRef>& albums, std::size_t count,
+	float card_w)
+{
+	const std::size_t total = std::min(count, albums.size());
+	if (total == 0)
+		return;
+	const int cols = album_grid_columns(shell, card_w);
+	for (std::size_t begin = 0; begin < total; begin += static_cast<std::size_t>(cols))
+	{
+		vgui_widget* row = vgui_widget_add(parent, VGUI_PANEL, nullptr);
+		vgui_widget_set_layout(row, VGUI_LAYOUT_ROW);
+		vgui_widget_set_align_items(row, VGUI_ALIGN_START);
+		vgui_widget_set_gap(row, 16.0f);
+		make_flat(row);
+		const std::size_t end =
+			std::min(total, begin + static_cast<std::size_t>(cols));
+		for (std::size_t i = begin; i < end; ++i)
+			make_album_card(row, shell, albums[i], card_w);
+	}
+}
+
+// 从全部专辑刷新筛选选项（艺术家按专辑艺术家计，年份只收有年份的）。
+// 当前筛选值已不在选项里（如重新扫描后）则自动清空，免得网格空转无解。
+void refresh_album_filter_options(Shell& shell,
+	const std::vector<music::library::AlbumRef>& albums)
+{
+	shell.album_artist_options.clear();
+	shell.album_year_options.clear();
+	for (const auto& a : albums)
+	{
+		if (!a.artist.empty() &&
+			std::find(shell.album_artist_options.begin(),
+				shell.album_artist_options.end(), a.artist) == shell.album_artist_options.end())
+			shell.album_artist_options.push_back(a.artist);
+		if (a.year > 0 &&
+			std::find(shell.album_year_options.begin(),
+				shell.album_year_options.end(), a.year) == shell.album_year_options.end())
+			shell.album_year_options.push_back(a.year);
+	}
+	std::sort(shell.album_artist_options.begin(), shell.album_artist_options.end());
+	std::sort(shell.album_year_options.begin(), shell.album_year_options.end());
+	if (!shell.album_filter_artist.empty() &&
+		std::find(shell.album_artist_options.begin(),
+			shell.album_artist_options.end(), shell.album_filter_artist) == shell.album_artist_options.end())
+		shell.album_filter_artist.clear();
+	if (shell.album_filter_year > 0 &&
+		std::find(shell.album_year_options.begin(),
+			shell.album_year_options.end(), shell.album_filter_year) == shell.album_year_options.end())
+		shell.album_filter_year = 0;
+}
+
+// 筛选循环：「全部」排首位，点一次进第一个选项，点过最后一个回「全部」。
+template <typename T>
+T next_filter_value(const std::vector<T>& options, const T& current, const T& all)
+{
+	if (current == all)
+		return options.empty() ? all : options.front();
+	for (std::size_t i = 0; i < options.size(); ++i)
+	{
+		if (options[i] != current)
+			continue;
+		return i + 1 < options.size() ? options[i + 1] : all;
+	}
+	return all;
+}
+
+void on_album_filter_artist_click(vgui_widget* widget, const vgui_event* event, void* user)
+{
+	(void)widget;
+	if (!event || event->type != VGUI_EVENT_CLICK || !user)
+		return;
+	auto* shell = static_cast<Shell*>(user);
+	shell->album_filter_artist = next_filter_value(
+		shell->album_artist_options, shell->album_filter_artist, std::string());
+	shell->album_limit = kAlbumBatch;
+	shell->pending_content_rebuild = true;
+}
+
+void on_album_filter_year_click(vgui_widget* widget, const vgui_event* event, void* user)
+{
+	(void)widget;
+	if (!event || event->type != VGUI_EVENT_CLICK || !user)
+		return;
+	auto* shell = static_cast<Shell*>(user);
+	shell->album_filter_year = next_filter_value(
+		shell->album_year_options, shell->album_filter_year, 0);
+	shell->album_limit = kAlbumBatch;
+	shell->pending_content_rebuild = true;
+}
+
+void on_album_filter_clear_click(vgui_widget* widget, const vgui_event* event, void* user)
+{
+	(void)widget;
+	if (!event || event->type != VGUI_EVENT_CLICK || !user)
+		return;
+	auto* shell = static_cast<Shell*>(user);
+	shell->album_filter_artist.clear();
+	shell->album_filter_year = 0;
+	shell->album_limit = kAlbumBatch;
+	shell->pending_content_rebuild = true;
+}
+
+// 艺术家聚合口径：原始艺术家为空时归到「未知艺术家」（LibraryService::artists），
+// 详情页按同一口径匹配曲目，保证列表行与详情严格对齐。
+std::string artist_display_name(const music::library::Track& t)
+{
+	return t.artist.empty() ? std::string("未知艺术家") : t.artist;
+}
+
+// 详情页内嵌列表的行高：与 vgui_list_row_height 同口径（样式 row_height=0
+// 时取字体行高 + 10）。列表高度按行数定死，不抢外层滚动剩余空间。
+float detail_list_row_height(vgui_widget* list)
+{
+	return vgui_widget_get_line_height(list) + 10.0f;
+}
+
+// 详情页段落标题（与首页 rp_head 同款行高/字号）。
+void add_section_head(vgui_widget* parent, const char* text)
+{
+	vgui_widget* head = vgui_widget_add(parent, VGUI_PANEL, nullptr);
+	vgui_widget_set_layout(head, VGUI_LAYOUT_ROW);
+	vgui_widget_set_align_items(head, VGUI_ALIGN_CENTER);
+	vgui_widget_set_size(head, 0.0f, 32.0f);
+	make_flat(head);
+	add_label(head, text, 18.0f, kText);
+}
+
+// 艺术家详情「返回」：清掉选中回到列表。
+void on_artist_back(vgui_widget* widget, const vgui_event* event, void* user)
+{
+	(void)widget;
+	if (!event || event->type != VGUI_EVENT_CLICK || !user)
+		return;
+	auto* shell = static_cast<Shell*>(user);
+	shell->artist_detail_name.clear();
+	shell->pending_content_rebuild = true;
+}
+
+// 艺术家列表双击：行 user 存 artist_view 下标 + 1，进该艺术家详情。
+void on_artist_activate(vgui_widget* widget, vgui_item_id item, void* user)
+{
+	auto* shell = static_cast<Shell*>(user);
+	if (!shell)
+		return;
+	const auto raw = reinterpret_cast<std::uintptr_t>(
+		vgui_list_get_item_user(widget, item));
+	if (raw == 0 || raw - 1 >= shell->artist_view.size())
+		return;
+	shell->artist_detail_name = shell->artist_view[raw - 1];
+	shell->pending_content_rebuild = true;
+}
+
+// 艺术家详情：热门歌曲（按播放次数）、专辑、全部歌曲。热门/全部共用
+// song_view（该艺术家全部曲目），双击任一行都从完整列表建队再播放，
+// 与歌曲页/专辑详情同一套语义。
+void build_artist_detail(Shell& shell)
+{
+	vgui_widget* c = shell.content;
+
+	vgui_widget* head = vgui_widget_add(c, VGUI_PANEL, nullptr);
+	vgui_widget_set_layout(head, VGUI_LAYOUT_ROW);
+	vgui_widget_set_align_items(head, VGUI_ALIGN_CENTER);
+	vgui_widget_set_size(head, 0.0f, 44.0f);
+	vgui_widget_set_gap(head, 12.0f);
+	vgui_widget* back = add_outlined_button(head, "← 返回艺术家", on_artist_back, &shell);
+	vgui_widget_set_size(back, 130.0f, 32.0f);
+
+	std::vector<const music::library::Track*> tracks;
+	double total_ms = 0.0;
+	for (const auto& t : shell.library.tracks())
+	{
+		if (artist_display_name(t) != shell.artist_detail_name)
+			continue;
+		tracks.push_back(&t);
+		total_ms += t.duration_ms;
+	}
+	if (tracks.empty())
+	{
+		add_label(c, "这位艺术家已经不在曲库里了", 13.0f, kMuted);
+		return;
+	}
+
+	const auto all_albums = shell.library.albums();
+	std::vector<music::library::AlbumRef> albums;
+	for (const auto& a : all_albums)
+		if (a.artist == shell.artist_detail_name)
+			albums.push_back(a);
+
+	add_label(c, shell.artist_detail_name.c_str(), 24.0f, kText);
+	const std::string sub = std::to_string(tracks.size()) + TZ(" 首 · ") +
+		std::to_string(albums.size()) + TZ(" 张专辑") + " · " + format_time(total_ms);
+	add_label(c, sub.c_str(), 12.0f, kMuted);
+
+	shell.song_view.clear();
+	shell.song_view.reserve(tracks.size());
+	for (const music::library::Track* t : tracks)
+		shell.song_view.push_back(t->id);
+
+	// 热门歌曲：播放次数降序，取前五；一次都没播过则只显示提示，
+	// 不摆一排 0 次的误导列表。次数取播放历史（Track.play_count 未与
+	// 历史同步、恒为 0，直接用它热门永远是空的）。
+	add_section_head(c, "热门歌曲");
+	std::vector<std::pair<int, const music::library::Track*>> hot;
+	for (const music::library::Track* t : tracks)
+	{
+		const int count = shell.store.play_count(t->path);
+		if (count > 0)
+			hot.emplace_back(count, t);
+	}
+	std::stable_sort(hot.begin(), hot.end(),
+		[](const std::pair<int, const music::library::Track*>& a,
+			const std::pair<int, const music::library::Track*>& b)
+		{
+			if (a.first != b.first)
+				return a.first > b.first;
+			return to_lower(a.second->title) < to_lower(b.second->title);
+		});
+	if (hot.size() > 5)
+		hot.resize(5);
+	if (hot.empty())
+	{
+		add_label(c, "暂无播放记录", 13.0f, kMuted);
+	}
+	else
+	{
+		vgui_widget* list = vgui_widget_add(c, VGUI_LIST, nullptr);
+		vgui_widget_set_size(list, 0.0f,
+			detail_list_row_height(list) * static_cast<float>(hot.size()));
+		vgui_list_set_selection_mode(list, VGUI_SELECTION_SINGLE);
+		vgui_list_set_empty_text(list, "暂无播放记录");
+		for (const auto& h : hot)
+			add_song_row(list, *h.second);
+		vgui_list_on_activate(list, on_library_song_activate, &shell);
+		vgui_widget_on_event(list, on_library_song_context, &shell);
+	}
+
+	// 专辑：该艺术家作为专辑艺术家的唱片（与专辑页聚合口径一致）。
+	add_section_head(c, "专辑");
+	if (albums.empty())
+		add_label(c, "暂无专辑", 13.0f, kMuted);
+	else
+		add_album_grid(c, shell, albums, albums.size(), 120.0f);
+
+	// 全部歌曲：高度封顶 10 行内部滚动，页面其余部分靠外层滚动看，不抢滚轮。
+	add_section_head(c, "全部歌曲");
+	{
+		const std::size_t shown = std::min<std::size_t>(tracks.size(), 10);
+		vgui_widget* list = vgui_widget_add(c, VGUI_LIST, nullptr);
+		vgui_widget_set_size(list, 0.0f,
+			detail_list_row_height(list) * static_cast<float>(shown));
+		vgui_list_set_selection_mode(list, VGUI_SELECTION_SINGLE);
+		vgui_list_set_empty_text(list, "暂无歌曲");
+		for (const music::library::Track* t : tracks)
+			add_song_row(list, *t);
+		vgui_list_on_activate(list, on_library_song_activate, &shell);
+		vgui_widget_on_event(list, on_library_song_context, &shell);
+	}
+}
+
 // 专辑详情：返回按钮 + 专辑信息 + 该专辑曲目列表。曲目填进 song_view 后
 // 双击走的是歌曲页同一个 replace_queue_with_library，所以队列语义一致。
 void build_album_detail(Shell& shell)
@@ -5012,10 +5323,9 @@ void build_album_detail(Shell& shell)
 	vgui_widget* back = add_outlined_button(head, "← 返回专辑", on_album_back, &shell);
 	vgui_widget_set_size(back, 120.0f, 32.0f);
 
-	add_label(c, shell.album_detail_title.c_str(), 24.0f, kText);
-
 	std::vector<const music::library::Track*> tracks;
 	double total_ms = 0.0;
+	std::string cover;
 	for (const auto& t : shell.library.tracks())
 	{
 		const std::string ar = t.album_artist.empty() ? t.artist : t.album_artist;
@@ -5023,9 +5333,13 @@ void build_album_detail(Shell& shell)
 			continue;
 		tracks.push_back(&t);
 		total_ms += t.duration_ms;
+		// 封面取专辑内第一首带封面的曲目（与专辑卡同口径）。
+		if (cover.empty() && !t.cover.empty())
+			cover = t.cover;
 	}
 	if (tracks.empty())
 	{
+		add_label(c, shell.album_detail_title.c_str(), 24.0f, kText);
 		add_label(c, "这张专辑已经不在曲库里了", 13.0f, kMuted);
 		return;
 	}
@@ -5038,7 +5352,44 @@ void build_album_detail(Shell& shell)
 	if (!sub.empty())
 		sub += " · ";
 	sub += std::to_string(tracks.size()) + TZ(" 首 · ") + format_time(total_ms);
-	add_label(c, sub.c_str(), 12.0f, kMuted);
+
+	// 封面 + 标题/副标题横排（与专辑卡同一套封面渲染）。
+	vgui_widget* info = vgui_widget_add(c, VGUI_PANEL, nullptr);
+	vgui_widget_set_layout(info, VGUI_LAYOUT_ROW);
+	vgui_widget_set_align_items(info, VGUI_ALIGN_CENTER);
+	vgui_widget_set_gap(info, 16.0f);
+	make_flat(info);
+	vgui_widget* art = vgui_widget_add(info, VGUI_PANEL, nullptr);
+	vgui_widget_set_layout(art, VGUI_LAYOUT_COLUMN);
+	vgui_widget_set_align_items(art, VGUI_ALIGN_CENTER);
+	vgui_widget_set_justify(art, VGUI_JUSTIFY_CENTER);
+	vgui_widget_set_padding(art, 0.0f, 0.0f, 0.0f, 0.0f);
+	vgui_widget_set_gap(art, 0.0f);
+	vgui_widget_set_size(art, 140.0f, 140.0f);
+	vgui_widget_set_rounding(art, kRadiusCover);
+	vgui_widget_set_background(art, album_color(shell.album_detail_title));
+	if (vgui_texture* tex = cover_texture(shell, cover))
+	{
+		vgui_widget* img = vgui_widget_add(art, VGUI_IMAGE, nullptr);
+		vgui_widget_set_size(img, 140.0f, 140.0f);
+		vgui_widget_set_rounding(img, kRadiusCover);
+		vgui_image_set_texture(img, tex);
+		vgui_image_set_fit(img, VGUI_IMAGE_FIT_COVER);
+		vgui_widget_set_border(img, kTransparent, 0.0f);
+		vgui_widget_set_input_enabled(img, 0);
+	}
+	else
+	{
+		add_label(art, "♪", 56.0f, kAccent);
+	}
+	vgui_widget_set_input_enabled(art, 0);
+	vgui_widget* texts = vgui_widget_add(info, VGUI_PANEL, nullptr);
+	vgui_widget_set_layout(texts, VGUI_LAYOUT_COLUMN);
+	vgui_widget_set_align_items(texts, VGUI_ALIGN_START);
+	vgui_widget_set_gap(texts, 6.0f);
+	make_flat(texts);
+	add_label(texts, shell.album_detail_title.c_str(), 24.0f, kText);
+	add_label(texts, sub.c_str(), 12.0f, kMuted);
 
 	vgui_widget* list = vgui_widget_add(c, VGUI_LIST, nullptr);
 	vgui_widget_set_size(list, 0.0f, 0.0f);
@@ -5076,6 +5427,9 @@ void build_albums(Shell& shell)
 		return;
 	}
 
+	// 筛选选项每轮从全部专辑聚合（筛选按钮在选项间循环，见 on_album_filter_*）。
+	refresh_album_filter_options(shell, albums);
+
 	// 顶栏搜索同样过滤专辑页 —— 上千张专辑时，搜索是缩小网格规模最直接
 	// 的方式（也是「显示更多」之外的另一条路）。
 	if (!shell.search_query.empty())
@@ -5088,12 +5442,64 @@ void build_albums(Shell& shell)
 				filtered.push_back(std::move(a));
 		}
 		albums = std::move(filtered);
-		if (albums.empty())
+	}
+
+	// 按艺术家/年份筛选（与搜索词叠加；筛选只在本次运行内有效）。
+	if (!shell.album_filter_artist.empty())
+	{
+		std::vector<music::library::AlbumRef> filtered;
+		for (auto& a : albums)
+			if (a.artist == shell.album_filter_artist)
+				filtered.push_back(std::move(a));
+		albums = std::move(filtered);
+	}
+	if (shell.album_filter_year > 0)
+	{
+		std::vector<music::library::AlbumRef> filtered;
+		for (auto& a : albums)
+			if (a.year == shell.album_filter_year)
+				filtered.push_back(std::move(a));
+		albums = std::move(filtered);
+	}
+
+	// 筛选行：艺术家/年份循环按钮 + 生效时才出现的重置按钮。
+	{
+		vgui_widget* row = vgui_widget_add(c, VGUI_PANEL, nullptr);
+		vgui_widget_set_layout(row, VGUI_LAYOUT_ROW);
+		vgui_widget_set_align_items(row, VGUI_ALIGN_CENTER);
+		vgui_widget_set_size(row, 0.0f, 40.0f);
+		vgui_widget_set_gap(row, 10.0f);
+		make_flat(row);
+		const std::string artist_text = TZ("艺术家：") +
+			(shell.album_filter_artist.empty() ? TZ("全部") : shell.album_filter_artist);
+		vgui_widget* artist_btn = add_outlined_button(row, artist_text.c_str(),
+			on_album_filter_artist_click, &shell);
+		vgui_widget_set_size(artist_btn, 210.0f, 34.0f);
+		const std::string year_text = TZ("年份：") +
+			(shell.album_filter_year > 0 ? std::to_string(shell.album_filter_year) : TZ("全部"));
+		vgui_widget* year_btn = add_outlined_button(row, year_text.c_str(),
+			on_album_filter_year_click, &shell);
+		vgui_widget_set_size(year_btn, 140.0f, 34.0f);
+		if (!shell.album_filter_artist.empty() || shell.album_filter_year > 0)
+		{
+			vgui_widget* clear_btn = add_outlined_button(row, "重置筛选",
+				on_album_filter_clear_click, &shell);
+			vgui_widget_set_size(clear_btn, 110.0f, 34.0f);
+		}
+	}
+
+	if (albums.empty())
+	{
+		if (!shell.search_query.empty())
 		{
 			add_label(c, (TZ("没有匹配「") + shell.search_raw + TZ("」的专辑")).c_str(),
 				13.0f, kMuted);
-			return;
 		}
+		else
+		{
+			add_label(c, "没有符合筛选条件的专辑", 13.0f, kMuted);
+		}
+		return;
 	}
 
 	const std::size_t shown = std::min(albums.size(), shell.album_limit);
@@ -5105,8 +5511,7 @@ void build_albums(Shell& shell)
 	else
 		head += "，点击查看曲目";
 
-	// 提示行与「显示更多」放同一个 ROW：放到网格之后会被 grow=1 的网格
-	// 盖住，点不到（PANEL 的 hit-test 会停在网格上）。
+	// 提示行与「显示更多」放同一个 ROW。
 	vgui_widget* bar = vgui_widget_add(c, VGUI_PANEL, nullptr);
 	vgui_widget_set_layout(bar, VGUI_LAYOUT_ROW);
 	vgui_widget_set_align_items(bar, VGUI_ALIGN_CENTER);
@@ -5124,21 +5529,24 @@ void build_albums(Shell& shell)
 		vgui_widget_set_size(button, 210.0f, 30.0f);
 	}
 
-	vgui_widget* grid = vgui_widget_add(c, VGUI_PANEL, nullptr);
-	vgui_widget_set_layout(grid, VGUI_LAYOUT_WRAP);
-	vgui_widget_set_align_items(grid, VGUI_ALIGN_START);
-	vgui_widget_set_gap(grid, 16.0f);
-	vgui_widget_set_grow(grid, 1.0f);
-	for (std::size_t i = 0; i < shown; ++i)
-		make_album_card(grid, shell, albums[i], 140.0f);
+	// 手动分行而非 WRAP：WRAP 在 COLUMN 里的内在高度按单列算，网格既不
+	// 滚动也会溢出盖住后面的行（见 add_album_grid 注释）。
+	add_album_grid(c, shell, albums, shown, 140.0f);
 }
 
 void build_artists(Shell& shell)
 {
+	// 选中某位艺术家时显示详情。
+	if (!shell.artist_detail_name.empty())
+	{
+		build_artist_detail(shell);
+		return;
+	}
+
 	vgui_widget* c = shell.content;
 	add_label(c, "艺术家", 24.0f, kText);
 
-	const auto artists = shell.library.artists();
+	std::vector<music::library::ArtistRef> artists = shell.library.artists();
 	if (artists.empty())
 	{
 		add_label(c, shell.library.folders().empty()
@@ -5146,15 +5554,50 @@ void build_artists(Shell& shell)
 			: "正在扫描曲库…", 13.0f, kMuted);
 		return;
 	}
-	add_label(c, "详情页在 M3 接入", 13.0f, kMuted);
+
+	// 顶栏搜索同样过滤艺术家列表（详情在 apply_search 里退出）。
+	if (!shell.search_query.empty())
+	{
+		std::vector<music::library::ArtistRef> filtered;
+		for (auto& a : artists)
+		{
+			if (to_lower(a.name).find(shell.search_query) != std::string::npos)
+				filtered.push_back(std::move(a));
+		}
+		artists = std::move(filtered);
+		if (artists.empty())
+		{
+			add_label(c, (TZ("没有匹配「") + shell.search_raw + TZ("」的艺术家")).c_str(),
+				13.0f, kMuted);
+			return;
+		}
+	}
+
+	const std::string hint = TZ("共 ") + std::to_string(artists.size()) +
+		TZ(" 位艺术家，双击查看详情");
+	add_label(c, hint.c_str(), 12.0f, kMuted);
 
 	vgui_widget* list = vgui_widget_add(c, VGUI_LIST, nullptr);
+	// 显式清零宽高需求，才能让父级 COLUMN + ALIGN_STRETCH 把它撑满内容区
+	// （与歌曲页列表同一处理；只设 grow 时宽度停留在默认 220）。
+	vgui_widget_set_size(list, 0.0f, 0.0f);
 	vgui_widget_set_grow(list, 1.0f);
 	vgui_list_set_selection_mode(list, VGUI_SELECTION_SINGLE);
 	vgui_list_set_empty_text(list, "暂无艺术家");
+	shell.artist_view.clear();
+	shell.artist_view.reserve(artists.size());
 	for (const auto& a : artists)
-		vgui_list_add_item(list, a.name.c_str(), nullptr);
-	vgui_list_on_activate(list, on_simple_activate, &shell);
+	{
+		shell.artist_view.push_back(a.name);
+		// 行 user 存下标 + 1：0 留给「非法行」语义，名字本身不进回调载荷。
+		const vgui_item_id item = vgui_list_add_item(list,
+			L10N(list, a.name.c_str()),
+			reinterpret_cast<void*>(shell.artist_view.size()));
+		const std::string detail = std::to_string(a.track_count) +
+			TZ(" 首 · ") + format_time(a.duration_ms);
+		vgui_list_set_item_detail(list, item, detail.c_str());
+	}
+	vgui_list_on_activate(list, on_artist_activate, &shell);
 }
 
 // ---- M4 歌单页 ----
@@ -8775,6 +9218,7 @@ void rebuild_content(Shell& shell)
 	// 可见曲目列表随页面重建：留着上一页的残量会让「本页没填列表却双击
 	// 某行」按旧列表入队。
 	shell.song_view.clear();
+	shell.artist_view.clear();
 	const bool profile = SDL_getenv("MUSIC_LIB_PROFILE") != nullptr;
 	const std::uint64_t t_page = profile ? SDL_GetTicks() : 0;
 	switch (shell.current_page)
@@ -12311,9 +12755,9 @@ int VguiHost::run(int max_frames)
 		if (ui_stress && frames % 3 == 0)
 		{
 			static const Page cycle[] =
-				{ Page::Albums, Page::Songs, Page::Playlists, Page::Settings,
-				  Page::ScanResults };
-			switch_page(impl_->shell, cycle[(stress_step++) % 5]);
+				{ Page::Albums, Page::Songs, Page::Artists, Page::Playlists,
+				  Page::Settings, Page::ScanResults };
+			switch_page(impl_->shell, cycle[(stress_step++) % 6]);
 		}
 		if (max_frames > 0 && ++frames >= max_frames)
 			break;
