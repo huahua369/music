@@ -11912,7 +11912,7 @@ bool VguiHost::create(const char* title, int width, int height)
 	apply_animation_speed(self.shell);
 	vgui_context_set_size(self.ui, win_w, win_h);
 	self.shell.audio = &self.audio;
-	self.shell.mini_host = this;
+	self.shell.mini_host = &self;
 	self.shell.mini_create_fn = [](Shell* s) {
 		return static_cast<Impl*>(s->mini_host)->create_mini_player();
 	};
@@ -12030,7 +12030,8 @@ bool VguiHost::create(const char* title, int width, int height)
 
 	if (SDL_getenv("MUSIC_MINI_TEST"))
 	{
-		const bool ok = self.create_mini_player();
+		// 走和播放栏「迷你」按钮相同的转发回调，覆盖 mini_host 指针对齐。
+		const bool ok = self.shell.mini_create_fn && self.shell.mini_create_fn(&self.shell);
 		app_log(ok ? "INFO" : "ERROR", "mini player test create");
 	}
 

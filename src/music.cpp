@@ -4521,7 +4521,8 @@ int run_player(const std::vector<std::string>& args)
 	HANDLE single_instance = CreateMutexW(nullptr, FALSE, kSingleInstanceMutex);
 	const bool already_running = single_instance &&
 		WaitForSingleObject(single_instance, 0) == WAIT_TIMEOUT;
-	if (already_running)
+	// 冒烟测试需要独立启动窗口（可在主程序运行时并行跑），不参与单实例转交。
+	if (already_running && !smoke_test)
 	{
 		const HWND existing = ::FindWindowW(nullptr,
 			L"音乐 — 本地音乐播放器");
