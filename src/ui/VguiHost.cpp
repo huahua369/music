@@ -1512,6 +1512,10 @@ struct Shell {
 	std::string shown_lyrics_album;
 	std::string shown_lyrics_source;
 	std::string shown_lyrics_cover;
+	vgui_widget* lyrics_backdrop = nullptr;    // 封面模糊背景（自绘）
+	vgui_widget* lyrics_offset_slider = nullptr;
+	int lyrics_offset_ms = 0;                   // 用户校准偏移：正值 = 歌词提前（同 LRC [offset:]）
+	std::string shown_lyrics_offset;
 
 	// ---- 歌词页频谱（真实 FFT，UI 侧只做平滑/峰值保持）----
 	vgui_widget* spectrum_widget = nullptr;
@@ -2082,6 +2086,7 @@ void capture_session(Shell& shell, const music::audio::Snapshot& snap)
 	s.desktop_lyrics_shadow_x = shell.desktop_lyrics_shadow_x;
 	s.desktop_lyrics_shadow_y = shell.desktop_lyrics_shadow_y;
 	s.desktop_lyrics_base_color = shell.desktop_lyrics_base_color;
+	s.lyrics_offset_ms = shell.lyrics_offset_ms;
 	// 当前页随会话保存：歌词页是整树骨架、启动恢复没有返回上下文，存它的返回页。
 	{
 		Page saved_page = shell.current_page == Page::Lyrics &&
@@ -9899,6 +9904,39 @@ void on_lyrics_back_click(vgui_widget* widget, const vgui_event* event, void* us
 	leave_lyrics(*static_cast<Shell*>(user));
 }
 
+std::string format_lyrics_offset(int ms)
+{
+	return ms == 0 ? std::string("0ms")
+		: (ms > 0 ? "+" : "") + std::to_string(ms) + "ms";
+}
+
+// 歌词偏移滑杆：拖动逐事件触发，只改内存值（capture_session 随会话节流落盘，
+// 退出也走同一条捕获路径）；高亮/跟随/点击跳转下一帧即按新偏移生效。
+void on_lyrics_offset_value(vgui_widget* widget, float value, void* user)
+{
+	(void)widget;
+	auto* shell = static_cast<Shell*>(user);
+	if (!shell)
+		return;
+	shell->lyrics_offset_ms = std::clamp(
+		static_cast<int>(std::lround(value)), -2000, 2000);
+	shell->shown_lyrics_offset = format_lyrics_offset(shell->lyrics_offset_ms);
+}
+
+void on_lyrics_offset_reset(vgui_widget* widget, const vgui_event* event, void* user)
+{
+	(void)widget;
+	if (!event || event->type != VGUI_EVENT_CLICK || !user)
+		return;
+	auto* shell = static_cast<Shell*>(user);
+	// set_value 会回调 on_lyrics_offset_value 统一刷新数值标签；
+	// 滑杆还没建好时直接写内存值并刷标签。
+	shell->lyrics_offset_ms = 0;
+	shell->shown_lyrics_offset = format_lyrics_offset(0);
+	if (shell->lyrics_offset_slider)
+		vgui_widget_set_value(shell->lyrics_offset_slider, 0.0f);
+}
+
 void on_lyric_line_click(vgui_widget* widget, const vgui_event* event, void* user)
 {
 	(void)widget;
@@ -9911,7 +9949,9 @@ void on_lyric_line_click(vgui_widget* widget, const vgui_event* event, void* use
 	if (!shell.audio || target->revision != shell.lyrics_revision ||
 		target->index >= shell.lyrics.lines.size())
 		return;
-	const double at = std::max(0.0, shell.lyrics.lines[target->index].time_ms);
+	// 跳转目标同样扣掉校准偏移：点哪一行就听到哪一句的起唱点。
+	const double at = std::max(0.0,
+		shell.lyrics.lines[target->index].time_ms - shell.lyrics_offset_ms);
 	const auto snap = shell.audio->snapshot();
 	if (snap.advance_path != shell.lyrics_path || !shell.audio->seek(at, snap.playback_id))
 		return;
@@ -10275,7 +10315,11 @@ void update_lyrics(Shell& shell, const music::audio::Snapshot& snap)
 	if (shell.lyrics.lines.empty())
 		return;
 
-	const std::size_t at = shell.lyrics.highlight_at(snap.position_ms);
+	// 校准偏移：正值让歌词提前（与 LRC [offset:] 同口径），等价于把播放位置
+	// 往后拨 offset 再去比行时间；高亮、行进度与逐字进度共用同一个 lyric_pos。
+	const double lyric_pos = std::max(0.0,
+		snap.position_ms + shell.lyrics_offset_ms);
+	const std::size_t at = shell.lyrics.highlight_at(lyric_pos);
 	const bool leading = at == music::library::Lyrics::npos;
 	const std::size_t shown = leading ? 0 : at;
 	if (shown != shell.lyrics_active || leading != shell.lyrics_leading)
@@ -10294,7 +10338,7 @@ void update_lyrics(Shell& shell, const music::audio::Snapshot& snap)
 	else if (shown < shell.lyrics_rows.size())
 	{
 		const auto& line = shell.lyrics.lines[shown];
-		shell.lyrics_rows[shown]->progress = line.progress_at(snap.position_ms,
+		shell.lyrics_rows[shown]->progress = line.progress_at(lyric_pos,
 			shell.lyrics.end_at(shown, snap.duration_ms));
 	}
 	if (SDL_GetTicks() < shell.lyrics_follow_at)
@@ -10737,6 +10781,33 @@ void draw_spectrum(vgui_widget*, ovg_ctx_cb* cb, rvg_t* vg,
 	}
 }
 
+// 歌词页背景：当前封面放大铺满舞台（256px 缩略图拉伸天然柔化，近似模糊带），
+// 再盖一层主题底色压低存在感，保证歌词与唱片信息可读。无封面时只剩底色。
+void draw_lyrics_backdrop(vgui_widget* widget, ovg_ctx_cb* cb, rvg_t* vg,
+	float x, float y, float w, float h, float dt, void* user)
+{
+	(void)dt;
+	if (!cb || !vg || !widget || w <= 1.0f || h <= 1.0f)
+		return;
+	auto* shell = static_cast<Shell*>(user);
+	if (!shell)
+		return;
+	if (vgui_texture* tex = cover_texture(*shell, shell->shown_lyrics_cover))
+	{
+		vgui_custom_draw_texture_fit(widget, cb, vg, tex, x, y, w, h,
+			VGUI_IMAGE_FIT_COVER, static_cast<vgui_color>(0xFFFFFFFFu));
+	}
+	const vgui_color veil = pick(0x990A0E16u, 0xB3F4F6FAu);
+	cb->new_path(vg);
+	cb->rectangle(vg, x, y, w, h);
+	cb->set_source_rgba(vg,
+		static_cast<float>((veil >> 16) & 0xFFu) / 255.0f,
+		static_cast<float>((veil >> 8) & 0xFFu) / 255.0f,
+		static_cast<float>(veil & 0xFFu) / 255.0f,
+		static_cast<float>((veil >> 24) & 0xFFu) / 255.0f);
+	cb->fill(vg);
+}
+
 void build_lyrics_layout(vgui_context* ui, Shell& shell)
 {
 	vgui_widget* root = vgui_root(ui);
@@ -10761,13 +10832,22 @@ void build_lyrics_layout(vgui_context* ui, Shell& shell)
 	vgui_widget_set_input_enabled(spacer, 0);
 	add_label(header, "Esc / L 返回", 12.0f, kMuted);
 
+	// 舞台改绝对布局：底层是封面背景（draw_lyrics_backdrop），左右两栏按锚点
+	// 定位。原 ROW 的内边距（左48/上12/右48/下26）与左栏宽300、栏间距56
+	// 原样保留在锚点里。
 	vgui_widget* stage = vgui_widget_add(root, VGUI_PANEL, nullptr);
-	vgui_widget_set_layout(stage, VGUI_LAYOUT_ROW);
-	vgui_widget_set_align_items(stage, VGUI_ALIGN_STRETCH);
+	vgui_widget_set_layout(stage, VGUI_LAYOUT_ABSOLUTE);
 	vgui_widget_set_grow(stage, 1.0f);
-	vgui_widget_set_padding(stage, 48.0f, 12.0f, 48.0f, 26.0f);
-	vgui_widget_set_gap(stage, 56.0f);
+	vgui_widget_set_padding(stage, 0.0f, 0.0f, 0.0f, 0.0f);
 	vgui_widget_set_background(stage, kBackground);
+	vgui_widget* backdrop = vgui_widget_add(stage, VGUI_CUSTOM, nullptr);
+	vgui_widget_set_anchor(backdrop, VGUI_ANCHOR_STRETCH, VGUI_ANCHOR_STRETCH, 0.0f, 0.0f, 0);
+	vgui_widget_set_background(backdrop, kTransparent);
+	vgui_widget_set_border(backdrop, kTransparent, 0.0f);
+	vgui_widget_set_input_enabled(backdrop, 0);
+	vgui_custom_set_draw(backdrop, draw_lyrics_backdrop, &shell);
+	vgui_custom_set_clip_content(backdrop, 1);
+	shell.lyrics_backdrop = backdrop;
 
 	// 左侧：唱片封面 + 曲目信息。
 	vgui_widget* left = vgui_widget_add(stage, VGUI_PANEL, nullptr);
@@ -10775,7 +10855,9 @@ void build_lyrics_layout(vgui_context* ui, Shell& shell)
 	vgui_widget_set_align_items(left, VGUI_ALIGN_CENTER);
 	vgui_widget_set_justify(left, VGUI_JUSTIFY_CENTER);
 	vgui_widget_set_size(left, 300.0f, 0.0f);
-	vgui_widget_set_gap(left, 12.0f);
+	vgui_widget_set_pos(left, 48.0f, 12.0f);
+	vgui_widget_set_anchor(left, VGUI_ANCHOR_START, VGUI_ANCHOR_STRETCH, 0.0f, 26.0f, 0);
+	vgui_widget_set_gap(left, 8.0f);
 	make_flat(left);
 	vgui_widget* top_flex = vgui_widget_add(left, VGUI_PANEL, nullptr);
 	vgui_widget_set_grow(top_flex, 1.0f);
@@ -10830,6 +10912,30 @@ void build_lyrics_layout(vgui_context* ui, Shell& shell)
 	vgui_widget_set_max_size(shell.lyrics_source, 300.0f, 0.0f);
 	vgui_widget_set_text_align(shell.lyrics_source, 0.5f, 0.5f);
 	shell.lyrics_action = add_label(left, "", 12.0f, kMuted);
+	// 歌词时间校准行：滑杆整体挪动高亮/逐字进度/点击跳转，正值 = 歌词提前
+	// （与 LRC [offset:] 同口径）；偏移随会话保存，重启后由 create 恢复。
+	{
+		vgui_widget* offset_row = vgui_widget_add(left, VGUI_PANEL, nullptr);
+		vgui_widget_set_layout(offset_row, VGUI_LAYOUT_ROW);
+		vgui_widget_set_align_items(offset_row, VGUI_ALIGN_CENTER);
+		vgui_widget_set_size(offset_row, 300.0f, 30.0f);
+		vgui_widget_set_gap(offset_row, 8.0f);
+		make_flat(offset_row);
+		add_label(offset_row, "歌词偏移", 12.0f, kMuted);
+		shell.lyrics_offset_slider = vgui_widget_add(offset_row, VGUI_SLIDER, nullptr);
+		vgui_widget_set_grow(shell.lyrics_offset_slider, 1.0f);
+		vgui_widget_set_range(shell.lyrics_offset_slider, -2000.0f, 2000.0f);
+		vgui_widget_set_step(shell.lyrics_offset_slider, 50.0f);
+		vgui_widget_set_value(shell.lyrics_offset_slider,
+			static_cast<float>(shell.lyrics_offset_ms));
+		vgui_widget_set_accent(shell.lyrics_offset_slider, kAccent);
+		vgui_widget_on_value(shell.lyrics_offset_slider, on_lyrics_offset_value, &shell);
+		shell.shown_lyrics_offset = format_lyrics_offset(shell.lyrics_offset_ms);
+		add_value_label(offset_row, &shell.shown_lyrics_offset, 64.0f);
+		vgui_widget* offset_reset = add_link_button(offset_row, "重置",
+			on_lyrics_offset_reset, &shell);
+		vgui_widget_set_size(offset_reset, 44.0f, 28.0f);
+	}
 	vgui_widget* bottom_flex = vgui_widget_add(left, VGUI_PANEL, nullptr);
 	vgui_widget_set_grow(bottom_flex, 1.0f);
 	make_flat(bottom_flex);
@@ -10839,6 +10945,9 @@ void build_lyrics_layout(vgui_context* ui, Shell& shell)
 	vgui_widget_set_layout(right, VGUI_LAYOUT_COLUMN);
 	vgui_widget_set_align_items(right, VGUI_ALIGN_STRETCH);
 	vgui_widget_set_grow(right, 1.0f);
+	// 绝对布局下的定位：左缘 = 48 + 左栏300 + 间距56，右缘留 48，下留 26。
+	vgui_widget_set_pos(right, 404.0f, 12.0f);
+	vgui_widget_set_anchor(right, VGUI_ANCHOR_STRETCH, VGUI_ANCHOR_STRETCH, 48.0f, 26.0f, 0);
 	make_flat(right);
 
 	shell.lyrics_scroll = vgui_widget_add(right, VGUI_PANEL, nullptr);
@@ -10871,9 +10980,10 @@ void build_lyrics_layout(vgui_context* ui, Shell& shell)
 	vgui_widget_set_visible(shell.lyrics_hint, 0);
 
 	// 底部全宽频谱条（真实 FFT）。放在 stage 与播放栏之间，不占歌词
-	// 滚动区，也不拦截鼠标事件。
+	// 滚动区，也不拦截鼠标事件。高度从 96 收到 64：腾给左栏的偏移校准行
+	//（左栏原本已填满舞台，再塞一行会被频谱条盖住）。
 	shell.spectrum_widget = vgui_widget_add(root, VGUI_CUSTOM, nullptr);
-	vgui_widget_set_size(shell.spectrum_widget, 0.0f, 96.0f);
+	vgui_widget_set_size(shell.spectrum_widget, 0.0f, 64.0f);
 	vgui_widget_set_background(shell.spectrum_widget, kTransparent);
 	vgui_widget_set_border(shell.spectrum_widget, kTransparent, 0.0f);
 	vgui_widget_set_input_enabled(shell.spectrum_widget, 0);
@@ -10998,6 +11108,8 @@ void reset_ui_refs(Shell& shell)
 	shell.lyrics_bottom_pad = nullptr;
 	shell.lyrics_hint = nullptr;
 	shell.lyrics_cover = nullptr;
+	shell.lyrics_backdrop = nullptr;
+	shell.lyrics_offset_slider = nullptr;
 	shell.lyrics_cover_ring = nullptr;
 	shell.lyrics_note = nullptr;
 	shell.spectrum_widget = nullptr;
@@ -11748,7 +11860,9 @@ struct VguiHost::Impl {
 		const std::string title = track && !track->title.empty()
 			? track->title : snap.title;
 		desktop_lyrics->update(delta, path, shell.lyrics_ready ? &shell.lyrics : nullptr,
-			shell.lyrics_revision, title, snap.position_ms,
+			shell.lyrics_revision, title,
+			// 校准偏移与歌词页同口径：浮层与页面看到同一条高亮。
+			std::max(0.0, snap.position_ms + shell.lyrics_offset_ms),
 			snap.duration_ms, kAccent);
 		shell.desktop_lyrics_locked = desktop_lyrics->locked();
 	}
@@ -12351,6 +12465,8 @@ bool VguiHost::create(const char* title, int width, int height)
 	if (const int saved_page = self.shell.store.session().page;
 		saved_page >= 0 && saved_page < static_cast<int>(Page::Lyrics))
 		self.shell.current_page = static_cast<Page>(saved_page);
+	self.shell.lyrics_offset_ms = std::clamp(
+		self.shell.store.session().lyrics_offset_ms, -2000, 2000);
 		self.shell.spectrum_centered = self.shell.store.spectrum_centered();
 		self.shell.spectrum_flow = self.shell.store.spectrum_flow();
 		self.shell.gpu_prefer_low_power =

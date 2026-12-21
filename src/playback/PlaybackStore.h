@@ -79,6 +79,8 @@ struct SessionState {
 	// 上次所在页面序号（VguiHost 的 Page 枚举序；歌词页存其返回页）。
 	// 旧文件缺键时为 0（首页）。
 	int page = 0;
+	// 用户校准的歌词偏移（毫秒，正值 = 歌词提前，与 LRC [offset:] 同口径）。
+	int lyrics_offset_ms = 0;
 	float volume = 0.8f;
 	bool shuffle = false;
 	RepeatMode repeat = RepeatMode::Off;

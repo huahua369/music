@@ -285,6 +285,8 @@ bool PlaybackStore::load()
 				session_.current_index = get_or<std::int64_t>(s, "current_index", -1);
 				session_.position_ms = get_or<double>(s, "position_ms", 0.0);
 				session_.page = std::clamp(get_or<int>(s, "page", 0), 0, 8);
+				session_.lyrics_offset_ms =
+					std::clamp(get_or<int>(s, "lyrics_offset_ms", 0), -5000, 5000);
 				session_.volume = get_or<float>(s, "volume", 0.8f);
 				session_.shuffle = get_or<int>(s, "shuffle", 0) != 0;
 				session_.repeat = repeat_from_int(get_or<int>(s, "repeat", 0));
@@ -477,6 +479,7 @@ bool PlaybackStore::save() const
 		s["current_index"] = session_.current_index;
 		s["position_ms"] = session_.position_ms;
 	s["page"] = session_.page;
+	s["lyrics_offset_ms"] = session_.lyrics_offset_ms;
 		s["volume"] = session_.volume;
 		s["shuffle"] = session_.shuffle ? 1 : 0;
 		s["repeat"] = static_cast<int>(session_.repeat);
