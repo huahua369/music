@@ -1284,6 +1284,8 @@ struct Shell {
 	// 队列页历史区（当前之前的已播放段）：控件与重填缓存（键 = 队列版本 + 当前下标）。
 	vgui_widget* queue_history_panel = nullptr;
 	vgui_widget* queue_history_list = nullptr;
+	vgui_widget* queue_history_label = nullptr;
+	bool queue_history_expanded = false;   // 历史区默认折叠（进队列页重置）
 	std::pair<std::uint64_t, std::size_t> shown_history_key = { 0, 0 };
 	bool shown_history_valid = false;
 
@@ -2318,6 +2320,15 @@ void update_queue_view(Shell& shell)
 			vgui_widget_set_size(shell.queue_history_list, 0.0f,
 				detail_list_row_height(shell.queue_history_list) *
 					static_cast<float>(count - begin));
+			vgui_widget_set_visible(shell.queue_history_list,
+				shell.queue_history_expanded);
+			if (shell.queue_history_label)
+			{
+				const std::string text = std::string(
+						shell.queue_history_expanded ? "▾ " : "▸ ") +
+					TZ("历史") + " · " + std::to_string(count) + TZ(" 首");
+				vgui_widget_set_text(shell.queue_history_label, text.c_str());
+			}
 			vgui_widget_set_visible(shell.queue_history_panel, count > 0);
 		}
 	}
@@ -3246,6 +3257,18 @@ void on_song_activate(vgui_widget* widget, vgui_item_id item, void* user)
 	if (raw == 0)
 		return;
 	play_queue_index(*shell, static_cast<std::size_t>(raw - 1));
+}
+
+// 历史区标题行点击：切换展开/折叠（默认折叠）。借重填缓存失效让下一帧
+// update_queue_view 同步列表可见性与标题箭头，本回调不直接碰控件树。
+void on_history_toggle_click(vgui_widget* widget, const vgui_event* event, void* user)
+{
+	(void)widget;
+	if (!event || event->type != VGUI_EVENT_CLICK || !user)
+		return;
+	auto* shell = static_cast<Shell*>(user);
+	shell->queue_history_expanded = !shell->queue_history_expanded;
+	shell->shown_history_valid = false;
 }
 
 // 队列页历史区双击：行 user 同样存队列下标 + 1，跳回那一首播放。
@@ -6361,13 +6384,23 @@ void build_queue(Shell& shell)
 	vgui_widget_set_align_items(history_panel, VGUI_ALIGN_STRETCH);
 	vgui_widget_set_gap(history_panel, 4.0f);
 	make_flat(history_panel);
-	add_section_label(history_panel, "历史");
+	// 可折叠标题行：默认收起只占一行高，展开才给列表定高，不挤压主列表。
+	vgui_widget* history_head = vgui_widget_add(history_panel, VGUI_PANEL, nullptr);
+	vgui_widget_set_layout(history_head, VGUI_LAYOUT_ROW);
+	vgui_widget_set_align_items(history_head, VGUI_ALIGN_CENTER);
+	vgui_widget_set_size(history_head, 0.0f, 26.0f);
+	make_flat(history_head);
+	vgui_widget_set_cursor(history_head, VGUI_CURSOR_HAND);
+	shell.queue_history_label = add_label(history_head, "▸ 历史", 12.0f, kMuted);
+	vgui_widget_set_input_enabled(shell.queue_history_label, 0);
+	vgui_widget_on_event(history_head, on_history_toggle_click, &shell);
 	shell.queue_history_list = vgui_widget_add(history_panel, VGUI_LIST, nullptr);
 	vgui_widget_set_size(shell.queue_history_list, 0.0f,
 		detail_list_row_height(shell.queue_history_list) * 6.0f);
 	vgui_list_set_selection_mode(shell.queue_history_list, VGUI_SELECTION_SINGLE);
 	vgui_list_set_empty_text(shell.queue_history_list, "暂无历史");
 	vgui_list_on_activate(shell.queue_history_list, on_history_activate, &shell);
+	vgui_widget_set_visible(shell.queue_history_list, 0);   // 默认折叠
 	vgui_widget_set_visible(history_panel, 0);
 
 	shell.song_list = vgui_widget_add(queue_panel, VGUI_LIST, nullptr);
@@ -9272,6 +9305,8 @@ void rebuild_content(Shell& shell)
 	shell.song_list = nullptr;
 	shell.queue_history_panel = nullptr;
 	shell.queue_history_list = nullptr;
+	shell.queue_history_label = nullptr;
+	shell.queue_history_expanded = false;   // 进队列页默认折叠
 	shell.shown_history_valid = false;
 	shell.queue_panel = nullptr;
 	shell.queue_count = nullptr;
@@ -11178,6 +11213,7 @@ void reset_ui_refs(Shell& shell)
 	shell.song_list = nullptr;
 	shell.queue_history_panel = nullptr;
 	shell.queue_history_list = nullptr;
+	shell.queue_history_label = nullptr;
 	shell.shown_history_valid = false;
 	shell.page_fade_start = 0;
 	shell.next_up = nullptr;
